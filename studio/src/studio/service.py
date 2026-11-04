@@ -31,7 +31,7 @@ class Studio:
                 "title": self.title,
                 "branch": self.repo.branch,
                 "head": self.repo.head[:8],
-                "dimensions": {name: {"title": d.description or "", "attrs": dict(d.attrs), "labels": [{"code": l, "description": l.description, "attrs": dict(l.attrs)}
+                "dimensions": {name: {"title": d.description or "", "attrs": dict(d.attrs), "labels": [{"code": l, "description": l.description if l.description != str(l) else None, "attrs": dict(l.attrs)}
                                                  for l in d.labels]} for name, d in m.dimensions.items()},
                 "items": {name: _item(i) for name, i in m.items.items()},
                 "checks": [{"id": c.id, "description": c.description or ""} for c in m.checks.values()],
@@ -59,6 +59,8 @@ class Studio:
         for op in self.repo.status():
             if op.kind in ("value.set", "value.clear"):
                 item = op.key["item"]
+                if item not in m.items:  # its item was removed after the value was entered
+                    continue
                 keys.add(item + "|" + "|".join(op.key["coords"][d] for d in m.items[item].dims))
         return keys
 
@@ -236,13 +238,15 @@ def tables_of(m: tm.Model) -> list[dict[str, Any]]:
     make a table of their own.
     """
     shapes: list[tuple[str, ...]] = []
-    for i in m.items.values():
-        if i.dims not in shapes:
+    for i in m.items.values():  # the same dimensions in another order are the same shape
+        if not any(set(i.dims) == set(s) for s in shapes):
             shapes.append(i.dims)
     wide = [d for d in shapes if len(d) > 1]
     homes: dict[tuple[str, ...], tuple[str, ...]] = {}
     for d in shapes:
         home = d if d in wide else next((w for w in wide if all(x in w for x in d)), d)
+        if not home:  # items over no dimension: with the first table there is, whatever its width
+            home = next((s for s in shapes if s), d)
         homes[d] = home
     tables: list[dict[str, Any]] = []
     for d in shapes:

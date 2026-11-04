@@ -57,7 +57,10 @@ function buildSections(def) {
     });
     if (items.length) SECTIONS.push({ kind: 'model', title: t.title, group: t.id, only: true, rows: t.rows, items: items, levels: !!t.levels });
   });
-  def.views.forEach(function (v) { SECTIONS.push({ kind: 'view', title: v.title, group: v.id, items: v.items, preset: v.preset }); });
+  def.views.forEach(function (v) {
+    var items = (v.items || []).filter(function (n) { return ITEMS[n]; });   // a saved view may name an item since removed
+    if (items.length) SECTIONS.push({ kind: 'view', title: v.title, group: v.id, items: items, preset: v.preset });
+  });
   SECTIONS.forEach(function (sec) {
     GROUPS[sec.group] = { title: sec.title, kind: sec.kind, items: sec.items, dims: sec.levels ? sec.rows : ITEMS[sec.items[0]].dims, only: !!sec.only, preset: sec.preset || null, levels: !!sec.levels };
     DEFAULT_ROWS['group:' + sec.group] = sec.rows || (sec.preset && sec.preset.rows);
@@ -407,8 +410,8 @@ function renderChecks() {
   CHECKS.forEach(function (c) {
     var f = failingCells(c);
     if (f.length) any = true;
-    html += '<span><span class="chk-name">' + c.name + '</span> <span class="sub">(' + c.text + ')</span> ' +
-      (f.length ? '<span class="chk-bad">' + f.length + ' cell' + (f.length === 1 ? '' : 's') + ' failing</span> <button class="link" type="button" data-show-fail="' + c.name + '">Show</button>' : '<span class="chk-ok">passes</span>') + '</span>';
+    html += '<span><span class="chk-name">' + esc(c.name) + '</span> <span class="sub">(' + esc(c.text) + ')</span> ' +
+      (f.length ? '<span class="chk-bad">' + f.length + ' cell' + (f.length === 1 ? '' : 's') + ' failing</span> <button class="link" type="button" data-show-fail="' + esc(c.name) + '">Show</button>' : '<span class="chk-ok">passes</span>') + '</span>';
   });
   el.className = 'checks' + (any ? ' fail' : '');
   el.innerHTML = html;
@@ -430,7 +433,7 @@ function renderItems() {
         ? sec.items.length + (sec.items.length === 1 ? ' item' : ' items') + ' from ' + sourcesOf(sec)
         : sec.items.length + (sec.items.length === 1 ? ' item' : ' items') + ' · ' + dims;
       html += '<button class="item" type="button" data-item="' + id + '" aria-current="' + (current === id) + '">' +
-        '<span class="nm">' + sec.title + (bad ? '<span class="dot-bad" title="a check fails"></span>' : '') + '</span>' +
+        '<span class="nm">' + esc(sec.title) + (bad ? '<span class="dot-bad" title="a check fails"></span>' : '') + '</span>' +
         '<span class="ds">' + esc(ds) + '</span></button>';
     });
     document.getElementById('items-' + k[0]).innerHTML = html;
@@ -722,7 +725,7 @@ function columnDefs(g, L, cols) {
     var path = L.columns.map(function (d) { return lf.coords[d]; }), level = top;
     if (!path.length) { level.push(leafDef(i, g.items.length === 1 ? g.items[0] : 'Value', g.items.length === 1 ? { item: g.items[0] } : null)); return; }
     path.forEach(function (c, depth) {
-      var d = L.columns[depth], title = memberLabel(d, c) + (d === IT && ITEMS[c].kind === 'calc' ? ' <span class="kind calc">calc</span>' : '') +
+      var d = L.columns[depth], title = esc(memberLabel(d, c)) + (d === IT && ITEMS[c].kind === 'calc' ? ' <span class="kind calc">calc</span>' : '') +
         (d === IT && levelsOn(g, L) ? '<small class="per">' + (ITEMS[c].dims.length ? 'per ' + dimNames(ITEMS[c].dims).join(', ').toLowerCase() : 'per model') + '</small>' : '');
       if (depth === path.length - 1) {
         var what = d === IT ? { item: c } : (g.items.length === 1 && !isRealDim(d) ? { item: g.items[0] } : (isRealDim(d) ? { dim: d, member: c } : null));
@@ -1204,7 +1207,8 @@ function boot() {
     document.getElementById('title').textContent = DEF.title;
     document.getElementById('branch').textContent = DEF.branch;
     document.title = DEF.title + ' · tracemodel studio';
-    current = GROUPS.lines ? 'group:lines' : 'group:' + SECTIONS[0].group;
+    if (!SECTIONS.length) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">This model has no items yet.</td></tr></tbody>'; return; }
+    current = 'group:' + SECTIONS[0].group;
     sel = ITEMS.payment_amount ? { item: 'payment_amount', coords: { line: 'L05' } } : null;
     render();
   }).catch(function (e) {

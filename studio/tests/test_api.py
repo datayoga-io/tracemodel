@@ -5,6 +5,7 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 from studio.app import create_app, open_studio, sample_studio
+from studio.service import tables_of
 
 import tracemodel as tm
 from studio import sample
@@ -284,3 +285,50 @@ def test_a_saved_repo_opens_with_tables_found_from_its_model_and_its_own_setting
     body = TestClient(create_app(open_studio(path))).get("/api/model").json()
     assert body["title"] == "Forecast" and [v["id"] for v in body["views"]] == ["cashflow"]
     assert [(t["title"], t["levels"]) for t in body["tables"]] == [("Region × year", True)]   # target is the region level of it
+
+
+# == found in review ==
+def test_removing_an_item_that_holds_values_leaves_the_cells_readable(client):
+    assert client.delete("/api/items/project_location").status_code == 200
+    r = client.get("/api/cells")
+    assert r.status_code == 200 and "project_location" not in r.json()["cells"]
+
+
+def test_a_malformed_cell_request_is_a_404_not_a_500(client):
+    for coords in ("{}", "[1]", "3", "not json"):
+        assert client.get("/api/cell", params={"item": "payment_amount", "coords": coords}).status_code == 404
+
+
+def test_a_write_from_another_origin_is_refused_but_the_page_itself_may_write(client):
+    assert client.post("/api/discard", headers={"origin": "https://evil.example"}).status_code == 403
+    assert client.post("/api/discard", headers={"origin": "http://testserver"}).status_code == 200
+    assert client.post("/api/discard").status_code == 200   # no Origin: not a browser page
+
+
+def test_a_label_without_a_description_sends_none_not_its_code(client):
+    labels = {l["code"]: l["description"] for l in client.get("/api/model").json()["dimensions"]["unit_type"]["labels"]}
+    assert labels["Studio"] is None
+    labels = {l["code"]: l["description"] for l in client.get("/api/model").json()["dimensions"]["project"]["labels"]}
+    assert labels["PA"] == "Harbour Quarter"
+
+
+def test_tables_found_from_unusual_models():
+    m = tm.Model()
+    m.add_dimension("line", ["L1"])
+    m.add_dimension("year", ["2026"])
+    m.add_item("rate", ())                      # no dimension, and no table wider than one dimension
+    m.add_item("amt", ("line",))
+    assert [(t["rows"], t["levels"]) for t in tables_of(m)] == [(["line"], True)]
+    m.add_item("by_year", ("year", "line"))
+    m.add_item("by_line_year", ("line", "year"))  # the same dimensions in another order: the same table
+    assert [t["rows"] for t in tables_of(m)] == [["year", "line"]]
+    assert tables_of(tm.Model()) == []
+
+
+def test_a_studio_json_that_is_not_valid_says_so(tmp_path):
+    (tmp_path / "studio.json").write_text("{nope")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        open_studio(tmp_path)
+    (tmp_path / "studio.json").write_text(json.dumps({"views": [{"id": "x"}]}))
+    with pytest.raises(ValueError, match="should be"):
+        open_studio(tmp_path)

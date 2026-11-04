@@ -15,12 +15,14 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-import tracemodel as tm
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+import tracemodel as tm
 
 from . import sample
 from .service import Studio
@@ -80,14 +82,29 @@ def open_studio(path: str | Path, author: str = "you") -> Studio:
     path = Path(path)
     repo = tm.Repo.open(path, author)
     settings = path / SETTINGS
-    data = json.loads(settings.read_text()) if settings.exists() else {}
-    return Studio(repo, data.get("title") or path.resolve().name, data.get("views", []))
+    try:
+        data = json.loads(settings.read_text()) if settings.exists() else {}
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{settings} is not valid JSON: {e}") from None
+    views = data.get("views", []) if isinstance(data, dict) else None
+    if not isinstance(views, list) or not all(isinstance(v, dict) and {"id", "title", "items"} <= v.keys() for v in views):
+        raise ValueError(f"{settings} should be {{\"title\": ..., \"views\": [{{\"id\", \"title\", \"items\", \"preset\"}}, ...]}}")
+    return Studio(repo, data.get("title") or path.resolve().name, views)
 
 
 def create_app(studio: Studio | None = None) -> FastAPI:
     """The app over `studio` (the sample model by default; later, a model the user loads)."""
     studio = studio or sample_studio()
     app = FastAPI(title="tracemodel studio")
+
+    @app.middleware("http")
+    async def same_origin_writes(request: Request, call_next: Any) -> Response:
+        """A write from a page on another origin is refused: a no-cors POST needs no preflight, so a web page the
+        user has open could otherwise change the model."""
+        origin = request.headers.get("origin")
+        if request.method not in ("GET", "HEAD", "OPTIONS") and origin and urlparse(origin).netloc != request.headers.get("host"):
+            return JSONResponse({"detail": "cross-origin writes are not allowed"}, status_code=403)
+        return await call_next(request)
 
     @app.exception_handler(tm.TraceModelError)
     async def model_error(_request: Any, e: tm.TraceModelError) -> JSONResponse:
@@ -105,7 +122,7 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     def cell(item: str, coords: str = Query(description="JSON object: dimension to label")) -> dict[str, Any]:
         try:
             return studio.cell(item, json.loads(coords))
-        except (json.JSONDecodeError, KeyError, tm.UnknownItem, tm.UnknownCoord) as e:
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError, tm.UnknownItem, tm.UnknownCoord) as e:
             raise HTTPException(404, f"no such cell: {e}") from None
 
     @app.get("/api/checks")
