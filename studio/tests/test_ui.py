@@ -10,9 +10,9 @@ import time
 import pytest
 
 pytest.importorskip("playwright")
-import uvicorn  # noqa: E402
-from playwright.sync_api import sync_playwright  # noqa: E402
-from studio.app import create_app, sample_studio  # noqa: E402
+import uvicorn
+from playwright.sync_api import sync_playwright
+from studio.app import create_app, sample_studio
 
 
 @pytest.fixture
