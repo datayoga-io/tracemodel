@@ -94,7 +94,7 @@ FORMULAS: dict[str, tuple[Callable[..., Any], tuple[str, ...], Any, str, str]] =
     "payment_date": (
         lambda x: x["milestone_date"].sel(
             project=x["engagement_project"].sel(engagement=x["line_engagement"]),
-            milestone=x["date_milestone"]) + x["date_offset_days"] * timedelta(days=1),
+            milestone=x["date_milestone"]) + x["date_offset_days"] * timedelta(days=1),  # noqa: F821 - the formula sandbox provides it
         ("line",), "date", "", "The line's milestone date in its project, plus the offset"),
     "payment_amount": (
         lambda x: (
@@ -324,3 +324,22 @@ def build(clock: Callable[[], str] | None = None) -> tm.Repo:
         change(worker.model)
         worker.commit(message)
     return repo
+
+
+PROPOSAL = "agent/price-review"
+
+
+def proposal(repo: tm.Repo) -> None:
+    """A branch an agent made, for a person to review: two price rates and one description changed.
+
+    The agent's changes are not accepted by their author (`self_approve=False`), so they wait for a ruling.
+    `repo` stays on the branch it was on.
+    """
+    agent = repo.as_author("agent", self_approve=False)
+    agent.new_branch(PROPOSAL)
+    agent.checkout(PROPOSAL)
+    m = agent.model
+    m.set_value("price_rate", {"line": "L03"}, 0.04, _source("price_rate", "Cost plan, revision B"))
+    m.set_value("price_rate", {"line": "L06"}, 0.2, _source("price_rate", "Cost plan, revision B"))
+    m.update_item("price_rate", description="The price term's number: an amount, a rate per sqm, or a percent")
+    agent.commit("Update rates to cost plan revision B")

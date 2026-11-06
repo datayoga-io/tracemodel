@@ -458,3 +458,130 @@ def test_definition_changes_show_as_rows(client):
     client.patch("/api/items/price_rate", json={"description": "Rate"})
     row = changes(client)["rows"][0]
     assert row["kind"] == "item" and row["change"] == "changed" and "price_rate" in row["title"]
+
+
+# == compare, review and merge ==
+PROPOSAL = "agent/price-review"
+
+
+def compare(client, branch=PROPOSAL):
+    r = client.get("/api/compare", params={"branch": branch})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def rule(client, action, scopes, note="", branch=PROPOSAL):
+    return client.post("/api/review", json={"branch": branch, "action": action, "scopes": scopes, "note": note})
+
+
+def merge(client, message="land it", branch=PROPOSAL):
+    return client.post("/api/merge", json={"branch": branch, "message": message})
+
+
+def rate(client, line):
+    return value(client, "price_rate", line)
+
+
+def test_the_sample_has_a_proposal_branch_by_an_agent(client):
+    got = branches(client)[PROPOSAL]
+    assert got["author"] == "agent" and got["ahead"] == 1 and not got["current"]
+    assert branch_of(client) == "main"
+
+
+def test_compare_lists_the_branch_changes_undecided(client):
+    got = compare(client)
+    assert (got["branch"], got["onto"], got["ahead"]) == (PROPOSAL, "main", 1)
+    kinds = sorted(i["kind"] for i in got["items"])
+    assert kinds == ["item", "value", "value"]
+    assert all(i["decision"] is None and not i["own"] and i["author"] == "agent" for i in got["items"])
+    assert got["mergeable"] is False and "accepted" in got["reason"]
+    assert got["conflicts"] == []
+    assert got["calculated"] and all({"target", "before", "after", "waiting"} <= c.keys() for c in got["calculated"])
+    v = next(i for i in got["items"] if "L03" in i["target"])
+    assert (v["before"], v["after"]) == (0.05, 0.04)
+
+
+def test_accepting_marks_them_and_merge_lands_one_commit_on_main(client):
+    before = len(client.get("/api/log").json())
+    assert rule(client, "accept", ["*"]).status_code == 200
+    got = compare(client)
+    assert all(i["decision"] == "accepted" for i in got["items"]) and got["mergeable"] is True
+    r = merge(client)
+    assert r.status_code == 200 and r.json()["commit"]["message"] == "land it" and len(r.json()["landed"]) == 3
+    assert rate(client, "L03") == 0.04 and rate(client, "L06") == 0.2
+    assert len(client.get("/api/log").json()) == before + 1
+
+
+def test_a_rejected_change_stays_on_the_branch(client):
+    rule(client, "accept", ["*"])
+    target = next(i["target"] for i in compare(client)["items"] if "L06" in i["target"])
+    rule(client, "reject", [target], "too high")
+    got = compare(client)
+    assert {i["decision"] for i in got["items"]} == {"accepted", "rejected"}
+    assert merge(client).status_code == 200
+    assert rate(client, "L03") == 0.04 and rate(client, "L06") == 0.25
+    assert any(i["decision"] == "rejected" and i["note"] == "too high" for i in compare(client)["items"])
+
+
+def test_merge_with_nothing_accepted_is_422(client):
+    r = merge(client)
+    assert r.status_code == 422 and "accepted" in r.json()["detail"]
+    assert rate(client, "L03") == 0.05
+
+
+def test_merge_with_pending_changes_is_422(client):
+    rule(client, "accept", ["*"])
+    edit(client)
+    assert merge(client).status_code == 422
+    assert compare(client)["mergeable"] is False and "pending" in compare(client)["reason"]
+
+
+def test_comment_needs_a_note_and_is_kept(client):
+    target = compare(client)["items"][0]["target"]
+    assert rule(client, "comment", [target], "  ").status_code == 422
+    assert rule(client, "comment", [target], "why this rate?").status_code == 200
+    got = next(i for i in compare(client)["items"] if i["target"] == target)
+    assert got["decision"] is None and [c.endswith("why this rate?") for c in got["comments"]] == [True]
+
+
+def test_unknown_action_or_branch_is_422(client):
+    assert rule(client, "approve-ish", ["*"]).status_code == 422
+    assert client.get("/api/compare", params={"branch": "nope"}).status_code in (404, 422)
+
+
+def test_own_changes_are_flagged_own_and_merge(client):
+    client.post("/api/branches", json={"name": "mine"})
+    edit(client, line="L05", value=0.5)
+    client.post("/api/commit", json={"message": "my rate"})
+    got = compare(client, "mine")
+    assert [i["own"] for i in got["items"]] == [True] and got["items"][0]["decision"] == "accepted"
+    assert got["mergeable"] is True
+    client.post("/api/checkout", json={"name": "main"})
+    assert merge(client, "mine lands", "mine").status_code == 200
+    assert rate(client, "L05") == 0.5
+
+
+def test_conflict_is_listed_and_merge_refused(client):
+    client.post("/api/branches", json={"name": "mine"})
+    edit(client, line="L05", value=0.5)
+    client.post("/api/commit", json={"message": "mine"})
+    client.post("/api/checkout", json={"name": "main"})
+    edit(client, line="L05", value=0.6)
+    client.post("/api/commit", json={"message": "theirs"})
+    got = compare(client, "mine")
+    assert [c["target"] for c in got["conflicts"]] == ["value:price_rate[line=L05]"]
+    assert (got["conflicts"][0]["base"], got["conflicts"][0]["ours"], got["conflicts"][0]["theirs"]) == (0.45, 0.5, 0.6)
+    assert got["mergeable"] is False and "conflict" in got["reason"]
+    r = merge(client, "x", "mine")
+    assert r.status_code == 422 and "conflict" in r.json()["detail"]
+    assert rate(client, "L05") == 0.6
+
+
+def test_a_merge_that_breaks_a_check_is_422_and_changes_nothing(client):
+    client.post("/api/branches", json={"name": "pricey"})
+    edit(client, item="price_rate", line="L03", value=0.5)
+    client.post("/api/commit", json={"message": "a big rate"})
+    client.post("/api/checkout", json={"name": "main"})
+    r = merge(client, "x", "pricey")
+    assert r.status_code == 422 and "breaks checks" in r.json()["detail"]
+    assert rate(client, "L03") == 0.05

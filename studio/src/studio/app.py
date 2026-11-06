@@ -10,6 +10,9 @@
     GET  /api/log        the commits (of a branch, by ?branch=)
     GET  /api/changes    the uncommitted changes, one row per object
     GET  /api/commits/x  one commit with its changes
+    GET  /api/compare    what a branch changes against main, who decided what, and whether it can merge
+    POST /api/review     accept, reject or comment on changes of a branch
+    POST /api/merge      land the accepted changes of a branch on main as one commit
     GET  /api/branches   the branches, the checked-out one marked, and how far each is ahead of main
     POST /api/branches   make a branch from the checked-out one and check it out
     POST /api/checkout   check out another branch (refused while changes are pending)
@@ -51,6 +54,18 @@ class BranchIn(BaseModel):
     name: str
 
 
+class ReviewIn(BaseModel):
+    branch: str
+    action: str                   # accept, reject or comment
+    scopes: list[str]             # change targets from /api/compare, or "*" for everything
+    note: str = ""
+
+
+class MergeIn(BaseModel):
+    branch: str
+    message: str = ""
+
+
 class MemberIn(BaseModel):
     dim: str
     code: str
@@ -77,6 +92,7 @@ class ItemPatch(BaseModel):
 def sample_studio(author: str = "you") -> Studio:
     """The studio over the sample model, worked on by `author`."""
     repo = sample.build().as_author(author)
+    sample.proposal(repo)
     return Studio(repo, sample.TITLE, sample.VIEWS)
 
 
@@ -200,6 +216,19 @@ def create_app(studio: Studio | None = None) -> FastAPI:
             return studio.commit_detail(commit)
         except tm.LogError:
             raise HTTPException(404, f"no commit {commit}") from None
+
+    @app.get("/api/compare")
+    def compare(branch: str, onto: str = "main") -> dict[str, Any]:
+        return studio.compare(branch, onto)
+
+    @app.post("/api/review")
+    def review(body: ReviewIn) -> dict[str, bool]:
+        studio.rule(body.branch, body.action, body.scopes, body.note)
+        return {"ok": True}
+
+    @app.post("/api/merge")
+    def merge(body: MergeIn) -> dict[str, Any]:
+        return studio.merge(body.branch, body.message)
 
     @app.get("/api/branches")
     def branches() -> list[dict[str, Any]]:

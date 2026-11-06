@@ -243,15 +243,77 @@ class Studio:
             info = self.repo.show(commit)
             return {**_commit(info), "rows": _rows(info.ops)}
 
+    # == proposals: what a branch changes against main, who decided what, and landing it ==
+    def compare(self, branch: str, onto: str = MAIN) -> dict[str, Any]:
+        with self.lock:
+            self._known(branch, onto)
+            report = self.repo.review(branch, onto)
+            conflicts = self.repo.conflicts(branch, onto)
+            accepted = {i.target for i in report.accepted()}
+            clash = [c for c in conflicts if c.target in accepted]
+            if not report.items:
+                reason = f"{branch} changes nothing against {onto}."
+            elif self.repo.status():
+                reason = "Commit or discard the pending changes first."
+            elif clash:
+                reason = f"{len(clash)} accepted change{'s' if len(clash) != 1 else ''} conflict with {onto}."
+            elif not accepted:
+                reason = "Nothing is accepted yet."
+            else:
+                reason = ""
+            return {
+                "branch": branch, "onto": onto, "ahead": self._ahead(branch, self.repo.log(branch)),
+                "items": [{"target": i.target, "kind": i.kind, "change": i.change, "title": _title(i.target),
+                           "before": _show(i.before, i.kind), "after": _show(i.after, i.kind), "author": i.author,
+                           "commit": i.commit[:8], "decision": i.decision, "by": i.by, "note": i.note,
+                           "comments": list(i.comments), "own": i.author == self.repo.author} for i in report.items],
+                "calculated": [{"target": c.target, "change": c.change, "before": _json(c.before), "after": _json(c.after),
+                                "waiting": list(c.because)} for c in report.calculated],
+                "conflicts": [{"target": c.target, "title": _title(c.target), "base": _show(c.base, c.target),
+                               "ours": _show(c.ours, c.target), "theirs": _show(c.theirs, c.target)} for c in conflicts],
+                "mergeable": not reason, "reason": reason,
+            }
+
+    def rule(self, branch: str, action: str, scopes: list[str], note: str = "") -> None:
+        with self.lock:
+            self._known(branch)
+            if action == "comment":
+                if len(scopes) != 1:
+                    raise tm.DefinitionError("a comment is on one change")
+                self.repo.comment(branch, scopes[0], note)
+            elif action in ("accept", "reject"):
+                (self.repo.accept if action == "accept" else self.repo.reject)(branch, *scopes, note=note)
+            else:
+                raise tm.DefinitionError(f"a ruling is accept, reject or comment, not {action!r}")
+
+    def merge(self, branch: str, message: str = "") -> dict[str, Any]:
+        """Land what was accepted on `branch` onto main as one commit."""
+        with self.lock:
+            self._known(branch)
+            done = self.repo.approve(branch, MAIN, message=message.strip() or None)
+            return {"commit": _commit(done.commit) if done.commit else None, "landed": list(done.landed),
+                    "left": list(done.left)}
+
+    def _known(self, *names: str) -> None:
+        for n in names:
+            if n not in self.repo.branches():
+                raise tm.LogError(f"no branch {n!r}")
+
     # == branches ==
+    def _ahead(self, name: str, commits: list[tm.CommitInfo]) -> int:
+        """How many of a branch's commits (newest first) `main` lacks."""
+        if name == MAIN:
+            return 0
+        point = self.repo.branch_point(name, MAIN)
+        return next((i for i, c in enumerate(commits) if c.id == point), len(commits))
+
     def branches(self) -> list[dict[str, Any]]:
         """Every branch, the checked-out one marked, with how many commits it has that `main` lacks."""
         with self.lock:
             out = []
             for name in sorted(self.repo.branches(), key=lambda n: (n != MAIN, n)):
                 commits = self.repo.log(name)
-                point = self.repo.branch_point(name, MAIN) if name != MAIN else None
-                ahead = next((i for i, c in enumerate(commits) if c.id == point), len(commits)) if point else 0
+                ahead = self._ahead(name, commits)
                 last = commits[0] if commits else None
                 out.append({"name": name, "current": name == self.repo.branch, "default": name == MAIN, "ahead": ahead,
                             "head": last.short if last else "", "author": last.author if last else "",
@@ -401,12 +463,18 @@ def _rows(ops: Any) -> list[dict[str, Any]]:
         if a.old == b.new:
             continue
         kind = target.split(":", 1)[0]
-        title = target
-        if kind == "value":
-            title = f"{a.key['item']} · " + " · ".join(a.key["coords"].values())
-        rows.append({"target": target, "kind": kind, "change": change, "title": title, "before": before, "after": after,
+        rows.append({"target": target, "kind": kind, "change": change, "title": _title(target), "before": before, "after": after,
                      "note": "source changed" if change == "changed" and before == after else ""})
     return rows
+
+
+def _title(target: str) -> str:
+    """"value:price_rate[line=L05]" as "price_rate · L05"; other targets as they are."""
+    kind, _, rest = target.partition(":")
+    if kind == "value" and "[" in rest:
+        item, _, coords = rest.partition("[")
+        return item + " · " + " · ".join(c.partition("=")[2] for c in coords.rstrip("]").split(", "))
+    return target
 
 
 def _show(data: Any, kind: str) -> Any:
