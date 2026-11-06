@@ -269,4 +269,96 @@ document.addEventListener('click', function (e) {
   var row = e.target.closest('[data-commit-id]');
   if (row) toggleCommit(row.dataset.commitId);
 });
-function renderCompare() { document.getElementById('vcs').innerHTML = ''; }
+// ---- Compare: a branch against main, as a pull request reads: its changes, who ruled on each, and a merge ----
+var COMPARE = null;   // the branch being compared
+
+function compareBranch() {
+  var others = BRANCHES.filter(function (b) { return !b.default; });
+  if (COMPARE && others.some(function (b) { return b.name === COMPARE; })) return COMPARE;
+  var cur = currentBranch();
+  var pick = cur && !cur.default ? cur : others.filter(function (b) { return b.ahead; })[0] || others[0];
+  return COMPARE = pick ? pick.name : null;
+}
+
+function changeRow(i) {
+  var state = i.decision || 'undecided';
+  var actions = i.own ? '<span class="sub">accepted by you</span>'
+    : '<button type="button" class="btn sm" data-accept="1">Accept</button><button type="button" class="btn sm" data-reject="1">Reject</button><button type="button" class="btn sm" data-comment="1">Comment</button>';
+  return '<div class="change-row ' + esc(state) + '" data-target="' + esc(i.target) + '">' +
+    '<div class="dr-t"><span class="num">' + esc(i.title) + '</span> <span class="chip">' + esc(i.change) + '</span> <span class="chip st ' + esc(state) + '">' + esc(state) + '</span>' +
+    ' <span class="sub">by ' + esc(i.author) + (i.by && !i.own ? ' · ' + esc(state) + ' by ' + esc(i.by) : '') + '</span><span class="grow"></span>' + actions + '</div>' +
+    (i.before !== null && i.before !== undefined ? '<div class="diff-before num">' + esc(i.before) + '</div>' : '') +
+    (i.after !== null && i.after !== undefined ? '<div class="diff-after num">' + esc(i.after) + '</div>' : '') +
+    (i.note ? '<div class="cnote">' + esc(i.note) + '</div>' : '') +
+    i.comments.map(function (c) { return '<div class="comment">' + esc(c) + '</div>'; }).join('') + '</div>';
+}
+
+function renderCompare() {
+  var v = document.getElementById('vcs'), name = compareBranch();
+  if (!name) { v.innerHTML = '<p class="hint">There is no other branch to compare. Make one from the branch menu.</p>'; return Promise.resolve(); }
+  return api('GET', '/api/compare?branch=' + encodeURIComponent(name)).then(function (c) {
+    if (TAB !== 'compare') return;
+    var opts = BRANCHES.filter(function (b) { return !b.default; }).map(function (b) {
+      return '<option value="' + esc(b.name) + '"' + (b.name === name ? ' selected' : '') + '>' + esc(b.name) + '</option>';
+    }).join('');
+    var accepted = c.items.filter(function (i) { return i.decision === 'accepted'; }).length;
+    var badge = c.mergeable ? ['ready', 'Ready to merge'] : c.conflicts.length ? ['bad', 'Conflicts'] : ['wait', 'Needs review'];
+    var defs = c.items.filter(function (i) { return i.kind !== 'value'; }), vals = c.items.filter(function (i) { return i.kind === 'value'; });
+    var html = '<div class="pr-h"><div><h2>Compare</h2><div class="pr-t"><span class="num">main</span> ← <select id="compare-branch" aria-label="Branch to compare">' + opts + '</select></div>' +
+      '<div class="sub">' + plural(c.ahead, 'commit') + ' ahead · ' + plural(c.items.length, 'change') + ' · ' + accepted + ' accepted</div></div>' +
+      '<span class="badge ' + badge[0] + '">' + badge[1] + '</span></div>';
+    html += '<div class="pr-bar"><button type="button" class="btn" id="accept-all">Accept all</button><button type="button" class="btn" id="reject-all">Reject all</button></div>';
+    if (defs.length) html += '<h3 class="dg">Definitions <span class="chip">' + defs.length + '</span></h3>' + defs.map(changeRow).join('');
+    if (vals.length) html += '<h3 class="dg">Values <span class="chip">' + vals.length + '</span></h3>' + vals.map(changeRow).join('');
+    if (!c.items.length) html += '<p class="hint">' + esc(name) + ' changes nothing against main.</p>';
+    if (c.calculated.length) {
+      html += '<h3 class="dg">Calculated cells it moves <span class="chip">' + c.calculated.length + '</span></h3>' + c.calculated.slice(0, 30).map(function (k) {
+        return '<div class="calc-row"><span class="num">' + esc(k.target) + '</span> <span class="diff-before num">' + esc(k.before === null ? '—' : k.before) + '</span> <span class="diff-after num">' + esc(k.after === null ? '—' : k.after) + '</span>' +
+          (k.waiting.length ? ' <span class="sub">rests on ' + plural(k.waiting.length, 'undecided change') + '</span>' : '') + '</div>';
+      }).join('') + (c.calculated.length > 30 ? '<p class="hint">and ' + (c.calculated.length - 30) + ' more</p>' : '');
+    }
+    if (c.conflicts.length) {
+      html += '<h3 class="dg">Conflicts with main <span class="chip">' + c.conflicts.length + '</span></h3>' + c.conflicts.map(function (k) {
+        return '<div class="change-row conflict"><div class="dr-t"><span class="num">' + esc(k.title) + '</span></div><div class="sub">was ' + esc(k.base) + ' · the branch says ' + esc(k.ours) + ' · main says ' + esc(k.theirs) + '</div></div>';
+      }).join('');
+    }
+    html += '<div class="merge-box" id="merge-box"><input id="merge-msg" type="text" placeholder="Merge message (optional)" value="Merge ' + esc(name) + '" aria-label="Merge message">' +
+      '<button type="button" class="btn primary" id="merge-go"' + (c.mergeable ? '' : ' disabled') + '>Merge into main</button>' +
+      (c.reason ? '<span class="sub">' + esc(c.reason) + '</span>' : '<span class="sub">Lands the ' + plural(accepted, 'accepted change') + ' on main as one commit.</span>') + '</div>';
+    v.innerHTML = html;
+  }).catch(function (e) { v.innerHTML = '<div class="notice">' + esc(e.message) + '</div>'; });
+}
+
+function ruleOn(action, scopes, note) {
+  return api('POST', '/api/review', { branch: compareBranch(), action: action, scopes: scopes, note: note || '' });
+}
+
+function askComment(target) {
+  openDialog('Comment on ' + target, '<form id="dlg-form" class="dlg-form">' + field('Comment', '<textarea id="c-note" rows="4"></textarea>', 'A comment does not accept or reject the change.') +
+    '<div class="notice" id="dlg-err" hidden></div><div class="dlg-actions"><button type="button" class="btn" data-dlg-cancel>Cancel</button><button type="submit" class="btn primary">Comment</button></div></form>',
+    function (root) {
+      root.querySelector('#dlg-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        ruleOn('comment', [target], root.querySelector('#c-note').value).then(function () { closeDialog(); return renderCompare(); }).catch(function (err) { dlgError(err.message); });
+      });
+    });
+}
+
+document.addEventListener('click', function (e) {
+  var t = e.target;
+  var row = t.closest('.change-row[data-target]');
+  if (row && t.closest('[data-accept]')) { ruleOn('accept', [row.dataset.target]).then(renderCompare).catch(function (x) { notify(x.message); }); return; }
+  if (row && t.closest('[data-reject]')) { ruleOn('reject', [row.dataset.target]).then(renderCompare).catch(function (x) { notify(x.message); }); return; }
+  if (row && t.closest('[data-comment]')) { askComment(row.dataset.target); return; }
+  if (t.id === 'accept-all' || t.id === 'reject-all') {
+    ruleOn(t.id === 'accept-all' ? 'accept' : 'reject', ['*']).then(renderCompare).catch(function (x) { notify(x.message); }); return;
+  }
+  if (t.id === 'merge-go') {
+    var name = compareBranch(), msg = document.getElementById('merge-msg').value;
+    api('POST', '/api/merge', { branch: name, message: msg }).then(function (r) {
+      notify('Merged ' + plural(r.landed.length, 'change') + ' into main' + (r.commit ? ' as ' + r.commit.id : '') + '.', true);
+      return refreshAll();
+    }).catch(function (x) { notify(x.message); });
+  }
+});
+document.addEventListener('change', function (e) { if (e.target.id === 'compare-branch') { COMPARE = e.target.value; renderCompare(); } });

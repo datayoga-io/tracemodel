@@ -184,3 +184,66 @@ def test_a_message_with_markup_is_text(page):
     assert "<img src=x" in page.inner_text(".commit-row")
     assert page.locator("#vcs img").count() == 0
     assert page.evaluate("window.pwned") is None
+
+
+# == compare and merge ==
+PROPOSAL = "agent/price-review"
+
+
+def open_compare(page):
+    page.click('#tabs [data-tab="compare"]')
+    page.wait_for_selector(".change-row")
+
+
+def rate(page, line):
+    cells = page.request.get(page.base + "/api/cells").json()["cells"]["price_rate"]
+    return cells[line]["v"]
+
+
+def test_compare_shows_the_agent_branch_and_merge_is_disabled_until_accepted(page):
+    open_compare(page)
+    assert page.input_value("#compare-branch") == PROPOSAL
+    assert page.locator(".change-row").count() == 3
+    assert "Nothing is accepted yet" in page.inner_text("#merge-box")
+    assert page.is_disabled("#merge-go")
+    assert page.locator(".calc-row").count() >= 1
+    assert page.locator(".change-row [data-accept]").count() == 3
+
+
+def test_accept_all_then_merge_lands_on_main_and_history_shows_it(page):
+    open_compare(page)
+    page.click("#accept-all")
+    page.wait_for_selector("#merge-go:not([disabled])")
+    page.fill("#merge-msg", "Land the rates")
+    page.click("#merge-go")
+    page.wait_for_selector("#toast:not([hidden])")
+    assert "Merged" in page.inner_text("#toast")
+    assert rate(page, "L03") == 0.04
+    page.click('#tabs [data-tab="history"]')
+    page.wait_for_selector(".commit-row")
+    assert "Land the rates" in page.inner_text(".commit-row")
+
+
+def test_reject_keeps_a_change_off_main(page):
+    open_compare(page)
+    page.click("#accept-all")
+    page.wait_for_selector("#merge-go:not([disabled])")
+    page.click('.change-row:has-text("L06") [data-reject]')
+    page.wait_for_selector('.change-row:has-text("L06").rejected')
+    page.click("#merge-go")
+    page.wait_for_selector("#toast:not([hidden])")
+    assert rate(page, "L03") == 0.04 and rate(page, "L06") == 0.25
+
+
+def test_comment_requires_a_note(page):
+    open_compare(page)
+    page.click(".change-row [data-comment]")
+    page.wait_for_selector("#dlg:not([hidden])")
+    page.fill("#c-note", "  ")
+    page.click("#dlg-form button[type=submit]")
+    page.wait_for_selector("#dlg-err:not([hidden])")
+    page.fill("#c-note", "why this rate?")
+    page.click("#dlg-form button[type=submit]")
+    page.wait_for_selector(".change-row .comment")
+    assert "why this rate?" in page.inner_text(".change-row .comment")
+    assert [e for e in page.errors if "422" not in e] == []   # the blank note was refused, which the browser logs

@@ -363,3 +363,28 @@ button.pend-pill { cursor: pointer; }
 .commit-row .chip { grid-column: 2; grid-row: 1 / span 2; cursor: copy; }
 .commit-detail { padding: 4px 14px 12px; background: var(--bg); border-top: 1px solid var(--line); }
 .cmsg { white-space: pre-wrap; margin: 8px 0 4px; color: var(--muted); }
+
+/* ---- compare ---- */
+.pr-h { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.pr-t { font-size: 15px; margin: 4px 0; display: flex; align-items: center; gap: 8px; }
+.pr-t select { font: inherit; font-family: var(--font-data); padding: 3px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); color: var(--ink); }
+.badge { border-radius: 12px; padding: 3px 12px; font-size: 12.5px; font-weight: 600; border: 1px solid var(--line); }
+.badge.ready { background: rgba(31, 122, 70, .14); color: var(--ok); border-color: var(--ok); }
+.badge.bad { background: var(--bad-bg); color: var(--bad); border-color: var(--bad); }
+.badge.wait { background: var(--pend-bg); color: var(--pend); border-color: var(--pend); }
+.pr-bar { display: flex; gap: 8px; }
+.btn.sm { padding: 1px 8px; font-size: 12px; }
+.change-row { border: 1px solid var(--line); border-radius: 6px; margin: 4px 0; overflow: hidden; background: var(--surface); font-size: 12.5px; }
+.change-row .dr-t { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 5px 8px; background: var(--calc); }
+.change-row.accepted { border-left: 3px solid var(--ok); }
+.change-row.rejected { border-left: 3px solid var(--bad); opacity: .8; }
+.change-row.conflict { border-left: 3px solid var(--bad); }
+.change-row .sub { font-size: 12px; padding: 0 8px 4px; }
+.change-row .dr-t .sub { padding: 0; }
+.chip.st.accepted { color: var(--ok); border-color: var(--ok); }
+.chip.st.rejected { color: var(--bad); border-color: var(--bad); }
+.cnote, .comment { padding: 4px 8px; border-top: 1px solid var(--line); color: var(--muted); }
+.comment::before { content: "💬 "; }
+.calc-row { padding: 3px 8px; font-size: 12.5px; border-bottom: 1px solid var(--line); background: var(--surface); }
+.merge-box { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); padding: 12px 14px; margin-top: 8px; }
+.merge-box input { flex: 1; min-width: 220px; font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); }
