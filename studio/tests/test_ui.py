@@ -36,7 +36,7 @@ def page(base):
     with sync_playwright() as p:
         try:
             browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
-        except Exception as e:  # no Chrome here
+        except PlaywrightError as e:  # no Chrome here
             pytest.skip(f"no Chrome: {e}")
         pg = browser.new_page(viewport={"width": 1440, "height": 900})
         pg.errors = []
