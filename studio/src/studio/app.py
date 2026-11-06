@@ -7,7 +7,11 @@
     PUT  /api/value      change a cell (an uncommitted change)
     POST /api/discard    drop the uncommitted changes
     POST /api/commit     commit them with a message
-    GET  /api/log        the commits
+    GET  /api/log        the commits (of a branch, by ?branch=)
+    GET  /api/branches   the branches, the checked-out one marked, and how far each is ahead of main
+    POST /api/branches   make a branch from the checked-out one and check it out
+    POST /api/checkout   check out another branch (refused while changes are pending)
+    DELETE /api/branches delete a branch (?name=)
 """
 
 from __future__ import annotations
@@ -39,6 +43,10 @@ class ValueIn(BaseModel):
 
 class CommitIn(BaseModel):
     message: str
+
+
+class BranchIn(BaseModel):
+    name: str
 
 
 class MemberIn(BaseModel):
@@ -177,8 +185,27 @@ def create_app(studio: Studio | None = None) -> FastAPI:
         return studio.item_impact(name)
 
     @app.get("/api/log")
-    def log() -> list[dict[str, Any]]:
-        return studio.log()
+    def log(branch: str | None = None) -> list[dict[str, Any]]:
+        return studio.log(branch)
+
+    @app.get("/api/branches")
+    def branches() -> list[dict[str, Any]]:
+        return studio.branches()
+
+    @app.post("/api/branches")
+    def create_branch(body: BranchIn) -> dict[str, bool]:
+        studio.create_branch(body.name)
+        return {"ok": True}
+
+    @app.post("/api/checkout")
+    def checkout(body: BranchIn) -> dict[str, bool]:
+        studio.checkout(body.name)
+        return {"ok": True}
+
+    @app.delete("/api/branches")
+    def delete_branch(name: str) -> dict[str, bool]:
+        studio.delete_branch(name)
+        return {"ok": True}
 
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:

@@ -7,12 +7,15 @@ one read of a calculated cell's exact reads, noted where it is made.
 from __future__ import annotations
 
 import itertools
+import re
 import threading
 from datetime import date, datetime
 from typing import Any
 
 import tracemodel as tm
 
+MAIN = "main"
+BRANCH_NAME = re.compile(r"\S+")   # any text without whitespace, so feat/x and v2.1 work
 EDIT_SOURCE = {"document": "Studio edit", "section": "Grid", "url": "studio://grid"}
 
 
@@ -224,9 +227,46 @@ class Studio:
             info = self.repo.commit(message)
             return _commit(info)
 
-    def log(self) -> list[dict[str, Any]]:
+    def log(self, branch: str | None = None) -> list[dict[str, Any]]:
         with self.lock:
-            return [_commit(c) for c in self.repo.log()]
+            return [_commit(c) for c in self.repo.log(branch)]
+
+    # == branches ==
+    def branches(self) -> list[dict[str, Any]]:
+        """Every branch, the checked-out one marked, with how many commits it has that `main` lacks."""
+        with self.lock:
+            out = []
+            for name in sorted(self.repo.branches(), key=lambda n: (n != MAIN, n)):
+                commits = self.repo.log(name)
+                point = self.repo.branch_point(name, MAIN) if name != MAIN else None
+                ahead = next((i for i, c in enumerate(commits) if c.id == point), len(commits)) if point else 0
+                last = commits[0] if commits else None
+                out.append({"name": name, "current": name == self.repo.branch, "default": name == MAIN, "ahead": ahead,
+                            "head": last.short if last else "", "author": last.author if last else "",
+                            "at": last.at if last else "", "message": last.message if last else ""})
+            return out
+
+    def create_branch(self, name: str) -> None:
+        """Make a branch from the checked-out one and check it out; refused while changes are pending."""
+        with self.lock:
+            if not isinstance(name, str) or not BRANCH_NAME.fullmatch(name):
+                raise tm.DefinitionError(f"a branch name has no spaces and isn't empty, got {name!r}")
+            self.repo.model  # noqa: B018 - build it, so the branch point exists
+            pending = self.repo.status()
+            if pending:
+                raise tm.LogError("commit or discard the pending changes before making a branch")
+            self.repo.new_branch(name)
+            self.repo.checkout(name)
+
+    def checkout(self, name: str) -> None:
+        with self.lock:
+            self.repo.checkout(name)
+
+    def delete_branch(self, name: str) -> None:
+        with self.lock:
+            if name == MAIN:
+                raise tm.LogError(f"{MAIN!r} is the default branch and can't be deleted")
+            self.repo.drop_branch(name)
 
 
 def tables_of(m: tm.Model) -> list[dict[str, Any]]:

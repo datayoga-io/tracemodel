@@ -332,3 +332,68 @@ def test_a_studio_json_that_is_not_valid_says_so(tmp_path):
     (tmp_path / "studio.json").write_text(json.dumps({"views": [{"id": "x"}]}))
     with pytest.raises(ValueError, match="should be"):
         open_studio(tmp_path)
+
+
+# == branches ==
+def branches(client):
+    return {b["name"]: b for b in client.get("/api/branches").json()}
+
+
+def branch_of(client):
+    return client.get("/api/model").json()["branch"]
+
+
+def edit(client, item="price_rate", line="L11", value=0.3):
+    return client.put("/api/value", json={"item": item, "coords": {"line": line}, "value": value})
+
+
+def test_branches_lists_main_and_current(client):
+    got = branches(client)["main"]
+    assert got["current"] and got["default"] and got["ahead"] == 0
+    assert len(got["head"]) == 8 and got["author"] and got["message"]
+
+
+def test_create_branch_checks_it_out_and_lists_ahead_zero(client):
+    assert client.post("/api/branches", json={"name": "try-rates"}).status_code == 200
+    assert branch_of(client) == "try-rates"
+    got = branches(client)
+    assert got["try-rates"]["current"] and got["try-rates"]["ahead"] == 0 and not got["main"]["current"]
+    assert edit(client).status_code == 200
+    client.post("/api/commit", json={"message": "try a rate"})
+    assert branches(client)["try-rates"]["ahead"] == 1 and branches(client)["main"]["ahead"] == 0
+
+
+def test_checkout_with_pending_changes_is_refused_422_and_stays_put(client):
+    client.post("/api/branches", json={"name": "other"})
+    client.post("/api/checkout", json={"name": "main"})
+    edit(client)
+    r = client.post("/api/checkout", json={"name": "other"})
+    assert r.status_code == 422 and "pending" in r.json()["detail"]
+    assert branch_of(client) == "main"
+    client.post("/api/discard")
+    assert client.post("/api/checkout", json={"name": "other"}).status_code == 200
+
+
+@pytest.mark.parametrize("name", ["", "   ", "has space", "main", " lead"])
+def test_branch_names_with_space_empty_or_duplicate_are_422(client, name):
+    assert client.post("/api/branches", json={"name": name}).status_code == 422
+    assert branch_of(client) == "main"
+
+
+def test_delete_current_or_main_is_422_and_other_branch_is_removed(client):
+    client.post("/api/branches", json={"name": "scratch"})
+    assert client.delete("/api/branches", params={"name": "scratch"}).status_code == 422   # checked out
+    client.post("/api/checkout", json={"name": "main"})
+    assert client.delete("/api/branches", params={"name": "main"}).status_code == 422
+    assert client.delete("/api/branches", params={"name": "scratch"}).status_code == 200
+    assert "scratch" not in branches(client)
+    assert client.delete("/api/branches", params={"name": "nope"}).status_code == 422
+
+
+def test_a_slash_in_a_branch_name_works(client):
+    assert client.post("/api/branches", json={"name": "feat/x"}).status_code == 200
+    assert branch_of(client) == "feat/x"
+    client.post("/api/checkout", json={"name": "main"})
+    assert client.post("/api/checkout", json={"name": "feat/x"}).status_code == 200
+    client.post("/api/checkout", json={"name": "main"})
+    assert client.delete("/api/branches", params={"name": "feat/x"}).status_code == 200
