@@ -11,7 +11,6 @@ var CHANGES = 0;           // every uncommitted change: values, rows (members) a
 var DETAIL = {};           // 'item|key' -> what /api/cell said, until the next reload
 var CHECKS = [];
 var SECTIONS = [], GROUPS = {}, DEFAULT_ROWS = {};
-var commitMsg = '';
 
 function api(method, url, body) {
   return fetch(url, { method: method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined })
@@ -397,11 +396,10 @@ function render() {
 function renderHeader() {
   var n = CHANGES;
   document.getElementById('pending').innerHTML = n
-    ? '<span class="pend-pill">' + n + ' pending change' + (n === 1 ? '' : 's') + '</span>' +
-      '<span class="commit"><input id="commit-msg" type="text" placeholder="What changed and why" aria-label="Commit message" value="' + esc(commitMsg) + '">' +
-      '<button class="link" type="button" data-commit="1">Commit</button><button class="link" type="button" data-discard="1">Discard</button></span>'
+    ? '<button class="pend-pill" type="button" data-review="1">' + n + ' pending change' + (n === 1 ? '' : 's') + '</button>'
     : '<span class="sub">No pending changes</span>';
   document.getElementById('subtitle').innerHTML = 'at <span class="num">' + esc(HEAD) + '</span> · amounts in thousands · example data';
+  if (window.renderChangeBar) renderChangeBar();
 }
 
 function renderChecks() {
@@ -1097,18 +1095,6 @@ function saveEdit(m, raw) {
   api('PUT', '/api/value', body).then(reload).then(function () { bumpGrid(); render(); }).catch(function (err) { again(err.message); });
 }
 
-function commitChanges() {
-  var input = document.getElementById('commit-msg');
-  var msg = input ? input.value : commitMsg;
-  api('POST', '/api/commit', { message: msg })
-    .then(function (c) { commitMsg = ''; return refreshAll().then(function () { notify('Committed ' + c.id + ': ' + c.message, true); }); })
-    .catch(function (err) { notify(err.message); });
-}
-
-function discardChanges() {
-  api('POST', '/api/discard').then(refreshAll).catch(function (err) { notify(err.message); });
-}
-
 document.addEventListener('click', function (e) {
   var t = e.target;
   var closed = false;
@@ -1118,8 +1104,6 @@ document.addEventListener('click', function (e) {
   if (b) {
     var ds = b.dataset;
     if (ds.item) { current = ds.item; menu = null; var gg = groupOf(current); if (sel && !(gg ? gg.items.indexOf(sel.item) >= 0 : sel.item === current)) sel = null; render(); return; }
-    if (ds.discard) { discardChanges(); return; }
-    if (ds.commit) { commitChanges(); return; }
     if (ds.layout) { layoutOpen = !layoutOpen; menu = null; layoutNotice = ''; render(); return; }
     if (ds.wmenu) { menu = menu === ds.wmenu ? null : ds.wmenu; pickOpen = null; render(); return; }
     if (ds.pick) { pickOpen = pickOpen === ds.pick ? null : ds.pick; menu = null; render(); return; }
@@ -1170,7 +1154,6 @@ document.addEventListener('keydown', function (e) {
   var tag = e.target.tagName;
   if (e.key === 'Enter' && selCell && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'BUTTON' && !e.target.closest('.wchip')) selCell.edit();
 });
-document.addEventListener('input', function (e) { if (e.target.id === 'commit-msg') commitMsg = e.target.value; });
 // Drag and drop between and within the wells. The chip's menu does the same without dragging.
 document.addEventListener('dragstart', function (e) {
   var chip = e.target.closest && e.target.closest('.wchip');

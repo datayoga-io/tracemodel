@@ -123,6 +123,102 @@ document.addEventListener('keydown', function (e) {
   }
 });
 
+// ---- pending changes: a bar at the foot of the window, and a drawer to review and commit them ----
+var DRAWER_OPEN = false;
+
+function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
+
+function renderChangeBar() {
+  var bar = document.getElementById('changebar');
+  if (!bar) return;
+  bar.hidden = !CHANGES;
+  if (!CHANGES) { if (DRAWER_OPEN) closeDrawer(); return; }
+  bar.innerHTML = '<span class="pend-pill">' + plural(CHANGES, 'pending change') + '</span> on <b class="num">' + esc(DEF ? DEF.branch : '') + '</b>' +
+    '<span class="grow"></span><button class="btn" type="button" data-discard-ask="1">Discard</button>' +
+    '<button class="btn primary" type="button" id="review-changes" data-review="1">Review changes</button>';
+  if (DRAWER_OPEN) loadDrawer(true);
+}
+
+// One change as GitHub shows a changed line: what it was struck through, what it is now.
+function diffRows(rows) {
+  var groups = [['value', 'Values'], ['item', 'Columns'], ['dimension', 'Rows and labels'], ['check', 'Checks']];
+  var known = groups.map(function (g) { return g[0]; });
+  var html = '';
+  groups.concat([['other', 'Other']]).forEach(function (g) {
+    var mine = rows.filter(function (r) { return g[0] === 'other' ? known.indexOf(r.kind) < 0 : r.kind === g[0]; });
+    if (!mine.length) return;
+    html += '<h3 class="dg">' + g[1] + ' <span class="chip">' + mine.length + '</span></h3>';
+    mine.forEach(function (r) {
+      html += '<div class="diff-row ' + esc(r.change) + '"><div class="dr-t"><span class="num">' + esc(r.title) + '</span> <span class="chip">' + esc(r.change) + '</span>' +
+        (r.note ? ' <span class="sub">' + esc(r.note) + '</span>' : '') + '</div>' +
+        (r.before !== null && r.before !== undefined ? '<div class="diff-before num">' + esc(r.before) + '</div>' : '') +
+        (r.after !== null && r.after !== undefined ? '<div class="diff-after num">' + esc(r.after) + '</div>' : '') + '</div>';
+    });
+  });
+  return html || '<p class="hint">Nothing changed.</p>';
+}
+
+function openDrawer() { DRAWER_OPEN = true; loadDrawer(false); }
+function closeDrawer() { DRAWER_OPEN = false; var d = document.getElementById('drawer'); d.hidden = true; d.innerHTML = ''; }
+
+function loadDrawer(keepText) {
+  var d = document.getElementById('drawer');
+  var sum = keepText && document.getElementById('commit-summary') ? document.getElementById('commit-summary').value : '';
+  var desc = keepText && document.getElementById('commit-desc') ? document.getElementById('commit-desc').value : '';
+  return api('GET', '/api/changes').then(function (c) {
+    d.hidden = false;
+    d.innerHTML = '<div class="drawer-h"><h2>Review changes</h2><button class="link" type="button" data-drawer-close="1" aria-label="Close">Close</button></div>' +
+      '<div class="drawer-list">' + diffRows(c.rows) + '</div>' +
+      '<form class="drawer-f" id="commit-form"><label class="fld"><span>Summary</span><input id="commit-summary" type="text" maxlength="72" autocomplete="off" placeholder="What changed and why" value="' + esc(sum) + '"><small id="sum-count"></small></label>' +
+      '<label class="fld"><span>Description</span><textarea id="commit-desc" rows="3" placeholder="Optional">' + esc(desc) + '</textarea></label>' +
+      '<div class="notice" id="commit-err" hidden></div>' +
+      '<button class="btn primary wide" type="submit" id="commit-go">Commit to ' + esc(c.branch) + '</button>' +
+      '<button class="link" type="button" data-discard-ask="1">Discard all changes</button></form>';
+    summaryChanged();
+    var f = document.getElementById('commit-summary');
+    if (!keepText && f) f.focus();
+  }).catch(function (e) { d.hidden = false; d.innerHTML = '<div class="notice">' + esc(e.message) + '</div>'; });
+}
+
+function summaryChanged() {
+  var f = document.getElementById('commit-summary'), go = document.getElementById('commit-go');
+  if (!f || !go) return;
+  go.disabled = !f.value.trim();
+  document.getElementById('sum-count').textContent = f.value.length + ' / 72';
+}
+
+function commitFromDrawer() {
+  var sum = document.getElementById('commit-summary').value.trim(), desc = document.getElementById('commit-desc').value.trim();
+  if (!sum) return;
+  api('POST', '/api/commit', { message: desc ? sum + '\n\n' + desc : sum })
+    .then(function (c) { closeDrawer(); return refreshAll().then(function () { notify('Committed ' + c.id + ': ' + sum, true); }); })
+    .catch(function (e) { var el = document.getElementById('commit-err'); if (el) { el.textContent = e.message; el.hidden = false; } });
+}
+
+function askDiscard() {
+  openDialog('Discard ' + plural(CHANGES, 'change') + '?', '<p>This puts the model back to its last commit. It cannot be undone.</p>' +
+    '<div class="dlg-actions"><button type="button" class="btn" data-dlg-cancel>Keep them</button><button type="button" class="btn danger" id="dlg-go">Discard</button></div>',
+    function () {
+      document.getElementById('dlg-go').addEventListener('click', function () {
+        api('POST', '/api/discard').then(function () { closeDialog(); closeDrawer(); return refreshAll(); }).catch(function (e) { notify(e.message); });
+      });
+    });
+}
+
+document.addEventListener('click', function (e) {
+  var t = e.target;
+  if (t.closest('[data-review]')) { openDrawer(); return; }
+  if (t.closest('[data-drawer-close]')) { closeDrawer(); return; }
+  if (t.closest('[data-discard-ask]')) { askDiscard(); return; }
+});
+document.addEventListener('input', function (e) { if (e.target.id === 'commit-summary') summaryChanged(); });
+document.addEventListener('submit', function (e) { if (e.target.id === 'commit-form') { e.preventDefault(); commitFromDrawer(); } });
+document.addEventListener('keydown', function (e) {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && e.target.closest && e.target.closest('#commit-form')) { e.preventDefault(); commitFromDrawer(); }
+  if (e.key === 'Escape' && DRAWER_OPEN && !document.getElementById('branch-menu') && document.getElementById('dlg').hidden) closeDrawer();
+});
+window.addEventListener('beforeunload', function (e) { if (CHANGES) { e.preventDefault(); e.returnValue = ''; } });
+
 // Filled in by the History and Compare tasks.
 function renderHistory() { document.getElementById('vcs').innerHTML = ''; }
 function renderCompare() { document.getElementById('vcs').innerHTML = ''; }

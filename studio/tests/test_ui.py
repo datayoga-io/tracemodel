@@ -66,6 +66,7 @@ def test_branch_menu_lists_branches_and_switches(page):
     page.click('.branch-row[data-branch="agent/price-review"]')
     page.wait_for_function("document.querySelector('#branch .bn').textContent === 'agent/price-review'")
     assert page.locator("#branch-menu").count() == 0
+    page.wait_for_selector("#branch-banner:not([hidden])")
     assert "ahead of main" in page.inner_text("#branch-banner")
 
 
@@ -98,4 +99,62 @@ def test_page_has_no_console_errors(page):
     page.click("#branch")
     page.keyboard.press("Escape")
     assert page.locator("#branch-menu").count() == 0
+    assert page.errors == []
+
+
+# == the changes bar and drawer ==
+def put(page, item, line, value):
+    page.request.put(page.base + "/api/value", data={"item": item, "coords": {"line": line}, "value": value})
+
+
+def with_two_changes(page):
+    put(page, "price_rate", "L11", 0.3)
+    put(page, "price_rate", "L05", 0.55)
+    page.reload()
+    page.wait_for_selector("#grid .tabulator-row")
+
+
+def test_editing_a_cell_shows_the_bar_and_the_drawer_diff(page):
+    assert page.locator("#changebar").is_hidden()
+    with_two_changes(page)
+    assert "2 pending changes" in page.inner_text("#changebar") and "main" in page.inner_text("#changebar")
+    page.click("#review-changes")
+    page.wait_for_selector("#drawer .diff-row")
+    assert page.locator("#drawer .diff-row").count() == 2
+    text = page.inner_text("#drawer")
+    assert "price_rate" in text and "0.3" in text and "0.55" in text
+    assert page.locator("#drawer .diff-before").count() == 1   # L11 had no value before
+
+
+def test_commit_is_disabled_without_a_summary(page):
+    with_two_changes(page)
+    page.click("#review-changes")
+    assert page.is_disabled("#commit-go")
+    page.fill("#commit-summary", "   ")
+    assert page.is_disabled("#commit-go")
+    page.fill("#commit-summary", "Raise two rates")
+    assert page.is_enabled("#commit-go")
+    assert "Commit to main" in page.inner_text("#commit-go")
+
+
+def test_commit_clears_the_bar_and_discard_asks_first(page):
+    with_two_changes(page)
+    page.click("#changebar [data-discard-ask]")
+    page.wait_for_selector("#dlg:not([hidden])")
+    page.click("[data-dlg-cancel]")
+    assert page.locator("#changebar").is_visible()
+    page.click("#review-changes")
+    page.fill("#commit-summary", "Raise two rates")
+    page.fill("#commit-desc", "Cost plan, revision C")
+    page.click("#commit-go")
+    page.wait_for_selector("#changebar", state="hidden")
+    assert page.locator("#drawer").is_hidden()
+    log = page.request.get(page.base + "/api/log").json()
+    assert log[0]["message"].startswith("Raise two rates") and "revision C" in log[0]["message"]
+    put(page, "price_rate", "L11", 0.4)
+    page.reload()
+    page.wait_for_selector("#changebar")
+    page.click("#changebar [data-discard-ask]")
+    page.click("#dlg-go")
+    page.wait_for_selector("#changebar", state="hidden")
     assert page.errors == []
