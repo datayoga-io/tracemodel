@@ -260,14 +260,14 @@ def formula_of(page, item):
 
 def test_formula_dialog_uses_monaco_and_saves(page):
     try:
-        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)  # noqa: S310
+        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)
     except OSError:
         pytest.skip("Monaco's CDN is not reachable from here")
     page.evaluate("openEditFormula('payment_amount')")
     page.wait_for_selector("#dlg .monaco-editor", timeout=20000)
     assert page.evaluate("monaco.editor.getEditors().length") == 1
     assert "price_rate" in page.evaluate("monaco.editor.getEditors()[0].getValue()")
-    page.evaluate("monaco.editor.getEditors()[0].setValue(%r)" % NEW_FORMULA)
+    page.evaluate(f"monaco.editor.getEditors()[0].setValue({NEW_FORMULA!r})")
     page.click("#dlg-form button[type=submit]")
     page.wait_for_selector("#dlg", state="hidden")
     assert formula_of(page, "payment_amount") == NEW_FORMULA
@@ -297,7 +297,7 @@ def test_formula_dialog_falls_back_to_a_textarea_when_the_cdn_is_blocked(page):
 
 def test_the_editor_suggests_the_models_item_names(page):
     try:
-        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)  # noqa: S310
+        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)
     except OSError:
         pytest.skip("Monaco's CDN is not reachable from here")
     page.evaluate("openEditFormula('payment_amount')")
