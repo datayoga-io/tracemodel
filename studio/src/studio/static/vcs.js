@@ -126,6 +126,9 @@ document.addEventListener('keydown', function (e) {
 // ---- pending changes: a bar at the foot of the window, and a drawer to review and commit them ----
 var DRAWER_OPEN = false;
 
+// A number as people read it: no float noise (215.20000000000002), at most four decimals.
+function shown(v) { return typeof v === 'number' ? v.toLocaleString('en-US', { maximumFractionDigits: 4 }) : String(v); }
+
 function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 
 function renderChangeBar() {
@@ -151,8 +154,8 @@ function diffRows(rows) {
     mine.forEach(function (r) {
       html += '<div class="diff-row ' + esc(r.change) + '"><div class="dr-t"><span class="num">' + esc(r.title) + '</span> <span class="chip">' + esc(r.change) + '</span>' +
         (r.note ? ' <span class="sub">' + esc(r.note) + '</span>' : '') + '</div>' +
-        (r.before !== null && r.before !== undefined ? '<div class="diff-before num">' + esc(r.before) + '</div>' : '') +
-        (r.after !== null && r.after !== undefined ? '<div class="diff-after num">' + esc(r.after) + '</div>' : '') + '</div>';
+        (r.before !== null && r.before !== undefined ? '<div class="diff-before num">' + esc(shown(r.before)) + '</div>' : '') +
+        (r.after !== null && r.after !== undefined ? '<div class="diff-after num">' + esc(shown(r.after)) + '</div>' : '') + '</div>';
     });
   });
   return html || '<p class="hint">Nothing changed.</p>';
@@ -287,8 +290,8 @@ function changeRow(i) {
   return '<div class="change-row ' + esc(state) + '" data-target="' + esc(i.target) + '">' +
     '<div class="dr-t"><span class="num">' + esc(i.title) + '</span> <span class="chip">' + esc(i.change) + '</span> <span class="chip st ' + esc(state) + '">' + esc(state) + '</span>' +
     ' <span class="sub">by ' + esc(i.author) + (i.by && !i.own ? ' · ' + esc(state) + ' by ' + esc(i.by) : '') + '</span><span class="grow"></span>' + actions + '</div>' +
-    (i.before !== null && i.before !== undefined ? '<div class="diff-before num">' + esc(i.before) + '</div>' : '') +
-    (i.after !== null && i.after !== undefined ? '<div class="diff-after num">' + esc(i.after) + '</div>' : '') +
+    (i.before !== null && i.before !== undefined ? '<div class="diff-before num">' + esc(shown(i.before)) + '</div>' : '') +
+    (i.after !== null && i.after !== undefined ? '<div class="diff-after num">' + esc(shown(i.after)) + '</div>' : '') +
     (i.note ? '<div class="cnote">' + esc(i.note) + '</div>' : '') +
     i.comments.map(function (c) { return '<div class="comment">' + esc(c) + '</div>'; }).join('') + '</div>';
 }
@@ -313,7 +316,7 @@ function renderCompare() {
     if (!c.items.length) html += '<p class="hint">' + esc(name) + ' changes nothing against main.</p>';
     if (c.calculated.length) {
       html += '<h3 class="dg">Calculated cells it moves <span class="chip">' + c.calculated.length + '</span></h3>' + c.calculated.slice(0, 30).map(function (k) {
-        return '<div class="calc-row"><span class="num">' + esc(k.target) + '</span> <span class="diff-before num">' + esc(k.before === null ? '—' : k.before) + '</span> <span class="diff-after num">' + esc(k.after === null ? '—' : k.after) + '</span>' +
+        return '<div class="calc-row"><span class="num">' + esc(k.title) + '</span> <span class="diff-before num">' + esc(k.before === null ? '—' : shown(k.before)) + '</span> <span class="diff-after num">' + esc(k.after === null ? '—' : shown(k.after)) + '</span>' +
           (k.waiting.length ? ' <span class="sub">rests on ' + plural(k.waiting.length, 'undecided change') + '</span>' : '') + '</div>';
       }).join('') + (c.calculated.length > 30 ? '<p class="hint">and ' + (c.calculated.length - 30) + ' more</p>' : '');
     }

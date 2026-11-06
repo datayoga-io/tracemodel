@@ -267,7 +267,7 @@ class Studio:
                            "before": _show(i.before, i.kind), "after": _show(i.after, i.kind), "author": i.author,
                            "commit": i.commit[:8], "decision": i.decision, "by": i.by, "note": i.note,
                            "comments": list(i.comments), "own": i.author == self.repo.author} for i in report.items],
-                "calculated": [{"target": c.target, "change": c.change, "before": _json(c.before), "after": _json(c.after),
+                "calculated": [{"target": c.target, "title": _title(c.target), "change": c.change, "before": _json(c.before), "after": _json(c.after),
                                 "waiting": list(c.because)} for c in report.calculated],
                 "conflicts": [{"target": c.target, "title": _title(c.target), "base": _show(c.base, c.target),
                                "ours": _show(c.ours, c.target), "theirs": _show(c.theirs, c.target)} for c in conflicts],
@@ -469,12 +469,12 @@ def _rows(ops: Any) -> list[dict[str, Any]]:
 
 
 def _title(target: str) -> str:
-    """"value:price_rate[line=L05]" as "price_rate · L05"; other targets as they are."""
+    """A change's target as people read it: "price_rate · L05" for a value or calculated cell, "Column price_rate" for an item."""
     kind, _, rest = target.partition(":")
-    if kind == "value" and "[" in rest:
+    if kind in ("value", "calc") and "[" in rest:
         item, _, coords = rest.partition("[")
         return item + " · " + " · ".join(c.partition("=")[2] for c in coords.rstrip("]").split(", "))
-    return target
+    return {"item": "Column ", "dimension": "Dimension ", "check": "Check "}.get(kind, f"{kind} ") + rest if rest else target
 
 
 def _show(data: Any, kind: str) -> Any:

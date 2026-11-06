@@ -84,7 +84,7 @@ var FormulaEditor = (function () {
       var ed = monaco.editor.create(box, {
         value: value, language: 'python', theme: dark ? 'vs-dark' : 'vs', minimap: { enabled: false }, wordWrap: 'on', lineNumbers: 'off',
         scrollBeyondLastLine: false, automaticLayout: true, fontFamily: '"IBM Plex Mono", ui-monospace, monospace', fontSize: 13, tabSize: 4,
-        renderLineHighlight: 'none', ariaLabel: 'Formula', quickSuggestions: { strings: true, other: true }
+        renderLineHighlight: 'none', glyphMargin: false, folding: false, lineDecorationsWidth: 8, lineNumbersMinChars: 0, ariaLabel: 'Formula', quickSuggestions: { strings: true, other: true }
       });
       if (opts.onChange) ed.onDidChangeModelContent(function () { opts.onChange(ed.getValue()); });
       return { kind: 'monaco', getValue: function () { return ed.getValue(); }, setValue: function (v) { ed.setValue(v); }, focus: function () { ed.focus(); }, dispose: function () { ed.dispose(); } };
