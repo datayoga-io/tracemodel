@@ -11,7 +11,8 @@ cd studio
 uv run tracemodel-studio            # http://127.0.0.1:8000
 uv run tracemodel-studio --port 8765 --author "your name"
 uv run tracemodel-studio path/to/repo   # a repo made with tm.Repo.open; its title and views come from studio.json beside its log
-uv run pytest                       # the studio's tests
+uv run pytest                       # the API tests
+uv run --with playwright python -m pytest tests/test_ui.py   # the page, in Chrome (skipped without it)
 ```
 
 The studio needs the pointer work in the library (`tm.Ref`, and formulas that follow a pointer),
@@ -24,7 +25,7 @@ which the sample uses.
 | `src/studio/sample.py` | The sample model, built in a repo as a short history of commits by three authors: the dimensions, items with their formulas, the checks, and the values with their sources. The studio's title and saved views for it (the tables come from the model). |
 | `src/studio/service.py` | What the grid asks of a model, as plain data. Everything goes through the library's public API, except one read of a calculated cell's exact reads (`Model._deps`), noted in the code. |
 | `src/studio/app.py` | The FastAPI app: the API below, and the page. |
-| `src/studio/static/` | The page: `index.html`, `app.css`, `app.js`. No build step, no framework. The grid is [Tabulator](https://tabulator.info) 6.4.0 (MIT), kept in `static/vendor/` so the page works offline. |
+| `src/studio/static/` | The page: `index.html`, `app.css`, and `app.js` (the grid), `vcs.js` (branches, changes, history, compare), `formula-editor.js` (Monaco) and `ux.js`. No build step, no framework. The grid is [Tabulator](https://tabulator.info) 6.4.0 (MIT), kept in `static/vendor/` so the page works offline. |
 
 ## The API
 
@@ -37,7 +38,27 @@ which the sample uses.
 | `PUT /api/value` | Change a cell: `{item, coords, value}`, `nil: true` to enter nil, `value: null` to clear. A refused value is a 422 with the model's reason. |
 | `POST /api/discard` | Drop the uncommitted changes. |
 | `POST /api/commit` | Commit them: `{message}`. |
-| `GET /api/log` | The commits, newest first. |
+| `GET /api/log?branch=` | The commits of a branch (the checked-out one by default), newest first. |
+| `GET /api/changes` | The uncommitted changes, one row per object, with what it was and what it is now. |
+| `GET /api/commits/{id}` | One commit with its changes. |
+| `GET /api/branches` | The branches, the checked-out one marked, and how many commits each has that `main` lacks. |
+| `POST /api/branches` | `{name}`: a branch from the checked-out one, which is then checked out. A name has no spaces; `feat/x` is fine. |
+| `POST /api/checkout` | `{name}`: check out a branch. Refused while changes are pending. |
+| `DELETE /api/branches?name=` | Delete a branch (not `main`, not the checked-out one). |
+| `GET /api/compare?branch=&onto=main` | What a branch changes against `main`, object by object with who decided each, the calculated cells it moves, any conflicts, and whether it can merge and why not. |
+| `POST /api/review` | `{branch, action, scopes, note}`: `accept`, `reject` or `comment` on changes (their `target`s from compare, or `"*"` for all). Nobody's ruling counts on their own change. |
+| `POST /api/merge` | `{branch, message}`: land the accepted changes on `main` as one commit. Refused, with the library's reason, when a check newly fails, an accepted change conflicts, or changes are pending. |
+
+## Version control
+
+The page borrows GitHub's shapes for what the library already does (a repo is a log with branches, review and approve):
+
+- **Branch menu** (top left): the branches with how far ahead of `main` each is; type a name to create one. Switching is refused, with the reason, while changes are pending. A banner says when you are not on `main`.
+- **Pending changes**: a bar at the foot of the window counts them. *Review changes* opens a drawer listing each one as before/after, with a summary and description to commit, as in GitHub Desktop. *Discard* asks first.
+- **History**: the commits of the branch; open one to see what it changed.
+- **Compare**: a branch against `main`, as a pull request reads. Each change by someone else can be accepted, rejected or commented on; your own are accepted by you. *Merge into main* lands what was accepted as one commit, re-running the checks. The sample has such a branch, `agent/price-review`, made by an agent.
+
+Formulas are edited in [Monaco](https://microsoft.github.io/monaco-editor/) (the VS Code editor), loaded from jsDelivr at a pinned version, with completions for the model's item and dimension names. Offline, it falls back to a plain textarea; the model checks the formula when you save either way.
 
 ## How the page works
 
