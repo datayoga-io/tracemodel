@@ -158,3 +158,29 @@ def test_commit_clears_the_bar_and_discard_asks_first(page):
     page.click("#dlg-go")
     page.wait_for_selector("#changebar", state="hidden")
     assert page.errors == []
+
+
+# == history ==
+def test_history_lists_commits_and_expands_one(page):
+    page.click('#tabs [data-tab="history"]')
+    page.wait_for_selector(".commit-row")
+    assert page.locator(".commit-row").count() == 13
+    assert page.locator("#model-tab").is_hidden()
+    first = page.locator(".commit-row").first
+    first.click()
+    page.wait_for_selector(".commit-detail .diff-row")
+    assert page.locator(".commit-detail .diff-row").count() >= 1
+    first.click()
+    assert page.locator(".commit-detail").count() == 0
+
+
+def test_a_message_with_markup_is_text(page):
+    put(page, "price_rate", "L11", 0.3)
+    page.request.post(page.base + "/api/commit", data={"message": "<img src=x onerror=window.pwned=1>"})
+    page.reload()
+    page.wait_for_selector("#grid .tabulator-row")
+    page.click('#tabs [data-tab="history"]')
+    page.wait_for_selector(".commit-row")
+    assert "<img src=x" in page.inner_text(".commit-row")
+    assert page.locator("#vcs img").count() == 0
+    assert page.evaluate("window.pwned") is None

@@ -220,5 +220,53 @@ document.addEventListener('keydown', function (e) {
 window.addEventListener('beforeunload', function (e) { if (CHANGES) { e.preventDefault(); e.returnValue = ''; } });
 
 // Filled in by the History and Compare tasks.
-function renderHistory() { document.getElementById('vcs').innerHTML = ''; }
+// ---- History: the commits of the checked-out branch, newest first; one opens to show what it changed ----
+function ago(iso) {
+  var t = Date.parse(iso);
+  if (isNaN(t)) return iso;
+  var s = Math.max(0, (Date.now() - t) / 1000);
+  var u = [[31536000, 'year'], [2592000, 'month'], [86400, 'day'], [3600, 'hour'], [60, 'minute']];
+  for (var i = 0; i < u.length; i++) if (s >= u[i][0]) return plural(Math.floor(s / u[i][0]), u[i][1]) + ' ago';
+  return 'just now';
+}
+
+function renderHistory() {
+  var v = document.getElementById('vcs'), b = currentBranch();
+  var name = b ? b.name : (DEF ? DEF.branch : 'main');
+  return api('GET', '/api/log?branch=' + encodeURIComponent(name)).then(function (log) {
+    if (TAB !== 'history') return;
+    v.innerHTML = '<div class="vcs-h"><h2>Commits on <span class="num">' + esc(name) + '</span></h2><span class="sub">' + plural(log.length, 'commit') + '</span></div>' +
+      '<div class="commits">' + (log.length ? log.map(function (c) {
+        var lines = String(c.message).split('\n'), summary = lines[0];
+        return '<div class="commit" data-commit-box="' + esc(c.id) + '"><button type="button" class="commit-row" data-commit-id="' + esc(c.id) + '" aria-expanded="false">' +
+          '<span class="cm">' + esc(summary) + '</span><span class="sub">' + esc(c.author) + ' · <time title="' + esc(c.at) + '">' + esc(ago(c.at)) + '</time> · ' + plural(c.changes, 'change') + '</span>' +
+          '<span class="chip num" data-copy="' + esc(c.id) + '" title="Copy the commit id">' + esc(c.id) + '</span></button></div>';
+      }).join('') : '<p class="hint">No commits yet.</p>') + '</div>';
+  });
+}
+
+function toggleCommit(id) {
+  var box = document.querySelector('[data-commit-box="' + id.replace(/["\\]/g, '') + '"]');
+  if (!box) return;
+  var row = box.querySelector('.commit-row'), open = box.querySelector('.commit-detail');
+  if (open) { open.remove(); row.setAttribute('aria-expanded', 'false'); return; }
+  row.setAttribute('aria-expanded', 'true');
+  api('GET', '/api/commits/' + encodeURIComponent(id)).then(function (c) {
+    var d = document.createElement('div');
+    d.className = 'commit-detail';
+    var more = String(c.message).split('\n').slice(1).join('\n').trim();
+    d.innerHTML = (more ? '<p class="cmsg">' + esc(more) + '</p>' : '') + diffRows(c.rows);
+    box.appendChild(d);
+  }).catch(function (e) { notify(e.message); });
+}
+
+document.addEventListener('click', function (e) {
+  var chip = e.target.closest('[data-copy]');
+  if (chip) {
+    try { navigator.clipboard.writeText(chip.dataset.copy); notify('Copied ' + chip.dataset.copy, true); } catch (err) { /* no clipboard here */ }
+    e.stopPropagation(); return;
+  }
+  var row = e.target.closest('[data-commit-id]');
+  if (row) toggleCommit(row.dataset.commitId);
+});
 function renderCompare() { document.getElementById('vcs').innerHTML = ''; }
