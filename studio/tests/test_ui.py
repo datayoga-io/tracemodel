@@ -11,6 +11,7 @@ import pytest
 
 pytest.importorskip("playwright")
 import uvicorn
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 from studio.app import create_app, sample_studio
 
