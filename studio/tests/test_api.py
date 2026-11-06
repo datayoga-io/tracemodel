@@ -397,3 +397,64 @@ def test_a_slash_in_a_branch_name_works(client):
     assert client.post("/api/checkout", json={"name": "feat/x"}).status_code == 200
     client.post("/api/checkout", json={"name": "main"})
     assert client.delete("/api/branches", params={"name": "feat/x"}).status_code == 200
+
+
+# == pending changes, history, commit detail ==
+def changes(client):
+    return client.get("/api/changes").json()
+
+
+def test_changes_lists_a_pending_value_with_before_and_after(client):
+    assert changes(client)["rows"] == []
+    edit(client, value=0.3)                       # L11 had no price rate
+    edit(client, line="L05", value=0.5)           # L05 had 0.45
+    edit(client, line="L05", value=0.55)          # a second edit of the same cell is still one change
+    got = changes(client)
+    assert got["branch"] == "main"
+    rows = {r["title"]: r for r in got["rows"]}
+    assert len(rows) == 2
+    new = next(r for t, r in rows.items() if "L11" in t)
+    old = next(r for t, r in rows.items() if "L05" in t)
+    assert (new["kind"], new["change"], new["before"], new["after"]) == ("value", "added", None, 0.3)
+    assert (old["change"], old["before"], old["after"]) == ("changed", 0.45, 0.55)
+    assert "price_rate" in new["title"]
+
+
+def test_an_edit_put_back_is_still_a_change_of_source(client):
+    edit(client, line="L05", value=0.5)
+    edit(client, line="L05", value=0.45)
+    (row,) = changes(client)["rows"]
+    assert row["before"] == row["after"] == 0.45 and row["note"] == "source changed"
+
+
+def test_changes_is_empty_after_commit(client):
+    edit(client)
+    client.post("/api/commit", json={"message": "a rate"})
+    assert changes(client)["rows"] == []
+
+
+def test_commit_detail_has_rows_of_that_commit(client):
+    edit(client)
+    made = client.post("/api/commit", json={"message": "a rate"}).json()
+    got = client.get(f"/api/commits/{made['id']}").json()
+    assert got["message"] == "a rate" and got["author"] == "tester"
+    assert [r["after"] for r in got["rows"]] == [0.3] and got["rows"][0]["kind"] == "value"
+
+
+def test_log_of_another_branch(client):
+    client.post("/api/branches", json={"name": "side"})
+    edit(client)
+    client.post("/api/commit", json={"message": "on side"})
+    client.post("/api/checkout", json={"name": "main"})
+    assert client.get("/api/log").json()[0]["message"] != "on side"
+    assert client.get("/api/log", params={"branch": "side"}).json()[0]["message"] == "on side"
+
+
+def test_unknown_commit_is_404(client):
+    assert client.get("/api/commits/deadbeef").status_code == 404
+
+
+def test_definition_changes_show_as_rows(client):
+    client.patch("/api/items/price_rate", json={"description": "Rate"})
+    row = changes(client)["rows"][0]
+    assert row["kind"] == "item" and row["change"] == "changed" and "price_rate" in row["title"]

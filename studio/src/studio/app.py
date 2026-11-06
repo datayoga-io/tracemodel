@@ -8,6 +8,8 @@
     POST /api/discard    drop the uncommitted changes
     POST /api/commit     commit them with a message
     GET  /api/log        the commits (of a branch, by ?branch=)
+    GET  /api/changes    the uncommitted changes, one row per object
+    GET  /api/commits/x  one commit with its changes
     GET  /api/branches   the branches, the checked-out one marked, and how far each is ahead of main
     POST /api/branches   make a branch from the checked-out one and check it out
     POST /api/checkout   check out another branch (refused while changes are pending)
@@ -187,6 +189,17 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     @app.get("/api/log")
     def log(branch: str | None = None) -> list[dict[str, Any]]:
         return studio.log(branch)
+
+    @app.get("/api/changes")
+    def changes() -> dict[str, Any]:
+        return studio.changes()
+
+    @app.get("/api/commits/{commit}")
+    def commit_detail(commit: str) -> dict[str, Any]:
+        try:
+            return studio.commit_detail(commit)
+        except tm.LogError:
+            raise HTTPException(404, f"no commit {commit}") from None
 
     @app.get("/api/branches")
     def branches() -> list[dict[str, Any]]:

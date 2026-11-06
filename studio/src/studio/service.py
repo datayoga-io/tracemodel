@@ -231,6 +231,18 @@ class Studio:
         with self.lock:
             return [_commit(c) for c in self.repo.log(branch)]
 
+    # == what changed ==
+    def changes(self) -> dict[str, Any]:
+        """The changes not yet committed, one row per object (an object edited twice is one change)."""
+        with self.lock:
+            self.repo.model  # noqa: B018 - make sure the model is built before reading its journal
+            return {"branch": self.repo.branch, "rows": _rows(self.repo.status())}
+
+    def commit_detail(self, commit: str) -> dict[str, Any]:
+        with self.lock:
+            info = self.repo.show(commit)
+            return {**_commit(info), "rows": _rows(info.ops)}
+
     # == branches ==
     def branches(self) -> list[dict[str, Any]]:
         """Every branch, the checked-out one marked, with how many commits it has that `main` lacks."""
@@ -340,7 +352,7 @@ def _reads(m: tm.Model, item: tm.Item, coords: dict[str, str]) -> list[dict[str,
     except tm.TraceModelError:
         pass
     out, seen = [], set()
-    for cell, at in m._deps.get((item.name, tuple(coords[d] for d in item.dims)), []):  # noqa: SLF001
+    for cell, at in m._deps.get((item.name, tuple(coords[d] for d in item.dims)), []):
         try:
             full = cell.resolve(at)
         except tm.TraceModelError:
@@ -372,6 +384,44 @@ def _version(v: tm.Version) -> dict[str, Any]:
     if "formula" in data:
         return {**base, "value": data["formula"], "source": data.get("source")}
     return {**base, "value": data.get("value"), "nil": data.get("value") is None, "source": data.get("source")}
+
+
+def _rows(ops: Any) -> list[dict[str, Any]]:
+    """Ops as rows a person reads: one per object, from how it was before the first op to after the last."""
+    first: dict[str, Any] = {}
+    last: dict[str, Any] = {}
+    for op in ops:
+        first.setdefault(op.target, op)
+        last[op.target] = op
+    rows = []
+    for target, a in first.items():
+        b = last[target]
+        before, after = _show(a.old, a.kind), _show(b.new, b.kind)
+        change = "added" if a.old is None else "removed" if b.new is None else "changed"
+        if a.old == b.new:
+            continue
+        kind = target.split(":", 1)[0]
+        title = target
+        if kind == "value":
+            title = f"{a.key['item']} · " + " · ".join(a.key["coords"].values())
+        rows.append({"target": target, "kind": kind, "change": change, "title": title, "before": before, "after": after,
+                     "note": "source changed" if change == "changed" and before == after else ""})
+    return rows
+
+
+def _show(data: Any, kind: str) -> Any:
+    """An object's state as one thing to print: a value or `= formula`, else a short line about the definition."""
+    if data is None:
+        return None
+    if kind.startswith("value"):
+        if "formula" in data:
+            return "= " + data["formula"]
+        return data["value"] if data.get("value") is not None else "—"
+    if kind.startswith("item"):
+        return " · ".join(x for x in (data.get("description"), data.get("dtype"), "= " + data["formula"] if data.get("formula") else "") if x)
+    if kind.startswith(("dimension", "coords")):
+        return data.get("description") or f"{len(data.get('coords', []))} labels" if isinstance(data, dict) else "a dimension"
+    return "a definition"
 
 
 def _commit(c: tm.CommitInfo) -> dict[str, Any]:
