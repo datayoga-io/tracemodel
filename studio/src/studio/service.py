@@ -54,7 +54,7 @@ class Studio:
                 for labels in itertools.product(*(m.dimensions[d].coords for d in item.dims)):
                     cells["|".join(labels)] = _cell(m, item, dict(zip(item.dims, labels)))
                 out[name] = cells
-            return {"cells": out, "pending": sorted(self._pending(m)), "changes": len(self.repo.status()),
+            return {"cells": out, "pending": sorted(self._pending(m)), "changes": len(_rows(self.repo.status())) or len(self.repo.status()),
                     "head": self.repo.head[:8]}
 
     def _pending(self, m: tm.Model) -> set[str]:
@@ -249,6 +249,8 @@ class Studio:
             self._known(branch, onto)
             report = self.repo.review(branch, onto)
             conflicts = self.repo.conflicts(branch, onto)
+            differs = {c.target for c in self.repo.diff(onto, branch)}   # what main doesn't have yet: a merged change drops out
+            report.items = [i for i in report.items if i.target in differs]
             accepted = {i.target for i in report.accepted()}
             clash = [c for c in conflicts if c.target in accepted]
             if not report.items:
@@ -291,6 +293,8 @@ class Studio:
         with self.lock:
             self._known(branch)
             done = self.repo.approve(branch, MAIN, message=message.strip() or None)
+            if done.commit is None:
+                raise tm.LogError(f"everything accepted on {branch!r} is already on {MAIN!r}")
             return {"commit": _commit(done.commit) if done.commit else None, "landed": list(done.landed),
                     "left": list(done.left)}
 
@@ -464,7 +468,7 @@ def _rows(ops: Any) -> list[dict[str, Any]]:
             continue
         kind = target.split(":", 1)[0]
         rows.append({"target": target, "kind": kind, "change": change, "title": _title(target), "before": before, "after": after,
-                     "note": "source changed" if change == "changed" and before == after else ""})
+                     "note": _note(kind, change, a, b, before, after)})
     return rows
 
 
@@ -477,6 +481,18 @@ def _title(target: str) -> str:
     return {"item": "Column ", "dimension": "Dimension ", "check": "Check "}.get(kind, f"{kind} ") + rest if rest else target
 
 
+def _note(kind: str, change: str, first: Any, last: Any, before: Any, after: Any) -> str:
+    """What to say when a changed object looks the same before and after: a value's source changed; for a
+    definition, which of its parts did."""
+    if change != "changed" or before != after:
+        return ""
+    if kind == "value":
+        return "source changed"
+    a, b = first.old or {}, last.new or {}
+    parts = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k)) if isinstance(a, dict) and isinstance(b, dict) else []
+    return "changed: " + ", ".join(parts) if parts else ""
+
+
 def _show(data: Any, kind: str) -> Any:
     """An object's state as one thing to print: a value or `= formula`, else a short line about the definition."""
     if data is None:
@@ -486,9 +502,12 @@ def _show(data: Any, kind: str) -> Any:
             return "= " + data["formula"]
         return data["value"] if data.get("value") is not None else "—"
     if kind.startswith("item"):
-        return " · ".join(x for x in (data.get("description"), data.get("dtype"), "= " + data["formula"] if data.get("formula") else "") if x)
+        attrs = data.get("attrs") or {}
+        return " · ".join(x for x in (data.get("description"), data.get("dtype"), "→ " + data["ref"] if data.get("ref") else "",
+                                      attrs.get("unit", ""), "= " + data["formula"] if data.get("formula") else "") if x)
     if kind.startswith(("dimension", "coords")):
-        return data.get("description") or f"{len(data.get('coords', []))} labels" if isinstance(data, dict) else "a dimension"
+        n = len(data.get("coords", []))
+        return " · ".join(x for x in (data.get("description"), f"{n} labels" if n else "") if x) or "a dimension"
     return "a definition"
 
 

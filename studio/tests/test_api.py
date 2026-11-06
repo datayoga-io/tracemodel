@@ -585,3 +585,41 @@ def test_a_merge_that_breaks_a_check_is_422_and_changes_nothing(client):
     r = merge(client, "x", "pricey")
     assert r.status_code == 422 and "breaks checks" in r.json()["detail"]
     assert rate(client, "L03") == 0.05
+
+
+# == found by the final review ==
+def test_after_a_merge_compare_is_not_mergeable_and_merging_again_is_refused(client):
+    rule(client, "accept", ["*"])
+    assert merge(client).status_code == 200
+    got = compare(client)
+    assert got["items"] == [] and got["mergeable"] is False
+    again = merge(client)
+    assert again.status_code == 422 and "already" in again.json()["detail"]
+
+
+def test_after_a_partial_merge_only_the_rejected_change_is_left(client):
+    rule(client, "accept", ["*"])
+    target = next(i["target"] for i in compare(client)["items"] if "L06" in i["target"])
+    rule(client, "reject", [target])
+    merge(client)
+    got = compare(client)
+    assert [i["target"] for i in got["items"]] == [target]
+    assert got["mergeable"] is False and "accepted" in got["reason"]
+
+
+def test_a_definition_change_that_the_summary_cannot_show_is_not_called_a_source_change(client):
+    client.patch("/api/items/price_rate", json={"unit": "pct"})
+    row = changes(client)["rows"][0]
+    assert row["note"] != "source changed" and row["before"] != row["after"]
+
+
+def test_a_new_label_shows_in_the_summary_of_its_dimension(client):
+    client.post("/api/members", json={"dim": "line", "code": "L99", "description": "Spare"})
+    row = next(r for r in changes(client)["rows"] if r["kind"] == "dimension")
+    assert row["before"] != row["after"] and row["note"] != "source changed"
+
+
+def test_the_pending_count_is_the_number_of_rows_in_the_drawer(client):
+    edit(client, value=0.3)
+    edit(client, value=0.31)
+    assert cells(client)["changes"] == len(changes(client)["rows"]) == 1

@@ -35,6 +35,7 @@ function setTab(name) {
     if (b.dataset.tab === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   document.getElementById('model-tab').hidden = name !== 'model';
+  if (name !== 'model') selCell = null;
   var v = document.getElementById('vcs');
   v.hidden = name === 'model';
   if (name !== 'model') { sel = null; v.innerHTML = '<p class="hint">Loading…</p>'; vcsRefresh(); }
@@ -300,7 +301,8 @@ function renderCompare() {
   var v = document.getElementById('vcs'), name = compareBranch();
   if (!name) { v.innerHTML = '<p class="hint">There is no other branch to compare. Make one from the branch menu.</p>'; return Promise.resolve(); }
   return api('GET', '/api/compare?branch=' + encodeURIComponent(name)).then(function (c) {
-    if (TAB !== 'compare') return;
+    if (TAB !== 'compare' || name !== COMPARE) return;   // an answer for a branch no longer chosen
+    v.dataset.branch = name;
     var opts = BRANCHES.filter(function (b) { return !b.default; }).map(function (b) {
       return '<option value="' + esc(b.name) + '"' + (b.name === name ? ' selected' : '') + '>' + esc(b.name) + '</option>';
     }).join('');
@@ -333,7 +335,7 @@ function renderCompare() {
 }
 
 function ruleOn(action, scopes, note) {
-  return api('POST', '/api/review', { branch: compareBranch(), action: action, scopes: scopes, note: note || '' });
+  return api('POST', '/api/review', { branch: document.getElementById('vcs').dataset.branch, action: action, scopes: scopes, note: note || '' });
 }
 
 function askComment(target) {
@@ -357,7 +359,7 @@ document.addEventListener('click', function (e) {
     ruleOn(t.id === 'accept-all' ? 'accept' : 'reject', ['*']).then(renderCompare).catch(function (x) { notify(x.message); }); return;
   }
   if (t.id === 'merge-go') {
-    var name = compareBranch(), msg = document.getElementById('merge-msg').value;
+    var name = document.getElementById('vcs').dataset.branch, msg = document.getElementById('merge-msg').value;
     api('POST', '/api/merge', { branch: name, message: msg }).then(function (r) {
       notify('Merged ' + plural(r.landed.length, 'change') + ' into main' + (r.commit ? ' as ' + r.commit.id : '') + '.', true);
       return refreshAll();

@@ -1172,7 +1172,7 @@ document.addEventListener('change', function (e) {
 document.addEventListener('keydown', function (e) {
   if (e.key === 'Escape' && (menu || pickOpen)) { menu = null; pickOpen = null; render(); return; }
   var tag = e.target.tagName;
-  if (e.key === 'Enter' && selCell && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'BUTTON' && !e.target.closest('.wchip')) selCell.edit();
+  if (e.key === 'Enter' && selCell && TAB === 'model' && document.getElementById('dlg').hidden && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'BUTTON' && tag !== 'TEXTAREA' && !e.target.closest('.wchip')) selCell.edit();
 });
 // Drag and drop between and within the wells. The chip's menu does the same without dragging.
 document.addEventListener('dragstart', function (e) {

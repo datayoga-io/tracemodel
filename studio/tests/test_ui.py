@@ -357,3 +357,35 @@ def test_the_intro_is_folded_away_and_headers_have_tooltips(page):
     assert page.evaluate("document.getElementById('about').open") is False
     assert page.locator(".tabulator-header .htip[title]").count() >= 1
     assert page.get_attribute("#toast", "aria-live") == "polite"
+
+
+# == found by the final review ==
+def test_enter_in_a_textarea_does_not_open_the_cell_editor(page):
+    put(page, "price_rate", "L11", 0.3)
+    page.reload()
+    page.wait_for_selector("#grid .tabulator-row")
+    open_view(page, "Payment line")
+    page.locator('.tabulator-cell:text-is("0.05")').first.click()
+    page.click("#review-changes")
+    page.click("#commit-desc")
+    page.keyboard.type("one")
+    page.keyboard.press("Enter")
+    page.keyboard.type("two")
+    assert page.input_value("#commit-desc") == "one\ntwo"
+    assert page.locator(".tabulator-cell.tabulator-editing").count() == 0
+
+
+def test_a_slow_answer_for_the_branch_left_behind_does_not_replace_the_one_chosen(page):
+    page.request.post(page.base + "/api/branches", data={"name": "zz"})
+    page.request.post(page.base + "/api/checkout", data={"name": "main"})
+    page.reload()
+    page.wait_for_selector("#grid .tabulator-row")
+    page.evaluate("""(() => { const f = window.fetch; window.fetch = (u, o) => String(u).includes('compare?branch=agent')
+        ? new Promise(r => setTimeout(r, 1500)).then(() => f(u, o)) : f(u, o); })()""")
+    page.click('#tabs [data-tab="compare"]')
+    page.wait_for_selector("#compare-branch, #vcs .hint")
+    page.select_option("#compare-branch", "zz")
+    page.wait_for_timeout(2500)
+    assert page.input_value("#compare-branch") == "zz"
+    assert page.get_attribute("#vcs", "data-branch") == "zz"
+    assert page.locator(".change-row").count() == 0
