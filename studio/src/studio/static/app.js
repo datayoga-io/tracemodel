@@ -971,14 +971,20 @@ function openEditItem(name) {
 }
 
 function openEditFormula(name) {
-  var it = ITEMS[name];
-  openDialog('Formula of ' + name, '<form id="dlg-form" class="dlg-form">' + field('Formula', '<textarea id="f-formula" rows="8" spellcheck="false">' + esc(it.formula || '') + '</textarea>',
-    'Clear it to make the column entered. The model checks the formula before it changes anything.') +
-    '<div class="notice" id="dlg-err" hidden></div><div class="dlg-actions"><button type="button" class="btn" data-dlg-cancel>Cancel</button><button type="submit" class="btn primary">Save formula</button></div></form>',
+  var it = ITEMS[name], ed = null;
+  openDialog('Formula of ' + name, '<form id="dlg-form" class="dlg-form dlg-wide"><div class="fld"><span>Formula</span><div id="f-formula-host"></div>' +
+    '<small>Clear it to make the column entered. The model checks the formula before it changes anything. Type <span class="num">x[\'</span> for the items, <span class="num">.sel(</span> for dimensions.</small></div>' +
+    '<div class="notice" id="dlg-err" hidden></div><div class="dlg-actions"><button type="button" class="btn" data-dlg-cancel>Cancel</button><button type="submit" class="btn primary" disabled>Save formula</button></div></form>',
     function (root) {
+      var save = root.querySelector('button[type=submit]');
+      FormulaEditor.mount(root.querySelector('#f-formula-host'), it.formula || '', { height: 240 }).then(function (h) {
+        if (!document.getElementById('f-formula-host')) { h.dispose(); return; }   // the dialog was closed meanwhile
+        ed = h; save.disabled = false; h.focus();
+      });
       root.querySelector('#dlg-form').addEventListener('submit', function (e) {
         e.preventDefault();
-        done(api('PATCH', '/api/items/' + encodeURIComponent(name), { formula: root.querySelector('#f-formula').value }), 'Changed the formula of ' + name + '.');
+        if (!ed) return;
+        done(api('PATCH', '/api/items/' + encodeURIComponent(name), { formula: ed.getValue() }), 'Changed the formula of ' + name + '.');
       });
     });
 }
@@ -999,7 +1005,7 @@ function openDeleteItem(name) {
 document.addEventListener('click', function (e) {
   if (e.target.closest('[data-dlg-cancel]') || e.target.id === 'dlg') closeDialog();
 });
-document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !document.getElementById('dlg').hidden) closeDialog(); });
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !document.getElementById('dlg').hidden && !(e.target.closest && e.target.closest('.monaco-editor'))) closeDialog(); });
 
 var TRAIL = ['project', 'contract', 'engagement'];
 function trailHtml(item, co) {

@@ -6,6 +6,7 @@
 import socket
 import threading
 import time
+import urllib.request
 
 import pytest
 
@@ -247,3 +248,62 @@ def test_comment_requires_a_note(page):
     page.wait_for_selector(".change-row .comment")
     assert "why this rate?" in page.inner_text(".change-row .comment")
     assert [e for e in page.errors if "422" not in e] == []   # the blank note was refused, which the browser logs
+
+
+# == the formula editor ==
+NEW_FORMULA = "lambda x: x['price_rate'] * 2"
+
+
+def formula_of(page, item):
+    return page.request.get(page.base + "/api/model").json()["items"][item]["formula"]
+
+
+def test_formula_dialog_uses_monaco_and_saves(page):
+    try:
+        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)  # noqa: S310
+    except OSError:
+        pytest.skip("Monaco's CDN is not reachable from here")
+    page.evaluate("openEditFormula('payment_amount')")
+    page.wait_for_selector("#dlg .monaco-editor", timeout=20000)
+    assert page.evaluate("monaco.editor.getEditors().length") == 1
+    assert "price_rate" in page.evaluate("monaco.editor.getEditors()[0].getValue()")
+    page.evaluate("monaco.editor.getEditors()[0].setValue(%r)" % NEW_FORMULA)
+    page.click("#dlg-form button[type=submit]")
+    page.wait_for_selector("#dlg", state="hidden")
+    assert formula_of(page, "payment_amount") == NEW_FORMULA
+    assert "1 pending change" in page.inner_text("#changebar")
+
+
+def test_a_formula_the_model_refuses_shows_under_the_editor(page):
+    page.route("**/cdn.jsdelivr.net/**", lambda r: r.abort())
+    page.evaluate("openEditFormula('payment_amount')")
+    page.wait_for_selector("textarea.formula-fallback", timeout=10000)
+    page.fill("textarea.formula-fallback", "lambda x: import os")
+    page.click("#dlg-form button[type=submit]")
+    page.wait_for_selector("#dlg-err:not([hidden])")
+    assert page.locator("#dlg").is_visible()
+
+
+def test_formula_dialog_falls_back_to_a_textarea_when_the_cdn_is_blocked(page):
+    page.route("**/cdn.jsdelivr.net/**", lambda r: r.abort())
+    page.evaluate("openEditFormula('payment_amount')")
+    page.wait_for_selector("textarea.formula-fallback", timeout=10000)
+    assert page.locator(".monaco-editor").count() == 0
+    page.fill("textarea.formula-fallback", NEW_FORMULA)
+    page.click("#dlg-form button[type=submit]")
+    page.wait_for_selector("#dlg", state="hidden")
+    assert formula_of(page, "payment_amount") == NEW_FORMULA
+
+
+def test_the_editor_suggests_the_models_item_names(page):
+    try:
+        urllib.request.urlopen("https://cdn.jsdelivr.net/npm/monaco-editor@0.52.2/min/vs/loader.js", timeout=5)  # noqa: S310
+    except OSError:
+        pytest.skip("Monaco's CDN is not reachable from here")
+    page.evaluate("openEditFormula('payment_amount')")
+    page.wait_for_selector("#dlg .monaco-editor", timeout=20000)
+    page.evaluate("""(() => { const e = monaco.editor.getEditors()[0]; e.setValue("lambda x: x['price_r"); e.setPosition({lineNumber: 1, column: 100}); e.focus(); e.trigger('', 'editor.action.triggerSuggest', {}); })()""")
+    page.wait_for_selector(".suggest-widget.visible")
+    assert "price_rate" in page.inner_text(".suggest-widget")
+    page.keyboard.press("Escape")
+    assert page.locator("#dlg").is_visible()   # Escape closed the suggestions, not the dialog
