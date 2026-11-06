@@ -375,6 +375,12 @@ function failing(item, coords) {
   return CHECKS.some(function (c) { return c.cells().some(function (x) { return x.item === item && sameCoords(x.coords, coords); }); });
 }
 function failingCells(c) { return c.cells(); }
+// Why a cell fails, for its tooltip: each check that reads it, with the reason.
+function failReason(item, coords) {
+  var out = [];
+  CHECKS.forEach(function (c) { c.cells().forEach(function (x) { if (x.item === item && sameCoords(x.coords, coords)) out.push(c.name + ': ' + c.why(x)); }); });
+  return out.join('\n');
+}
 function fmt(item, v, raw) {
   if (raw === NA) return '<span class="none na" title="marked not applicable">n/a</span>';
   if (v === null) return '<span class="none">–</span>';
@@ -402,18 +408,20 @@ function renderHeader() {
   if (window.renderChangeBar) renderChangeBar();
 }
 
+var checksOpen = false;
 function renderChecks() {
   var el = document.getElementById('checks');
-  var any = false;
-  var html = '<h2>Checks</h2>';
+  var bad = 0, list = '';
   CHECKS.forEach(function (c) {
     var f = failingCells(c);
-    if (f.length) any = true;
-    html += '<span><span class="chk-name">' + esc(c.name) + '</span> <span class="sub">(' + esc(c.text) + ')</span> ' +
+    if (f.length) bad++;
+    list += '<span class="chk-item"><span class="chk-name">' + esc(c.name) + '</span> <span class="sub">(' + esc(c.text) + ')</span> ' +
       (f.length ? '<span class="chk-bad">' + f.length + ' cell' + (f.length === 1 ? '' : 's') + ' failing</span> <button class="link" type="button" data-show-fail="' + esc(c.name) + '">Show</button>' : '<span class="chk-ok">passes</span>') + '</span>';
   });
-  el.className = 'checks' + (any ? ' fail' : '');
-  el.innerHTML = html;
+  el.className = 'checks' + (bad ? ' fail' : '');
+  el.innerHTML = '<h2>Checks</h2><button type="button" class="chk-summary ' + (bad ? 'chk-bad' : 'chk-ok') + '" aria-expanded="' + checksOpen + '" aria-controls="chk-list">' +
+    (bad ? bad + ' check' + (bad === 1 ? '' : 's') + ' failing' : 'All checks pass') + ' <span aria-hidden="true">' + (checksOpen ? '▴' : '▾') + '</span></button>' +
+    '<div class="chk-list" id="chk-list"' + (checksOpen ? '' : ' hidden') + '>' + list + '</div>';
 }
 
 function viewIdOf(sec) { return 'group:' + sec.group; }
@@ -618,7 +626,8 @@ function cellFormatter(cell) {
   var it = ITEMS[m.item];
   el.classList.add(it.kind === 'calc' ? 't-calc' : 't-entered');
   if (m.rep) el.classList.add('t-rep');
-  if (failing(m.item, m.coords)) el.classList.add('t-fail');
+  var why = failReason(m.item, m.coords);
+  if (why) { el.classList.add('t-fail'); el.title = why; } else el.removeAttribute('title');
   if (isPending(m.item, m.coords)) el.classList.add('t-pend');
   if (sel && sel.item === m.item && sameCoords(sel.coords, m.coords)) { el.classList.add('t-sel'); selCell = cell; }
   return fmt(m.item, get(m.item, m.coords), it.kind === 'entered' ? entered(m.item, m.coords) : null);
@@ -693,6 +702,8 @@ function lastKey(o) { var k = Object.keys(o); return k[k.length - 1]; }
 function isRealDim(d) { return d !== IT && !isDt(d) && !!DIMS[d]; }
 
 // Column bands become nested column groups: one level per column dimension.
+// A column's full name for its tooltip: the headings are cut short when narrow.
+function headTip(item) { var it = ITEMS[item]; return titleOf(item) + (titleOf(item) !== item ? ' (' + item + ')' : '') + (it.unit ? ' · ' + it.unit : ''); }
 function columnDefs(g, L, cols) {
   var corner = L.rows.length ? L.rows.map(dimName).join(' › ') : g.title;
   var defs = [{
@@ -713,8 +724,9 @@ function columnDefs(g, L, cols) {
       return esc(d.label) + (d.extra || '') + (d.tag ? '<span class="lvl">' + esc(d.tag) + '</span>' : '');
     }
   }];
-  function leafDef(i, title, what) {
+  function leafDef(i, title, what, tip) {
     return { title: title, field: 'c' + i, hozAlign: 'right', headerSort: false, headerHozAlign: 'right', minWidth: 90,
+      titleFormatter: tip ? function () { return '<span class="htip" title="' + esc(tip) + '">' + title + '</span>'; } : undefined,
       formatter: cellFormatter, formatterParams: {}, editor: cellEditor, _what: what,
       headerMenu: function (e, column) { return columnMenu(column.getDefinition()._what, g); },
       editable: function (cell) { var m = metaOf(cell); return !!m && !m.rep && ITEMS[m.item].kind === 'entered'; } };
@@ -722,13 +734,13 @@ function columnDefs(g, L, cols) {
   var top = [];
   cols.leaves.forEach(function (lf, i) {
     var path = L.columns.map(function (d) { return lf.coords[d]; }), level = top;
-    if (!path.length) { level.push(leafDef(i, g.items.length === 1 ? g.items[0] : 'Value', g.items.length === 1 ? { item: g.items[0] } : null)); return; }
+    if (!path.length) { level.push(leafDef(i, g.items.length === 1 ? g.items[0] : 'Value', g.items.length === 1 ? { item: g.items[0] } : null, g.items.length === 1 ? headTip(g.items[0]) : '')); return; }
     path.forEach(function (c, depth) {
       var d = L.columns[depth], title = esc(memberLabel(d, c)) + (d === IT && ITEMS[c].kind === 'calc' ? ' <span class="kind calc">calc</span>' : '') +
         (d === IT && levelsOn(g, L) ? '<small class="per">' + (ITEMS[c].dims.length ? 'per ' + dimNames(ITEMS[c].dims).join(', ').toLowerCase() : 'per model') + '</small>' : '');
       if (depth === path.length - 1) {
         var what = d === IT ? { item: c } : (g.items.length === 1 && !isRealDim(d) ? { item: g.items[0] } : (isRealDim(d) ? { dim: d, member: c } : null));
-        level.push(leafDef(i, title, what)); return;
+        level.push(leafDef(i, title, what, d === IT ? headTip(c) : memberLabel(d, c))); return;
       }
       var group = level.filter(function (x) { return x._k === c && x.columns; })[0];
       if (!group) { group = { title: title, _k: c, columns: [], headerHozAlign: 'center' }; level.push(group); }
@@ -1047,7 +1059,9 @@ function renderDetail() {
     html += '<p class="hint">Double-click the cell, or press Enter, to edit. Enter ' + esc(it.hint) + (it.required ? '. A pointer can be changed but not cleared' : '. Clear it to leave it blank, or type n/a to mark it not applicable') + '.</p>';
     if (it.ref) html += '<p class="hint">Changing this pointer moves the row under its new ' + it.ref + ' in every grouped view, and everything that reads through it recalculates.</p>';
   } else {
-    html += '<h2>Formula</h2><div class="formula"><code class="fline">' + esc(d.formula) + '</code></div><h2>Rests on</h2><div class="rest">';
+    html += '<h2>Formula</h2><div class="formula"><code class="fline collapsed" id="fline">' + esc(d.formula) + '</code></div>' +
+      '<div class="frow"><button class="link" type="button" data-formula-toggle="1">Show more</button><button class="link" type="button" data-formula-copy="1">Copy</button>' +
+      '<button class="btn sm" type="button" data-edit-formula="' + esc(sel.item) + '">Edit formula…</button></div><h2>Rests on</h2><div class="rest">';
     var missing = [];
     d.reads.forEach(function (r) {
       if (r.v === null && !r.nil) missing.push(r.item);
@@ -1109,7 +1123,7 @@ document.addEventListener('click', function (e) {
   var b = t.closest('button');
   if (b) {
     var ds = b.dataset;
-    if (ds.item) { current = ds.item; menu = null; var gg = groupOf(current); if (sel && !(gg ? gg.items.indexOf(sel.item) >= 0 : sel.item === current)) sel = null; render(); return; }
+    if (ds.item) { current = ds.item; menu = null; sel = null; render(); return; }
     if (ds.layout) { layoutOpen = !layoutOpen; menu = null; layoutNotice = ''; render(); return; }
     if (ds.wmenu) { menu = menu === ds.wmenu ? null : ds.wmenu; pickOpen = null; render(); return; }
     if (ds.pick) { pickOpen = pickOpen === ds.pick ? null : ds.pick; menu = null; render(); return; }

@@ -28,6 +28,7 @@
   <div class="notice" id="toast" role="alert" aria-live="polite" hidden></div>
   <div id="vcs" hidden></div>
   <div id="model-tab" class="model-tab">
+  <details class="about" id="about"><summary>About this example</summary>
   <p class="lede">When do we pay each line of each contract, and how much? Projects, engagements and payment lines are separate. An engagement points at its project and its contract, and a line points at its engagement. A pointer is an item like any other: it shows as a column, and the calculations follow it to find a line's project.</p>
   <p class="lede"><b>Model</b> is the data: dimensions, and the items on them, entered or calculated. Each model table holds the items that share the same dimensions. A <b>view</b> is a saved layout over model items. It holds no data of its own, so editing a cell in a view edits the model.</p>
   <details class="assume">
@@ -43,6 +44,7 @@
       <li>A contract's committed amount is the sum of the amounts of the engagements that point at it, across projects. It should not exceed the contract value.</li>
       <li>A blank cell means nothing was entered. <span class="num">n/a</span> means someone marked it as not applicable, for example Hillside Court has no penthouses. Defined only keeps n/a and hides blanks.</li>
     </ul>
+  </details>
   </details>
 
   <div class="checks" id="checks"></div>
@@ -83,5 +85,6 @@
 <script src="/static/formula-editor.js"></script>
 <script src="/static/vcs.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/ux.js"></script>
 </body>
 </html>

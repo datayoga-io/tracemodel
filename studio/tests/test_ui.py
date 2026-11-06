@@ -307,3 +307,53 @@ def test_the_editor_suggests_the_models_item_names(page):
     assert "price_rate" in page.inner_text(".suggest-widget")
     page.keyboard.press("Escape")
     assert page.locator("#dlg").is_visible()   # Escape closed the suggestions, not the dialog
+
+
+# == usability ==
+def open_view(page, title):
+    page.click(f'#items-model button:has-text("{title}"), #items-view button:has-text("{title}")')
+    page.wait_for_selector("#grid .tabulator-row")
+
+
+def test_failing_cell_is_marked_with_a_reason(page):
+    open_view(page, "Payment line")
+    cell = page.locator(".t-fail").first
+    assert "lines_have_terms" in (cell.get_attribute("title") or "") or "within_contract_value" in (cell.get_attribute("title") or "")
+    assert cell.evaluate("e => getComputedStyle(e).backgroundColor") != "rgba(0, 0, 0, 0)"
+
+
+def test_checks_banner_is_a_summary_that_expands(page):
+    assert "3 checks failing" in page.inner_text("#checks .chk-summary")
+    assert page.locator("#checks .chk-list").is_hidden()
+    page.click("#checks .chk-summary")
+    assert page.locator("#checks .chk-item").count() == 3
+    page.click('#checks [data-show-fail="lines_have_terms"]')
+    assert page.locator(".t-sel").count() == 1
+
+
+def test_formula_in_the_panel_collapses_and_expands(page):
+    assert page.locator("#detail .fline.collapsed").count() == 1
+    assert page.inner_text("[data-formula-toggle]") == "Show more"
+    page.click("[data-formula-toggle]")
+    assert page.locator("#detail .fline.collapsed").count() == 0
+    assert page.inner_text("[data-formula-toggle]") == "Show less"
+    page.click("[data-edit-formula]")
+    page.wait_for_selector("#dlg:not([hidden])")
+
+
+def test_switching_view_clears_the_cell_panel(page):
+    assert "Payment amount" in page.inner_text("#detail")
+    open_view(page, "Contract")
+    assert "Select a cell" in page.inner_text("#detail")
+
+
+def test_question_mark_opens_the_shortcuts(page):
+    page.keyboard.press("?")
+    page.wait_for_selector("#dlg:not([hidden])")
+    assert "Enter" in page.inner_text("#dlg") and "Esc" in page.inner_text("#dlg")
+
+
+def test_the_intro_is_folded_away_and_headers_have_tooltips(page):
+    assert page.evaluate("document.getElementById('about').open") is False
+    assert page.locator(".tabulator-header .htip[title]").count() >= 1
+    assert page.get_attribute("#toast", "aria-live") == "polite"
