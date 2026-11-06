@@ -109,6 +109,7 @@ function refreshAll() {
   return api('GET', '/api/model').then(function (def) { load(def); pruneLayouts(); return reload(); }).then(function () {
     if (sel && !(ITEMS[sel.item] && ITEMS[sel.item].dims.every(function (d) { return (DIMS[d] || []).indexOf(sel.coords[d]) >= 0; }))) sel = null;
     bumpGrid(); render();
+    if (window.vcsRefresh) vcsRefresh();
   });
 }
 // A saved layout that names a dimension, item or date part that is gone starts again.
@@ -1205,12 +1206,12 @@ document.addEventListener('dragend', function () { dragDim = null; render(); });
 function boot() {
   return api('GET', '/api/model').then(function (def) { load(def); return reload(); }).then(function () {
     document.getElementById('title').textContent = DEF.title;
-    document.getElementById('branch').textContent = DEF.branch;
     document.title = DEF.title + ' · tracemodel studio';
     if (!SECTIONS.length) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">This model has no items yet.</td></tr></tbody>'; return; }
     current = 'group:' + SECTIONS[0].group;
     sel = ITEMS.payment_amount ? { item: 'payment_amount', coords: { line: 'L05' } } : null;
     render();
+    if (window.vcsRefresh) vcsRefresh();
   }).catch(function (e) {
     document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load the model: ' + esc(e.message) + '</td></tr></tbody>';
   });

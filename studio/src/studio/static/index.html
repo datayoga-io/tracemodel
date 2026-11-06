@@ -13,12 +13,20 @@
   <header>
     <div class="hl">
       <h1 id="title">tracemodel studio</h1>
-      <span class="branch" id="branch">main</span>
+      <button class="branch" id="branch" type="button" aria-haspopup="true" aria-expanded="false" title="Switch or create a branch"><svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5 3a2 2 0 1 0-1 1.7v4.6A2 2 0 1 0 5 11V8c1.2.9 2.6 1 4 1h.3a2 2 0 1 0 0-1.2H9c-1.8 0-4-.5-4-2.8zM3 2.5a.5.5 0 1 1 0 1 .5.5 0 0 1 0-1zm0 10a.5.5 0 1 1 0 1 .5.5 0 0 1 0-1zm9-5a.5.5 0 1 1 0 1 .5.5 0 0 1 0-1z"/></svg><span class="bn">main</span><span class="caret" aria-hidden="true">▾</span></button>
       <span class="sub" id="subtitle"></span>
     </div>
     <div class="pending" id="pending"></div>
   </header>
 
+  <div class="banner" id="branch-banner" hidden></div>
+  <nav class="tabs" id="tabs" aria-label="Sections">
+    <button type="button" data-tab="model" aria-current="page">Model</button>
+    <button type="button" data-tab="history">History</button>
+    <button type="button" data-tab="compare">Compare</button>
+  </nav>
+  <div id="vcs" hidden></div>
+  <div id="model-tab" class="model-tab">
   <p class="lede">When do we pay each line of each contract, and how much? Projects, engagements and payment lines are separate. An engagement points at its project and its contract, and a line points at its engagement. A pointer is an item like any other: it shows as a column, and the calculations follow it to find a line's project.</p>
   <p class="lede"><b>Model</b> is the data: dimensions, and the items on them, entered or calculated. Each model table holds the items that share the same dimensions. A <b>view</b> is a saved layout over model items. It holds no data of its own, so editing a cell in a view edits the model.</p>
   <details class="assume">
@@ -64,10 +72,12 @@
       <div class="detail" id="detail"></div>
     </section>
   </div>
+  </div>
 </div>
 
 <div class="dlg-back" id="dlg" hidden><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="dlg-title"><h3 id="dlg-title"></h3><div id="dlg-body"></div></div></div>
 <script src="/static/vendor/tabulator.min.js"></script>
+<script src="/static/vcs.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

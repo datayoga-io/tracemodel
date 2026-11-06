@@ -302,3 +302,29 @@ details.assume ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-dir
 .add-inline { flex-wrap: wrap; }
 
 .add-inline, .add-inline * { text-transform: none; letter-spacing: 0; font-weight: 400; }
+
+/* ---- version control ---- */
+.branch { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.branch:hover { background: var(--bg); }
+.branch svg { fill: currentColor; opacity: .7; }
+.branch .caret { font-size: 10px; opacity: .6; }
+.hl { position: relative; }
+.popmenu { position: absolute; top: 100%; left: 0; margin-top: 4px; z-index: 150; width: min(380px, 92vw); max-height: 60vh; overflow: auto;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .22); padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+.pm-h { font-size: 12px; font-weight: 600; color: var(--muted); padding: 2px 4px; }
+.popmenu input { font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--ink); }
+.pm-rows { display: flex; flex-direction: column; }
+.branch-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; text-align: left; background: none; border: 0; border-radius: 5px; padding: 6px 6px; }
+.branch-row:hover, .branch-row:focus-visible { background: var(--accent-soft); }
+.branch-row .tick { width: 14px; color: var(--accent); font-weight: 700; }
+.branch-row .nm { font-size: 13px; }
+.branch-row small { flex-basis: 100%; padding-left: 22px; color: var(--muted); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip { font-size: 11px; background: var(--calc); border: 1px solid var(--line); border-radius: 10px; padding: 0 7px; color: var(--muted); }
+.banner { background: var(--accent-soft); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; font-size: 13px; }
+.banner[hidden], #vcs[hidden], .model-tab[hidden] { display: none; }
+.model-tab { display: flex; flex-direction: column; gap: 14px; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); }
+.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: 6px 14px; font-size: 13.5px; color: var(--muted); }
+.tabs button:hover { color: var(--ink); }
+.tabs button[aria-current="page"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.hint { color: var(--muted); font-size: 13px; margin: 0; }
