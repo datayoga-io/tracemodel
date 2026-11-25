@@ -343,7 +343,7 @@ def test_formula_in_the_panel_collapses_and_expands(page):
 
 
 def test_switching_view_clears_the_cell_panel(page):
-    assert "Payment amount" in page.inner_text("#detail")
+    page.wait_for_function("document.querySelector('#detail').innerText.includes('Payment amount')")   # the panel fills from its own request
     open_view(page, "Contract")
     assert "Select a cell" in page.inner_text("#detail")
 

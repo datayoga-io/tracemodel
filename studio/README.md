@@ -40,6 +40,9 @@ Models with huge, sparse dimensions are fine. An item with more than 1,000 combi
 exist (the page treats the rest as blank), a dimension with more than 60 labels starts as a filter set to the member with the
 most data, and the page opens on a table without such dimensions. Laying a huge dimension out as rows or columns is still slow.
 
+A table with more than 40 items shows a page of them at a time (previous, next, and a search box), and the page fetches the
+cells of that page only, so opening a table of thousands of items costs what one screen of it costs.
+
 One server shows one model at a time, and the picker changes it for every page open on that server.
 
 ## What's here

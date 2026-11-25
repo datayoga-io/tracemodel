@@ -99,9 +99,53 @@ function adaptCheck(c) {
 // Cells come a table at a time: the items the open table shows, the pointers its tree follows, and the items its date
 // parts come from. LOADED is what the page has; a reload asks for those again.
 var LOADED = {};
+// A table with many items shows a page of them at a time (a search narrows them): the page is the Items filter of its layout,
+// so the grid draws, and the page asks for the cells of, only those.
+var PAGE_ITEMS = 40;
+var itemView = {};       // table -> { offset, q }
+function pagedItems(id) {
+  var g = groupOf(id);
+  if (!g || g.items.length <= PAGE_ITEMS) return null;
+  var v = itemView[id] || (itemView[id] = { offset: 0, q: '' }), q = v.q.trim().toLowerCase();
+  var hits = q ? g.items.filter(function (n) { return (n + ' ' + titleOf(n)).toLowerCase().indexOf(q) >= 0; }) : g.items;
+  if (v.offset >= hits.length) v.offset = Math.max(0, Math.floor((hits.length - 1) / PAGE_ITEMS) * PAGE_ITEMS);
+  return { hits: hits, shown: hits.slice(v.offset, v.offset + PAGE_ITEMS), view: v };
+}
+function applyItemPage(id) {
+  var p = pagedItems(id);
+  if (p) layoutFor(id).pick[IT] = p.shown.slice();
+}
+function renderPager() {
+  var el = document.getElementById('itempager'), p = pagedItems(current);
+  el.hidden = !p;
+  if (!p) return;
+  var v = p.view, from = p.hits.length ? v.offset + 1 : 0, to = v.offset + p.shown.length;
+  el.innerHTML = '<span>Items <b>' + from.toLocaleString('en-US') + '–' + to.toLocaleString('en-US') + '</b> of ' + p.hits.length.toLocaleString('en-US') + (v.q ? ' matching' : '') + '</span>' +
+    '<button type="button" class="btn sm" data-ipage="-1"' + (v.offset <= 0 ? ' disabled' : '') + '>‹ Previous</button>' +
+    '<button type="button" class="btn sm" data-ipage="1"' + (to >= p.hits.length ? ' disabled' : '') + '>Next ›</button>' +
+    '<input id="ipq" type="search" value="' + esc(v.q) + '" placeholder="Search items" aria-label="Search items">';
+}
+document.addEventListener('click', function (e) {
+  var b = e.target.closest && e.target.closest('[data-ipage]');
+  if (!b || b.disabled) return;
+  var p = pagedItems(current);
+  if (!p) return;
+  p.view.offset = Math.max(0, p.view.offset + Number(b.dataset.ipage) * PAGE_ITEMS);
+  render();
+});
+document.addEventListener('keydown', function (e) {
+  if (e.key !== 'Enter' || !e.target || e.target.id !== 'ipq') return;
+  var p = pagedItems(current);
+  if (!p) return;
+  p.view.q = e.target.value; p.view.offset = 0;
+  render();
+  var box = document.getElementById('ipq');
+  if (box) { box.focus(); box.setSelectionRange(box.value.length, box.value.length); }
+});
+
 function neededItems(id) {
-  var g = groupOf(id), out = {};
-  (g ? g.items : ITEMS[id] ? [id] : []).forEach(function (n) { out[n] = 1; });
+  var g = groupOf(id), out = {}, p = pagedItems(id);
+  (p ? p.shown : g ? g.items : ITEMS[id] ? [id] : []).forEach(function (n) { out[n] = 1; });
   Object.keys(REFS).forEach(function (n) { out[n] = 1; });
   availDims(id).forEach(function (d) { if (isDt(d)) out[dtSplit(d).item] = 1; });
   return Object.keys(out).filter(function (n) { return ITEMS[n]; });
@@ -380,9 +424,9 @@ function layoutFor(id) {
 function wellOf(L, d) { return WELLS.filter(function (w) { return L[w].indexOf(d) >= 0; })[0]; }
 // The member of a big dimension with the most entered cells among the table's items: where to look first.
 function defaultSlice(id, d) {
-  var m = allMembers(d), g = groupOf(id), count = {};
+  var m = allMembers(d), g = groupOf(id), count = {}, p = pagedItems(id);
   if (!m.length) return undefined;
-  (g ? g.items : []).forEach(function (n) {
+  (p ? p.shown : g ? g.items : []).forEach(function (n) {
     var i = ITEMS[n].dims.indexOf(d);
     if (i < 0) return;
     Object.keys(CELLS[n] || {}).forEach(function (k) {
@@ -445,6 +489,7 @@ function coordText(item, co) { return ITEMS[item].dims.map(function (d) { return
 
 // ---- Render ----
 function render() {
+  if (groupOf(current)) applyItemPage(current);
   var need = neededItems(current).filter(function (n) { return !LOADED[n]; });
   if (need.length) {   // a table opened for the first time: fetch its cells, then draw it
     renderHeader(); renderChecks(); renderItems();
@@ -454,7 +499,7 @@ function render() {
     return;
   }
   startPicks(current);
-  renderHeader(); renderChecks(); renderItems(); renderBar(); renderLayout(); renderGrid(); renderDetail();
+  renderHeader(); renderChecks(); renderItems(); renderBar(); renderPager(); renderLayout(); renderGrid(); renderDetail();
 }
 
 function renderHeader() {

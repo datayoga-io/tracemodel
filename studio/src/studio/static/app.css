@@ -415,3 +415,8 @@ a:focus-visible, [tabindex]:focus-visible, .tabulator-row:focus-visible, .commit
 .shortcuts th, kbd { text-transform: none; letter-spacing: 0; }
 
 #vcs { max-width: 1100px; }
+
+/* ---- a page of items for a table with many ---- */
+.itempager { padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; border-bottom: 1px solid var(--line); font-size: 13px; }
+.itempager[hidden] { display: none; }
+.itempager input[type="search"] { font: inherit; font-size: 13px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink); min-width: 200px; margin-left: auto; }
