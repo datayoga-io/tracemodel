@@ -2,6 +2,7 @@
 
     GET  /api/model      the definition: dimensions, items, checks and the views the grid offers
     GET  /api/cells      every cell's value, and which have changes not yet committed
+    POST /api/cells/items  the same for the items named ({items: [...]}): what the page asks for the table it shows
     GET  /api/cell       one cell with its source and history, or its formula and what it read
     GET  /api/checks     each check with the cells its failing runs read
     PUT  /api/value      change a cell (an uncommitted change)
@@ -17,11 +18,17 @@
     POST /api/branches   make a branch from the checked-out one and check it out
     POST /api/checkout   check out another branch (refused while changes are pending)
     DELETE /api/branches delete a branch (?name=)
+
+With a DuckDB file of models (``--duckdb``) the studio opens one of them, read-only:
+
+    GET  /api/models       the models in the file, and which is open
+    POST /api/models/open  open another: {name}
 """
 
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -35,6 +42,8 @@ import tracemodel as tm
 
 from . import sample
 from .service import Studio
+
+READ_ONLY = "This model is opened from a DuckDB file, and it is read-only here."
 
 STATIC = Path(__file__).parent / "static"
 
@@ -64,6 +73,14 @@ class ReviewIn(BaseModel):
 class MergeIn(BaseModel):
     branch: str
     message: str = ""
+
+
+class ItemsIn(BaseModel):
+    items: list[str] = []
+
+
+class ModelIn(BaseModel):
+    name: str
 
 
 class MemberIn(BaseModel):
@@ -96,6 +113,26 @@ def sample_studio(author: str = "you") -> Studio:
     return Studio(repo, sample.TITLE, sample.VIEWS)
 
 
+def open_duck_studio(store: Any, name: str, author: str = "you") -> Studio:
+    """The studio over model `name` of a `DuckStore`: its dimensions, items, checks and values, read back as a repo.
+    The file is not written, so the studio refuses every change."""
+    repo = store.repo(name, author)
+    studio = Studio(repo, next((m["title"] for m in store.models() if m["name"] == name), name), [])
+    studio.read_only = True
+    studio.model_name = name
+    return studio
+
+
+class Open:
+    """The studio the app is serving now; it can be swapped for another model. Everything else asks it, not a fixed one."""
+
+    def __init__(self, studio: Studio):
+        self.studio = studio
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.studio, name)
+
+
 SETTINGS = "studio.json"   # beside the repo's log: {"title": ..., "views": [...]}; the studio's own, not the model's
 
 
@@ -118,10 +155,20 @@ def open_studio(path: str | Path, author: str = "you") -> Studio:
     return Studio(repo, data.get("title") or path.resolve().name, views)
 
 
-def create_app(studio: Studio | None = None) -> FastAPI:
-    """The app over `studio` (the sample model by default; later, a model the user loads)."""
-    studio = studio or sample_studio()
+def create_app(studio: Studio | None = None, store: Any = None, author: str = "you") -> FastAPI:
+    """The app over `studio` (the sample model by default). With a `DuckStore`, the models in its file can be opened
+    one at a time, and each is read-only."""
+    studio = Open(studio or sample_studio())
+    models_lock = threading.Lock()
     app = FastAPI(title="tracemodel studio")
+
+    @app.middleware("http")
+    async def read_only_models(request: Request, call_next: Any) -> Response:
+        """A model opened from a DuckDB file takes no change: a write is refused before it reaches the model."""
+        if (studio.read_only and request.method not in ("GET", "HEAD", "OPTIONS")
+                and not request.url.path.startswith(("/api/models", "/api/cells/items"))):   # these two only read
+            return JSONResponse({"detail": READ_ONLY}, status_code=405)
+        return await call_next(request)
 
     @app.middleware("http")
     async def same_origin_writes(request: Request, call_next: Any) -> Response:
@@ -136,6 +183,23 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     async def model_error(_request: Any, e: tm.TraceModelError) -> JSONResponse:
         return JSONResponse({"detail": str(e)}, status_code=422)
 
+    @app.get("/api/models")
+    def models() -> dict[str, Any]:
+        return {"models": store.models() if store else [], "current": getattr(studio.studio, "model_name", None)}
+
+    @app.post("/api/models/open")
+    def open_model(body: ModelIn) -> dict[str, Any]:
+        if store is None:
+            raise HTTPException(404, "no DuckDB file: start the studio with --duckdb FILE")
+        from .duckstore import UnknownModel
+
+        with models_lock:
+            try:
+                studio.studio = open_duck_studio(store, body.name, author)
+            except UnknownModel:
+                raise HTTPException(404, f"no model {body.name!r} in the file") from None
+        return {"ok": True, "title": studio.title}
+
     @app.get("/api/model")
     def model() -> dict[str, Any]:
         return studio.definition()
@@ -143,6 +207,10 @@ def create_app(studio: Studio | None = None) -> FastAPI:
     @app.get("/api/cells")
     def cells() -> dict[str, Any]:
         return studio.cells()
+
+    @app.post("/api/cells/items")
+    def cells_of(body: ItemsIn) -> dict[str, Any]:
+        return studio.cells(body.items)
 
     @app.get("/api/cell")
     def cell(item: str, coords: str = Query(description="JSON object: dimension to label")) -> dict[str, Any]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import itertools
 import re
 import threading
+from collections.abc import Iterable
 from datetime import date, datetime
 from typing import Any
 
@@ -24,6 +25,7 @@ class Studio:
 
     def __init__(self, repo: tm.Repo, title: str, views: list[dict[str, Any]]):
         self.repo, self.title, self.views = repo, title, views
+        self.read_only = False   # True for a model opened from a DuckDB file: the grid shows it and changes nothing
         self.lock = threading.RLock()
 
     # == what the model is ==
@@ -32,6 +34,7 @@ class Studio:
             m = self.repo.model
             return {
                 "title": self.title,
+                "readOnly": self.read_only,
                 "branch": self.repo.branch,
                 "head": self.repo.head[:8],
                 "dimensions": {name: {"title": d.description or "", "attrs": dict(d.attrs), "labels": [{"code": l, "description": l.description if l.description != str(l) else None, "attrs": dict(l.attrs)}
@@ -43,13 +46,17 @@ class Studio:
             }
 
     # == the numbers ==
-    def cells(self) -> dict[str, Any]:
-        """Every cell of every item: the value (None when missing), whether it was entered as nil, and
-        the keys with changes not yet committed."""
+    def cells(self, items: Iterable[str] | None = None) -> dict[str, Any]:
+        """The cells of `items` (every item when left out): the value (None when missing), whether it was entered as
+        nil, and the keys with changes not yet committed. A page asks for the items of the table it shows, so a model
+        of thousands of items costs what the table on screen costs; an unknown name is skipped."""
+        wanted = None if items is None else set(items)
         with self.lock:
             m = self.repo.model
             out: dict[str, dict[str, Any]] = {}
             for name, item in m.items.items():
+                if wanted is not None and name not in wanted:
+                    continue
                 cells = {}
                 for labels in itertools.product(*(m.dimensions[d].coords for d in item.dims)):
                     cells["|".join(labels)] = _cell(m, item, dict(zip(item.dims, labels)))

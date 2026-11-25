@@ -9,6 +9,9 @@ dependencies = [
     "uvicorn>=0.32",
 ]
 
+[project.optional-dependencies]
+duck = ["duckdb>=2.0.1"]  # open models kept in a DuckDB file (--duckdb)
+
 [project.scripts]
 tracemodel-studio = "studio.__main__:main"
 
@@ -17,6 +20,7 @@ pytracemodel = { path = "..", editable = true }
 
 [dependency-groups]
 dev = [
+    "duckdb>=2.0.1",
     "pytest>=9",
     "httpx>=0.27",
 ]

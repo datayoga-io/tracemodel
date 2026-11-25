@@ -328,6 +328,7 @@ def test_checks_banner_is_a_summary_that_expands(page):
     page.click("#checks .chk-summary")
     assert page.locator("#checks .chk-item").count() == 3
     page.click('#checks [data-show-fail="lines_have_terms"]')
+    page.wait_for_selector(".t-sel")   # the table the check points into loads its cells first
     assert page.locator(".t-sel").count() == 1
 
 

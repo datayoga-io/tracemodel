@@ -11,12 +11,29 @@ cd studio
 uv run tracemodel-studio            # http://127.0.0.1:8000
 uv run tracemodel-studio --port 8765 --author "your name"
 uv run tracemodel-studio path/to/repo   # a repo made with tm.Repo.open; its title and views come from studio.json beside its log
+uv run tracemodel-studio --duckdb models.duckdb              # open the models kept in a DuckDB file (needs the duckdb package: uv sync --extra duck)
+uv run tracemodel-studio --duckdb models.duckdb --import runs/a runs/b   # first add folders holding model.json and values.jsonl
 uv run pytest                       # the API tests
 uv run --with playwright python -m pytest tests/test_ui.py   # the page, in Chrome (skipped without it)
 ```
 
 The studio needs the pointer work in the library (`tm.Ref`, and formulas that follow a pointer),
 which the sample uses.
+
+## Models in a DuckDB file
+
+`--duckdb FILE` opens the models kept in a DuckDB file: the same grid, checks and cell detail, with a model picker beside the
+title. The file is storage only, and you never write SQL: the studio reads a model out of it as a `Repo` of one commit.
+It is read-only here (a change is refused with a reason), and `--import DIR...` is how a model gets in: a folder holding
+`model.json` and `values.jsonl` is stored under the folder's name, and importing the same name again replaces it.
+
+A file holds any number of models in a few tables (`studio/duckstore.py` describes them). Cells are rows with the coordinates
+and source kept as VARIANTs, so a model change adds rows and never changes a table. The page asks for the cells of the
+table it shows, and fetches another table's the first time you open it, so a model of thousands of items costs what the table
+on screen costs. A table with more than a dozen items starts with its items down and its period (or last dimension) across;
+move anything from Layout.
+
+One server shows one model at a time, and the picker changes it for every page open on that server.
 
 ## What's here
 

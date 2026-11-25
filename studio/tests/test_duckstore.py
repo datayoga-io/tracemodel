@@ -1,0 +1,158 @@
+"""Models kept in a DuckDB file and read back as repos: the storage under the studio."""
+
+import json
+from datetime import date
+
+import pytest
+
+duckdb = pytest.importorskip("duckdb")
+
+from studio.duckstore import DuckStore, UnknownModel
+
+import tracemodel as tm
+from studio import sample
+
+
+def parts(model, tmp_path, name="m"):
+    """A model as the two files `tm` writes: its definition, and one row per value."""
+    model.to_jsonl(tmp_path / f"{name}.jsonl")
+    rows = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+    return model.to_dict(), rows
+
+
+def values_of(model, tmp_path):
+    """The rows `to_jsonl` writes: one per entered cell, a nil as value null. A cell never entered has none."""
+    model.to_jsonl(tmp_path / "v.jsonl")
+    return {(r["line_item"], r["coords"]["t"]): r["value"] for r in (json.loads(x) for x in (tmp_path / "v.jsonl").read_text().splitlines())}
+
+
+def sort_rows(rows):
+    return sorted(rows, key=lambda r: json.dumps([r["line_item"], r["coords"]]))
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = DuckStore(tmp_path / "models.duckdb", write=True)
+    yield s
+    s.close()
+
+
+# == a model goes in and comes out as the same model ==
+def test_the_sample_model_comes_back_the_same(store, tmp_path):
+    original = sample.build().model
+    definition, rows = parts(original, tmp_path)
+    assert store.import_model("sample", definition, rows) == len(rows)
+    back = store.repo("sample").model
+    assert back.to_dict() == definition                      # dimensions, items with formulas and pointers, checks
+    back.to_jsonl(tmp_path / "back.jsonl")
+    again = [json.loads(line) for line in (tmp_path / "back.jsonl").read_text().splitlines()]
+    assert sort_rows(again) == sort_rows(rows)               # every entered value, with its source
+
+
+def test_calculated_cells_follow_through_the_store(store, tmp_path):
+    original = sample.build().model
+    store.import_model("sample", *parts(original, tmp_path))
+    back = store.repo("sample").model
+    assert back.get("payment_amount", line="L05") == pytest.approx(original.get("payment_amount", line="L05"))
+    assert back.get("payment_date", line="L05") == date(2026, 8, 30)
+    assert [(f.check.id) for f in back.check().failures] == [f.check.id for f in original.check().failures]
+
+
+def test_nil_missing_and_every_kind_of_value(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B", "C", "D"])
+    for name, dtype in (("n", float), ("count", int), ("s", str), ("d", "date")):
+        m.add_item(name, ("t",), dtype=dtype)
+    src = {"document": "Doc"}
+    m.set_value("n", {"t": "A"}, 1.5, src)
+    m.set_value("n", {"t": "B"}, tm.NIL, src)            # entered as nil: a value that says nothing
+    m.set_value("count", {"t": "A"}, 4_000_000_000_000, src)
+    m.set_value("s", {"t": "A"}, "text", src)
+    m.set_value("d", {"t": "A"}, date(2026, 1, 31), src)
+    store.import_model("kinds", *parts(m, tmp_path))
+    back = store.repo("kinds").model
+    got = values_of(back, tmp_path)
+    assert got[("n", "A")] == 1.5 and got[("n", "B")] is None and ("n", "C") not in got   # nil is kept; never entered stays missing
+    assert back.get("count", t="A") == 4_000_000_000_000 and back.get("s", t="A") == "text"
+    assert back.get("d", t="A") == date(2026, 1, 31)
+
+
+def test_a_missing_cell_is_not_a_nil_cell(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, tm.NIL, {"document": "Doc"})
+    store.import_model("m", *parts(m, tmp_path))
+    got = values_of(store.repo("m").model, tmp_path)
+    assert got == {("n", "A"): None}                      # A was entered as nil; B was never entered, and has no cell
+
+
+# == the file ==
+def test_a_later_commit_wins_and_the_earlier_value_stays(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, 1, {"document": "Doc"})
+    store.import_model("m", *parts(m, tmp_path))
+    store.con.execute("INSERT INTO cell VALUES ('m', 'n', '{\"t\":\"A\"}'::JSON::VARIANT, '2'::JSON::VARIANT, "
+                      "'{\"document\":\"Doc\"}'::JSON::VARIANT, 2)")
+    assert store.repo("m").model.get("n", t="A") == 2
+    assert store.con.execute("SELECT count(*) FROM cell").fetchone()[0] == 2     # nothing was overwritten
+
+
+def test_models_are_listed_and_reimporting_replaces(store, tmp_path):
+    a = sample.build().model
+    store.import_model("first", *parts(a, tmp_path, "a"), title="First model")
+    small = tm.Model()
+    small.add_dimension("t", ["A"])
+    small.add_item("n", ("t",))
+    small.set_value("n", {"t": "A"}, 1, {"document": "Doc"})
+    store.import_model("second", *parts(small, tmp_path, "b"))
+    listed = store.models()
+    assert [m["name"] for m in listed] == ["first", "second"] and listed[0]["title"] == "First model"
+    assert listed[1] == {"name": "second", "title": "second", "dimensions": 1, "items": 1, "checks": 0, "cells": 1}
+    store.import_model("first", *parts(small, tmp_path, "c"))
+    assert [(m["name"], m["cells"]) for m in store.models()] == [("first", 1), ("second", 1)]
+    assert store.con.execute("SELECT count(*) FROM dimension WHERE model = 'first'").fetchone()[0] == 1
+
+
+def test_a_model_that_is_not_there(store):
+    with pytest.raises(UnknownModel):
+        store.repo("nope")
+
+
+def test_a_folder_of_a_run_is_imported_under_its_name(store, tmp_path):
+    run = tmp_path / "run42"
+    run.mkdir()
+    definition, rows = parts(sample.build().model, tmp_path)
+    (run / "model.json").write_text(json.dumps(definition))
+    (run / "values.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert store.import_run(run) == "run42"
+    assert store.models()[0]["cells"] == len(rows)
+
+
+def test_a_file_opened_to_read_cannot_be_changed(store, tmp_path):
+    path = store.path
+    store.import_model("m", *parts(sample.build().model, tmp_path))
+    store.close()
+    reader = DuckStore(path)
+    with pytest.raises(duckdb.Error):
+        reader.con.execute("DELETE FROM cell")
+    assert reader.models()[0]["name"] == "m"
+    reader.close()
+
+
+def test_other_files_are_refused(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        DuckStore(tmp_path / "missing.duckdb")
+    other = tmp_path / "other.duckdb"
+    c = duckdb.connect(str(other))
+    c.execute("CREATE TABLE x(a INT)")
+    c.close()
+    with pytest.raises(ValueError, match="not a tracemodel DuckDB file"):
+        DuckStore(other)
+
+
+def test_a_definition_in_another_format_is_refused(store):
+    with pytest.raises(ValueError, match="not a tracemodel definition"):
+        store.import_model("m", {"format": "other", "dimensions": [], "items": [], "checks": []}, [])

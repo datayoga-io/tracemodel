@@ -96,8 +96,27 @@ function adaptCheck(c) {
   return { name: c.id, text: c.description, cells: function () { return cells; }, why: function (x) { return x.why; } };
 }
 
+// Cells come a table at a time: the items the open table shows, the pointers its tree follows, and the items its date
+// parts come from. LOADED is what the page has; a reload asks for those again.
+var LOADED = {};
+function neededItems(id) {
+  var g = groupOf(id), out = {};
+  (g ? g.items : ITEMS[id] ? [id] : []).forEach(function (n) { out[n] = 1; });
+  Object.keys(REFS).forEach(function (n) { out[n] = 1; });
+  availDims(id).forEach(function (d) { if (isDt(d)) out[dtSplit(d).item] = 1; });
+  return Object.keys(out).filter(function (n) { return ITEMS[n]; });
+}
+function loadItems(names) {
+  return api('POST', '/api/cells/items', { items: names }).then(function (r) {
+    Object.keys(r.cells).forEach(function (n) { CELLS[n] = r.cells[n]; LOADED[n] = true; });
+    PENDING = new Set(r.pending); CHANGES = r.changes;
+  });
+}
+
 function reload() {
-  return Promise.all([api('GET', '/api/cells'), api('GET', '/api/checks')]).then(function (r) {
+  var have = Object.keys(LOADED).filter(function (n) { return ITEMS[n]; });
+  return Promise.all([api('POST', '/api/cells/items', { items: have }), api('GET', '/api/checks')]).then(function (r) {
+    LOADED = {}; have.forEach(function (n) { LOADED[n] = true; });
     CELLS = r[0].cells; PENDING = new Set(r[0].pending); CHANGES = r[0].changes; HEAD = r[0].head; DETAIL = {};
     CHECKS = r[1].map(adaptCheck);
   });
@@ -333,15 +352,23 @@ var WELL_HINT = { filters: 'one member each', columns: 'across the top', rows: '
 var layoutNotice = '';   // why the last move was refused
 var FILTER_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3-1.5V8.5z"/></svg>';
 
+var MANY_ITEMS = 12;     // a table with more items than this starts with them down, not across
+var ACROSS = /^(period|as_of|year|date|time|quarter|month)/;
+function acrossDim(dims) { return dims.filter(function (x) { return ACROSS.test(x); })[0] || dims[dims.length - 1]; }
+
 function layoutFor(id) {
   if (!layouts[id]) {
-    // A view starts from its saved layout. A model table starts with its dimensions down and its items across.
+    // A view starts from its saved layout. A model table starts with its dimensions down and its items across,
+    // unless it has many items (a report's line items): then the items go down and its period or last dimension across.
     // A table or view with one item has no Items field: every cell is that item.
     var g = groupOf(id), d = dimsOf(id), pre = g.preset || {}, cols;
+    var base = pre.rows || DEFAULT_ROWS[id] || d, many = !pre.columns && g.items.length > MANY_ITEMS && base.length > 0;
     if (pre.columns) cols = pre.columns.slice();
+    else if (many) cols = [acrossDim(base)];
     else if (g.items.length > 1) cols = [IT];
     else cols = [];
-    var rows = (pre.rows || DEFAULT_ROWS[id] || d).filter(function (x) { return cols.indexOf(x) < 0; });
+    var rows = base.filter(function (x) { return cols.indexOf(x) < 0; });
+    if (many) rows = [IT].concat(rows);
     var dz = pre.dense || {};
     layouts[id] = { columns: cols, rows: rows, pick: {}, detail: null, dense: { rows: !!dz.rows, columns: !!dz.columns },
       unused: availDims(id).filter(function (x) { return cols.indexOf(x) < 0 && rows.indexOf(x) < 0; }) };
@@ -396,6 +423,14 @@ function coordText(item, co) { return ITEMS[item].dims.map(function (d) { return
 
 // ---- Render ----
 function render() {
+  var need = neededItems(current).filter(function (n) { return !LOADED[n]; });
+  if (need.length) {   // a table opened for the first time: fetch its cells, then draw it
+    renderHeader(); renderChecks(); renderItems();
+    var token = current;
+    loadItems(need).then(function () { if (token === current) render(); })
+      .catch(function (e) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load this table: ' + esc(e.message) + '</td></tr></tbody>'; });
+    return;
+  }
   renderHeader(); renderChecks(); renderItems(); renderBar(); renderLayout(); renderGrid(); renderDetail();
 }
 
@@ -729,7 +764,7 @@ function columnDefs(g, L, cols) {
       titleFormatter: tip ? function () { return '<span class="htip" title="' + esc(tip) + '">' + title + '</span>'; } : undefined,
       formatter: cellFormatter, formatterParams: {}, editor: cellEditor, _what: what,
       headerMenu: function (e, column) { return columnMenu(column.getDefinition()._what, g); },
-      editable: function (cell) { var m = metaOf(cell); return !!m && !m.rep && ITEMS[m.item].kind === 'entered'; } };
+      editable: function (cell) { var m = metaOf(cell); return !DEF.readOnly && !!m && !m.rep && ITEMS[m.item].kind === 'entered'; } };
   }
   var top = [];
   cols.leaves.forEach(function (lf, i) {
