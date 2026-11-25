@@ -353,8 +353,10 @@ var layoutNotice = '';   // why the last move was refused
 var FILTER_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M2 3h12l-4.5 5.5V13l-3-1.5V8.5z"/></svg>';
 
 var MANY_ITEMS = 12;     // a table with more items than this starts with them down, not across
+var BIG_DIM = 60;        // a dimension with more labels than this starts as a filter: laid out as rows or columns it is a wall of them
 var ACROSS = /^(period|as_of|year|date|time|quarter|month)/;
-function acrossDim(dims) { return dims.filter(function (x) { return ACROSS.test(x); })[0] || dims[dims.length - 1]; }
+function isBig(d) { return d !== IT && !isDt(d) && !!DIMS[d] && DIMS[d].length > BIG_DIM; }
+function acrossDim(dims) { var ok = dims.filter(function (x) { return !isBig(x); }); return ok.filter(function (x) { return ACROSS.test(x); })[0] || ok[ok.length - 1]; }
 
 function layoutFor(id) {
   if (!layouts[id]) {
@@ -364,10 +366,10 @@ function layoutFor(id) {
     var g = groupOf(id), d = dimsOf(id), pre = g.preset || {}, cols;
     var base = pre.rows || DEFAULT_ROWS[id] || d, many = !pre.columns && g.items.length > MANY_ITEMS && base.length > 0;
     if (pre.columns) cols = pre.columns.slice();
-    else if (many) cols = [acrossDim(base)];
+    else if (many) cols = acrossDim(base) ? [acrossDim(base)] : [];
     else if (g.items.length > 1) cols = [IT];
     else cols = [];
-    var rows = base.filter(function (x) { return cols.indexOf(x) < 0; });
+    var rows = base.filter(function (x) { return cols.indexOf(x) < 0 && !isBig(x); });
     if (many) rows = [IT].concat(rows);
     var dz = pre.dense || {};
     layouts[id] = { columns: cols, rows: rows, pick: {}, detail: null, dense: { rows: !!dz.rows, columns: !!dz.columns },
@@ -376,7 +378,27 @@ function layoutFor(id) {
   return layouts[id];
 }
 function wellOf(L, d) { return WELLS.filter(function (w) { return L[w].indexOf(d) >= 0; })[0]; }
-function defaultSlice(id, d) { return allMembers(d)[0]; }
+// The member of a big dimension with the most entered cells among the table's items: where to look first.
+function defaultSlice(id, d) {
+  var m = allMembers(d), g = groupOf(id), count = {};
+  if (!m.length) return undefined;
+  (g ? g.items : []).forEach(function (n) {
+    var i = ITEMS[n].dims.indexOf(d);
+    if (i < 0) return;
+    Object.keys(CELLS[n] || {}).forEach(function (k) {
+      var c = CELLS[n][k];
+      if (c && c.v !== null && c.v !== undefined) { var l = k.split('|')[i]; count[l] = (count[l] || 0) + 1; }
+    });
+  });
+  var best = m[0], top = -1;
+  m.forEach(function (l) { if ((count[l] || 0) > top) { top = count[l] || 0; best = l; } });
+  return best;
+}
+// A big dimension that starts hidden is filtered to one member, so the cells show instead of a blank.
+function startPicks(id) {
+  var L = layoutFor(id);
+  L.unused.forEach(function (d) { if (isBig(d) && !L.pick[d]) L.pick[d] = [defaultSlice(id, d)]; });
+}
 // Items can go in Rows or Columns, never Filters or Not shown: every cell has to know which item it shows.
 function itemsOnlyAxis(d, well) { return d === IT && well === 'unused'; }
 
@@ -431,6 +453,7 @@ function render() {
       .catch(function (e) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load this table: ' + esc(e.message) + '</td></tr></tbody>'; });
     return;
   }
+  startPicks(current);
   renderHeader(); renderChecks(); renderItems(); renderBar(); renderLayout(); renderGrid(); renderDetail();
 }
 
@@ -1246,7 +1269,10 @@ function boot() {
     document.getElementById('title').textContent = DEF.title;
     document.title = DEF.title + ' · tracemodel studio';
     if (!SECTIONS.length) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">This model has no items yet.</td></tr></tbody>'; return; }
-    current = 'group:' + SECTIONS[0].group;
+    // open on the table with the fewest huge dimensions (then the most items): the first is the widest, and a wall of labels
+    var bigs = function (sec) { return (sec.rows || ITEMS[sec.items[0]].dims).filter(isBig).length; };
+    var calm = SECTIONS.reduce(function (a, b) { return bigs(b) < bigs(a) || (bigs(b) === bigs(a) && b.items.length > a.items.length) ? b : a; });
+    current = 'group:' + calm.group;
     sel = ITEMS.payment_amount ? { item: 'payment_amount', coords: { line: 'L05' } } : null;
     render();
     if (window.vcsRefresh) vcsRefresh();

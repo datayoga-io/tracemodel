@@ -16,6 +16,7 @@ from typing import Any
 import tracemodel as tm
 
 MAIN = "main"
+DENSE_LIMIT = 1_000   # an item with more combinations of labels than this sends only the cells that exist
 BRANCH_NAME = re.compile(r"\S+")   # any text without whitespace, so feat/x and v2.1 work
 EDIT_SOURCE = {"document": "Studio edit", "section": "Grid", "url": "studio://grid"}
 
@@ -54,12 +55,23 @@ class Studio:
         with self.lock:
             m = self.repo.model
             out: dict[str, dict[str, Any]] = {}
+            entered: dict[str, list[dict[str, str]]] = {}
+            for (item_name, _), e in m._entries.items():   # the entered cells by item (a private read, like Model._deps below)
+                if wanted is None or item_name in wanted:
+                    entered.setdefault(item_name, []).append(e.coords)
             for name, item in m.items.items():
                 if wanted is not None and name not in wanted:
                     continue
                 cells = {}
-                for labels in itertools.product(*(m.dimensions[d].coords for d in item.dims)):
-                    cells["|".join(labels)] = _cell(m, item, dict(zip(item.dims, labels)))
+                size = 1
+                for d in item.dims:
+                    size *= len(m.dimensions[d].coords)
+                if size <= DENSE_LIMIT:   # a blank for every combination: the grid draws them as empty
+                    for labels in itertools.product(*(m.dimensions[d].coords for d in item.dims)):
+                        cells["|".join(labels)] = _cell(m, item, dict(zip(item.dims, labels)))
+                else:                     # too many combinations to list: only the cells that exist, the rest are blank to the page
+                    for coords in entered.get(name, ()):
+                        cells["|".join(coords[d] for d in item.dims)] = _cell(m, item, coords)
                 out[name] = cells
             return {"cells": out, "pending": sorted(self._pending(m)), "changes": len(_rows(self.repo.status())) or len(self.repo.status()),
                     "head": self.repo.head[:8]}

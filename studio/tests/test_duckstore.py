@@ -156,3 +156,32 @@ def test_other_files_are_refused(tmp_path):
 def test_a_definition_in_another_format_is_refused(store):
     with pytest.raises(ValueError, match="not a tracemodel definition"):
         store.import_model("m", {"format": "other", "dimensions": [], "items": [], "checks": []}, [])
+
+
+# == commits ==
+def test_each_commit_is_kept_and_a_restated_cell_has_history(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, 1, {"document": "r1"})
+    m.set_value("n", {"t": "B"}, 5, {"document": "r1"})
+    definition, rows = parts(m, tmp_path)
+    for r in rows:
+        r["commit"] = 1
+    rows.append({"line_item": "n", "coords": {"t": "A"}, "value": 2, "source": {"document": "r2"}, "commit": 2})   # restated by the next report
+    store.import_model("m", definition, rows, commits=["Report 1", "Report 2"])
+    assert store.commits("m") == [(1, "Report 1"), (2, "Report 2")]
+    repo = store.repo("m")
+    assert [c.message for c in repo.log()] == ["Report 2", "Report 1"]
+    assert repo.model.get("n", t="A") == 2 and repo.model.get("n", t="B") == 5            # the later report wins
+    assert sorted(v.value["value"] for v in repo.history("n", t="A")) == [1, 2]            # and the earlier value is kept
+    assert len(store.cells("m")) == 2 and len(store.cells("m", commit=1)) == 2 and len(store.cells("m", commit=2)) == 1
+
+
+def test_a_file_without_commit_info_is_one_commit(store, tmp_path):
+    store.import_model("m", *parts(sample.build().model, tmp_path))
+    store.con.execute("DROP TABLE commit_info")
+    store.close()
+    old = DuckStore(store.path)
+    assert old.commits("m") == [(1, "")] and len(old.repo("m").log()) == 1
+    old.close()

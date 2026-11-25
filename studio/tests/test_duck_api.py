@@ -164,3 +164,10 @@ def test_cells_can_be_asked_for_by_item(client):
 
 def test_asking_for_cells_is_allowed_on_a_read_only_model(client):
     assert client.post("/api/cells/items", json={"items": ["payment_amount"]}).status_code == 200
+
+
+def test_a_large_item_sends_only_the_cells_that_exist(client, monkeypatch):
+    client.post("/api/models/open", json={"name": "small"})
+    assert client.post("/api/cells/items", json={"items": ["n"]}).json()["cells"]["n"] == {"A": {"v": 7}, "B": {"v": None}}   # a blank for each combination
+    monkeypatch.setattr("studio.service.DENSE_LIMIT", 1)
+    assert client.post("/api/cells/items", json={"items": ["n"]}).json()["cells"]["n"] == {"A": {"v": 7}}                      # only what was entered

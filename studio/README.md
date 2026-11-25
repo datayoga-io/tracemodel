@@ -33,6 +33,13 @@ table it shows, and fetches another table's the first time you open it, so a mod
 on screen costs. A table with more than a dozen items starts with its items down and its period (or last dimension) across;
 move anything from Layout.
 
+A file can also hold the history of a model: each commit is a row set, so a cell entered again by a later commit keeps its
+earlier values, and the cell detail shows them with the commit's message.
+
+Models with huge, sparse dimensions are fine. An item with more than 1,000 combinations of labels sends only the cells that
+exist (the page treats the rest as blank), a dimension with more than 60 labels starts as a filter set to the member with the
+most data, and the page opens on a table without such dimensions. Laying a huge dimension out as rows or columns is still slow.
+
 One server shows one model at a time, and the picker changes it for every page open on that server.
 
 ## What's here
