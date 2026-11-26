@@ -52,6 +52,7 @@
 
   <div class="main">
     <div class="side">
+      <input id="model-search" class="side-search" type="search" placeholder="Search tables and views" aria-label="Search tables and views">
       <section class="panel" aria-label="Model"><div class="items" id="items-model"></div></section>
       <section class="panel" aria-label="Views"><div class="items" id="items-view"></div></section>
     </div>
@@ -64,9 +65,9 @@
         <span><span class="sw" style="background:var(--entered)"></span>entered</span>
         <span><span class="sw" style="background:var(--calc)"></span>calculated</span>
         <span><span class="sw" style="background:var(--group)"></span>group</span>
-        <span><span class="sw" style="border-color:var(--pend);background:var(--pend-bg)"></span>edited, not committed</span>
+        <span class="edit-only"><span class="sw" style="border-color:var(--pend);background:var(--pend-bg)"></span>edited, not committed</span>
         <span><span class="na">n/a</span> marked not applicable</span>
-        <span>Double-click an entered cell to edit.</span>
+        <span class="edit-only">Double-click an entered cell to edit.</span>
       </div>
       <div class="gridwrap"><div id="grid"></div></div>
     </section>

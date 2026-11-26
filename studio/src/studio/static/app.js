@@ -204,7 +204,7 @@ function entered(item, coords) {
 }
 function get(item, coords) { var v = entered(item, coords); return v === NA ? null : v; }
 
-function labelOf(d, c) { return DESC[d] && DESC[d][c] ? c + ' · ' + DESC[d][c] : c; }
+function labelOf(d, c) { return DESC[d] && DESC[d][c] ? (DEF && DEF.readOnly ? DESC[d][c] + ' · ' + c : c + ' · ' + DESC[d][c]) : c; }   // a model with real names leads with the name
 function validDate(t) { return /^\d{4}-\d{2}-\d{2}$/.test(t) && !isNaN(Date.parse(t)); }
 
 // Where a label sits above: its ancestors, found by following the pointer values now.
@@ -417,7 +417,7 @@ function layoutFor(id) {
     var rows = base.filter(function (x) { return cols.indexOf(x) < 0 && !isBig(x); });
     if (many) rows = [IT].concat(rows);
     var dz = pre.dense || {};
-    layouts[id] = { columns: cols, rows: rows, pick: {}, detail: null, dense: { rows: !!dz.rows, columns: !!dz.columns },
+    layouts[id] = { columns: cols, rows: rows, pick: {}, detail: null, dense: { rows: dz.rows != null ? !!dz.rows : !!DEF.readOnly, columns: dz.columns != null ? !!dz.columns : !!DEF.readOnly },
       unused: availDims(id).filter(function (x) { return cols.indexOf(x) < 0 && rows.indexOf(x) < 0; }) };
   }
   return layouts[id];
@@ -477,7 +477,7 @@ function failReason(item, coords) {
 }
 function fmt(item, v, raw) {
   if (raw === NA) return '<span class="none na" title="marked not applicable">n/a</span>';
-  if (v === null) return '<span class="none">–</span>';
+  if (v === null) return DEF && DEF.readOnly ? '' : '<span class="none">–</span>';   // a model you cannot edit has nothing to fill in: a blank is quieter than a dash
   if (typeof v === 'string') return esc(v);
   if (v === 0 && item === 'payment') return '<span class="none">·</span>';
   return v.toLocaleString('en-US', { maximumFractionDigits: 2 });
@@ -507,8 +507,9 @@ function renderHeader() {
   var n = CHANGES;
   document.getElementById('pending').innerHTML = n
     ? '<button class="pend-pill" type="button" data-review="1">' + n + ' pending change' + (n === 1 ? '' : 's') + '</button>'
-    : '<span class="sub">No pending changes</span>';
-  document.getElementById('subtitle').innerHTML = 'at <span class="num">' + esc(HEAD) + '</span> · amounts in thousands · example data';
+    : DEF.readOnly ? '<span class="sub">Read-only: nothing here can be changed</span>' : '<span class="sub">No pending changes</span>';
+  document.getElementById('subtitle').innerHTML = 'at <span class="num">' + esc(HEAD) + '</span>' + (DEF.readOnly ? ' · read-only' : ' · amounts in thousands · example data');
+  document.body.classList.toggle('ro', !!DEF.readOnly);   // a model that cannot be edited hides what edits
   if (window.renderChangeBar) renderChangeBar();
 }
 
@@ -534,19 +535,26 @@ function sourcesOf(sec) {
   sec.items.forEach(function (i) { var m = GROUPS[viewOf(i).slice(6)]; if (m && t.indexOf(m.title) < 0) t.push(m.title); });
   return t.join(', ');
 }
+var sideQ = '';   // what the search above the list of tables and views asks for
+document.addEventListener('input', function (e) {
+  if (e.target.id !== 'model-search') return;
+  sideQ = e.target.value.trim().toLowerCase();
+  renderItems();
+});
 function renderItems() {
   [['model', 'Model', 'The data: items on dimensions'], ['view', 'Views', 'Saved layouts over model items']].forEach(function (k) {
     var html = '<div class="sec">' + k[1] + '</div><div class="sechint">' + k[2] + '</div>';
-    SECTIONS.filter(function (sec) { return sec.kind === k[0]; }).forEach(function (sec) {
+    SECTIONS.filter(function (sec) { return sec.kind === k[0] && (!sideQ || (sec.title + ' ' + sec.items.join(' ') + ' ' + (sec.rows || []).join(' ')).toLowerCase().indexOf(sideQ) >= 0); }).forEach(function (sec) {
       var id = viewIdOf(sec), dims = (sec.levels ? sec.rows : ITEMS[sec.items[0]].dims).join(' · ') + (sec.levels ? ' · and above' : '');
       var bad = CHECKS.some(function (c) { return c.cells().some(function (x) { return sec.items.indexOf(x.item) >= 0; }); });
       var ds = sec.kind === 'view'
         ? sec.items.length + (sec.items.length === 1 ? ' item' : ' items') + ' from ' + sourcesOf(sec)
         : sec.items.length + (sec.items.length === 1 ? ' item' : ' items') + ' · ' + dims;
       html += '<button class="item" type="button" data-item="' + id + '" aria-current="' + (current === id) + '">' +
-        '<span class="nm">' + esc(sec.title) + (bad ? '<span class="dot-bad" title="a check fails"></span>' : '') + '</span>' +
+        '<span class="nm" title="' + esc(sec.title) + '">' + esc(sec.title) + (bad ? '<span class="dot-bad" title="a check fails"></span>' : '') + '</span>' +
         '<span class="ds">' + esc(ds) + '</span></button>';
     });
+    if (sideQ && html.indexOf('data-item=') < 0) html = '';   // a section with no match is left out
     document.getElementById('items-' + k[0]).innerHTML = html;
   });
 }
@@ -562,8 +570,8 @@ function renderBar() {
   var html = '<span class="tabname"><b>' + esc(gk.title) + '</b> <span class="kind" title="' + (gk.kind === 'view' ? 'A view holds no data of its own: an edit goes to the model.' : 'A model table: the items that share these dimensions.') + '">' + (gk.kind === 'view' ? 'view' : 'model table') + '</span></span>';
   html += '<button class="btn layout-toggle" type="button" data-layout="1" aria-expanded="' + layoutOpen + '" title="' + (layoutOpen ? 'Hide' : 'Show') + ' the layout: which dimensions go in rows, columns and filters">Layout <span class="chev" aria-hidden="true">' + (layoutOpen ? '▴' : '▾') + '</span></button>';
   html += '<span class="fgroup">';
-  var fd = Object.keys(L.pick);
-  if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Filtered: ' + fd.map(function (d) { return esc(dimName(d)) + ' (' + L.pick[d].length + ' of ' + fullMembers(d).length + ')'; }).join(', ') + '</span>';
+  var fd = Object.keys(L.pick).filter(function (d) { return !(d === IT && pagedItems(current)); });   // the pager already says which items
+  if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Showing ' + fd.map(function (d) { return esc(dimName(d)) + ': ' + L.pick[d].length + ' of ' + fullMembers(d).length; }).join(' · ') + '</span>';
   var dn = ['rows', 'columns'].filter(function (w) { return L.dense[w]; });
   if (dn.length) html += '<span class="densenote">Empty ' + dn.join(' and ') + ' hidden</span>';
   var sx = sparseAxes(gk, L);
@@ -848,7 +856,7 @@ function treeRows(g, L, fixed, leaves) {
       node._children.push({ id: ++n, label: '', _ghost: true, _dim: node._childDim, _ctx: node._partial });
     });
   }
-  if (roots.length) {
+  if (roots.length && !DEF.readOnly) {
     ghosts(roots);
     if (R.length && isRealDim(R[0]) && !modelRow) roots.push({ id: ++n, label: '', _ghost: true, _dim: R[0], _ctx: {} });
   }
@@ -862,11 +870,18 @@ function isRealDim(d) { return d !== IT && !isDt(d) && !!DIMS[d]; }
 // Column bands become nested column groups: one level per column dimension.
 // A column's full name for its tooltip: the headings are cut short when narrow.
 function headTip(item) { var it = ITEMS[item]; return titleOf(item) + (titleOf(item) !== item ? ' (' + item + ')' : '') + (it.unit ? ' · ' + it.unit : ''); }
+var labelWidth = 300;
+// The label column is as wide as its longest name, within 240-480 px.
+function fitLabelWidth(rows) {
+  var most = 0;
+  (function walk(list, depth) { list.forEach(function (r) { most = Math.max(most, (r.label || '').length + depth * 2 + (r.tag ? 8 : 0)); if (r._children) walk(r._children, depth + 1); }); })(rows, 0);
+  labelWidth = Math.max(240, Math.min(480, Math.round(most * 7.4 + 64)));
+}
 function columnDefs(g, L, cols) {
   var corner = L.rows.length ? L.rows.map(dimName).join(' › ') : g.title;
   var defs = [{
     title: '', field: 'grip', width: 34, frozen: true, headerSort: false, resizable: false, hozAlign: 'center', editable: false,
-    formatter: function (cell) { return cell.getData()._ghost ? '' : '<button type="button" class="grip-btn" aria-label="Row actions" title="Row actions">⋮</button>'; },
+    formatter: function (cell) { return cell.getData()._ghost || DEF.readOnly ? '' : '<button type="button" class="grip-btn" aria-label="Row actions" title="Row actions">⋮</button>'; },
     cellClick: function (e, cell) {
       var btn = e.target.closest('.grip-btn');
       if (!btn) return;
@@ -874,11 +889,12 @@ function columnDefs(g, L, cols) {
       cell.getRow().getElement().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left, clientY: r.bottom }));
     }
   }, {
-    title: corner, field: 'label', frozen: true, width: 300, headerSort: false, editable: false,
+    title: corner, field: 'label', frozen: true, width: labelWidth, headerSort: false, editable: false,
     formatter: function (cell) {
       var d = cell.getData();
       if (d._ghost && isAddingRow(d)) return addRowHtml(d);
       if (d._ghost) return '<span class="ghost-link">+ Add ' + esc(dimName(d._dim).toLowerCase()) + (Object.keys(d._ctx).length ? ' to ' + esc(d._ctx[lastKey(d._ctx)]) : '') + '</span>';
+      cell.getElement().title = d.label;   // the full name, for when the column is too narrow for it
       return esc(d.label) + (d.extra || '') + (d.tag ? '<span class="lvl">' + esc(d.tag) + '</span>' : '');
     }
   }];
@@ -906,7 +922,7 @@ function columnDefs(g, L, cols) {
     });
   });
   // a model table ends with a "+": a new column is a new item on its dimensions
-  var plus = g.kind === 'model' ? [{ title: '+', field: 'plus', width: adding && adding.col ? (g.levels ? 470 : 330) : 48, headerSort: false, resizable: false, hozAlign: 'center', editable: false,
+  var plus = g.kind === 'model' && !DEF.readOnly ? [{ title: '+', field: 'plus', width: adding && adding.col ? (g.levels ? 470 : 330) : 48, headerSort: false, resizable: false, hozAlign: 'center', editable: false,
     headerTooltip: 'Add a column: a new item on ' + dimNames(g.dims).join(' · '), formatter: function () { return ''; },
     titleFormatter: function () { return adding && adding.col ? addColEl(g.dims, g.levels) : '+'; },
     headerClick: function (e) { if (!adding && !e.target.closest('.add-inline')) startAddCol(g.dims, g.levels); } }] : [];
@@ -947,6 +963,7 @@ function renderGrid() {
   if (L.rows.length && !rows.length && !levelsOn(g, L)) { host.innerHTML = '<div class="empty-grid">No rows with a value.</div>'; return; }
   lastCols = cols;
   selCell = null;
+  fitLabelWidth(rows);
   table = new Tabulator(host, {
     data: rows, columns: columnDefs(g, L, cols), layout: 'fitData', index: 'id', ...(WIDE.matches ? { height: '100%' } : { maxHeight: '72vh' }),
     dataTree: true, dataTreeStartExpanded: function (row) { return treeState[current + '|' + row.getData()._k] !== false; },
@@ -1386,7 +1403,7 @@ function saveHash() {
     Object.keys(L.pick).forEach(function (d) { if (d !== IT || !pagedItems(current)) pk[d] = L.pick[d]; });   // a page of items is saved as the page
     if (Object.keys(pk).length) p.set('pick', JSON.stringify(pk));
     var dn = (L.dense.rows ? 'r' : '') + (L.dense.columns ? 'c' : '');
-    if (dn) p.set('dense', dn);
+    if (dn) p.set('dense', dn); else if (DEF && DEF.readOnly) p.set('dense', '-');   // off is a choice here: on is the default
   }
   var iv = itemView[current];
   if (iv && (iv.offset || iv.q)) p.set('page', JSON.stringify([iv.offset, iv.q]));
@@ -1403,6 +1420,7 @@ function ensureModel() {
       return api('POST', '/api/models/open', { name: want }).then(function () { MODEL_NAME = want; });
   }).catch(function () { /* a repo or the sample: one model */ });
 }
+var MODEL_OPENED = ensureModel();   // the model the address names is open once this settles; the picker waits for it
 function listOf(s) { return s ? s.split(',').filter(Boolean) : []; }
 // Put the saved place back, ignoring any part the model no longer has. Returns the tab to open.
 function restoreFromHash() {
@@ -1421,8 +1439,7 @@ function restoreFromHash() {
       if (ok.length) L.pick[d] = ok;
     });
   } catch (e) { /* a damaged filter: none */ }
-  var dn = p.get('dense') || '';
-  L.dense = { rows: dn.indexOf('r') >= 0, columns: dn.indexOf('c') >= 0 };
+  if (p.has('dense')) { var dn = p.get('dense') || ''; L.dense = { rows: dn.indexOf('r') >= 0, columns: dn.indexOf('c') >= 0 }; }
   try {
     var pg = JSON.parse(p.get('page') || 'null');
     if (Array.isArray(pg) && typeof pg[0] === 'number') itemView[v] = { offset: Math.max(0, pg[0]), q: String(pg[1] || '') };
@@ -1436,7 +1453,7 @@ function restoreFromHash() {
 }
 
 function boot() {
-  return ensureModel().then(function () { return api('GET', '/api/model'); }).then(function (def) { load(def); return reload(); }).then(function () {
+  return window.MODEL_OPENED.then(function () { return api('GET', '/api/model'); }).then(function (def) { load(def); return reload(); }).then(function () {
     document.getElementById('title').textContent = DEF.title;
     document.title = DEF.title + ' · tracemodel studio';
     if (!SECTIONS.length) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">This model has no items yet.</td></tr></tbody>'; return; }

@@ -5,7 +5,7 @@
 (function () {
   var pick = document.getElementById('model-picker');
   function fmt(n) { return Number(n).toLocaleString('en-US'); }
-  api('GET', '/api/models').then(function (r) {
+  MODEL_OPENED.then(function () { return api('GET', '/api/models'); }).then(function (r) {
     MODEL_NAME = r.current; if (window.saveHash) saveHash();
     if (!r.models.length) return;
     pick.innerHTML = r.models.map(function (m) {
