@@ -3,10 +3,11 @@
 ## Unreleased
 
 - **Read a stored model without loading it:** `DuckStore.read_cells(name, items)`, `read_cell(name, item, coords)` and
-  `check_failures(name)` answer from the file. Calculated values and failing checks are worked out once, when the model
-  is stored (`import_model`), and kept, so reading a page costs the page and not the model, and no formula runs at read
-  time. `store.repo(name)` still loads the whole model. A stored model keeps the values of its latest commit; a
-  re-import replaces them.
+  `check_failures(name)` answer from the file. Calculated values and failing checks are worked out when the model is
+  written, and kept, so reading a page costs the page and not the model, and no formula runs at read time.
+  `import_model` works out all of them; `DuckStore.append(name, rows, message)` adds a commit and recalculates only
+  the cells that read the changed ones, storing their new values with that commit (a calculated cell keeps its
+  history). `store.repo(name)` still loads the whole model, as does the writer.
 
 - **Keep models in a store:** `tracemodel.store.Store` is the interface for where models are kept between runs: a
   backend lists its models and reads and writes their definition, cells and commits, and `store.repo(name)` gives the

@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import errors
+from .. import ops as tm_ops
 from . import Store, UnknownModel
 
 SCHEMA = (
@@ -43,7 +44,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS check_def(model VARCHAR, position INT, id VARCHAR, def VARIANT)",
     "CREATE TABLE IF NOT EXISTS cell(model VARCHAR, item VARCHAR, coords VARIANT, value VARIANT, source VARIANT, commit_id INT)",
     "CREATE TABLE IF NOT EXISTS commit_info(model VARCHAR, commit_id INT, message VARCHAR)",
-    "CREATE TABLE IF NOT EXISTS calc(model VARCHAR, item VARCHAR, coords VARIANT, value VARIANT, err VARCHAR, reads VARIANT)",
+    "CREATE TABLE IF NOT EXISTS calc(model VARCHAR, item VARCHAR, coords VARIANT, value VARIANT, err VARCHAR, reads VARIANT, commit_id INT)",
     "CREATE TABLE IF NOT EXISTS check_failure(model VARCHAR, check_id VARCHAR, run_at VARIANT, why VARCHAR, cells VARIANT)",
 )
 MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is not worked out
@@ -109,10 +110,61 @@ class DuckStore(Store):
             self._materialize(name)
         return n
 
-    def _materialize(self, name: str) -> None:
-        """Work out the calculated cells and the failing checks once, and keep them. After this a reader asks for a
-        value and gets it; nothing is calculated when a page is read, and no model is loaded to answer."""
-        model = self.repo(name).model   # the one time the whole model is in memory: when it is stored
+    def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
+        """Add a commit of `values` (`to_jsonl` rows) to a stored model; returns its number.
+
+        The writer works out what the change touches: the cells that read the changed ones, down the chain, and the
+        checks. Their new values are stored with the commit, so a reader finds them already worked out. A cell's
+        calculated values keep their history the way entered ones do."""
+        rows = list(values)
+        with self._lock:
+            model = self.repo(name).model   # raises UnknownModel; the writer holds the model, readers never do
+            commit = max(c for c, _ in self.commits(name)) + 1
+            tm_ops.replay(model, [tm_ops.Op("value.set", {"item": r["line_item"], "coords": r["coords"]}, None,
+                                            {k: v for k, v in r.items() if k not in ("line_item", "coords", "commit")}) for r in rows])
+            affected: set[tuple[str, tuple]] = set()
+            has_formulas = bool(model.checks) or any(i.formula is not None for i in model.items.values()) \
+                or any("formula" in r for r in rows) or self.con.execute(
+                    "SELECT 1 FROM cell WHERE model = ? AND to_json(value) LIKE '{\"formula\"%' LIMIT 1", [name]).fetchone()
+            for r in rows:
+                affected.add((r["line_item"], tuple(sorted(r["coords"].items()))))
+                for t in (model.dependents(r["line_item"], deep=True, **r["coords"]) if has_formulas else ()):   # no formula, nothing reads it
+                    affected.update((x.name, tuple(sorted(x.coords.items()))) for x in [t, *t.flatten()] if x.kind == "cell")
+            c = self.con
+            c.execute("BEGIN")
+            try:
+                self._cells(name, [r | {"commit": commit} for r in rows])
+                c.execute("INSERT INTO commit_info VALUES (?, ?, ?)", [name, commit, message])
+                for r in rows:   # an entered value replaces a formula the cell had: its old calculated value no longer stands
+                    if "formula" not in r:
+                        where = " AND ".join(f"json_extract_string(to_json(coords), '$.{d}') = ?" for d in r["coords"]) or "true"
+                        c.execute(f"DELETE FROM calc WHERE model = ? AND item = ? AND {where}",
+                                  [name, r["line_item"], *map(str, r["coords"].values())])
+                self._materialize(name, model, commit, affected)
+                c.execute("COMMIT")
+            except BaseException:
+                c.execute("ROLLBACK")
+                raise
+        return commit
+
+    def _cell_formula(self, name: str, item: str, coords: dict[str, str], commit: int) -> bool:
+        """Does this cell hold a formula of its own, as of `commit`?"""
+        where = " AND ".join(f"json_extract_string(to_json(coords), '$.{d}') = ?" for d in coords) or "true"
+        r = self.con.execute(f"SELECT to_json(value) FROM cell WHERE model = ? AND item = ? AND commit_id <= ? AND {where} "
+                             "ORDER BY commit_id DESC LIMIT 1", [name, item, commit, *map(str, coords.values())]).fetchall()
+        return bool(r and r[0][0] and r[0][0].startswith('{"formula"'))
+
+    def _materialize(self, name: str, model: Any = None, commit: int | None = None,
+                     affected: set[tuple[str, tuple]] | None = None) -> None:
+        """Work out calculated cells and failing checks when a model is written, and keep them, so that a reader asks for
+        a value and gets it: nothing is calculated when a page is read and no model is loaded to answer.
+
+        With `affected` (the cells a write changed and everything that reads them) only those are worked out and added
+        under `commit`; without it, every calculated cell is."""
+        if model is None:
+            model = self.repo(name).model   # the writer holds the whole model; readers never do
+        if commit is None:
+            commit = max(c for c, _ in self.commits(name))
         calc: list[dict[str, Any]] = []
 
         def work_out(item: Any, coords: dict[str, str]) -> None:
@@ -123,9 +175,13 @@ class DuckStore(Store):
             except errors.TraceModelError as e:
                 value, err = None, f"{type(e).__name__}: {e}"
             reads = [{"item": t.name, "coords": t.coords} for t in model.precedents(item.name, **coords)] if err is None else []
-            calc.append({"item": item.name, "coords": coords, "value": value, "err": err, "reads": reads})
+            calc.append({"item": item.name, "coords": coords, "value": value, "err": err, "reads": reads, "commit_id": commit})
 
-        for item in model.items.values():
+        for item_name, key in sorted(affected or ()):
+            item = model.items[item_name]
+            if item.formula is not None or self._cell_formula(name, item_name, dict(key), commit):
+                work_out(item, dict(key))
+        for item in model.items.values() if affected is None else ():
             if item.formula is None:
                 continue
             labels = [model.dimensions[d].coords for d in item.dims]
@@ -134,7 +190,7 @@ class DuckStore(Store):
                 continue
             for combo in itertools.product(*labels):
                 work_out(item, dict(zip(item.dims, combo)))
-        for row in self.cells(name):   # a cell of an entered item can hold a formula of its own
+        for row in self.cells(name) if affected is None else ():   # a cell of an entered item can hold a formula of its own
             if "formula" in row and row["line_item"] in model.items:
                 work_out(model.items[row["line_item"]], row["coords"])
         failures = []
@@ -146,8 +202,9 @@ class DuckStore(Store):
             failures.append({"check_id": r.check.id, "run_at": r.at, "why": _why(r),
                              "cells": [{"item": c.item, "coords": c.coords} for c in shown]})
         with self._lock:
-            self._write_json("calc", name, calc, ("item", "coords", "value", "err", "reads"),
-                             {"item": "VARCHAR", "coords": "JSON", "value": "JSON", "err": "VARCHAR", "reads": "JSON"})
+            self._write_json("calc", name, calc, ("item", "coords", "value", "err", "reads", "commit_id"),
+                             {"item": "VARCHAR", "coords": "JSON", "value": "JSON", "err": "VARCHAR", "reads": "JSON", "commit_id": "INT"})
+            self.con.execute("DELETE FROM check_failure WHERE model = ?", [name])   # the checks are as of now
             self._write_json("check_failure", name, failures, ("check_id", "run_at", "why", "cells"),
                              {"check_id": "VARCHAR", "run_at": "JSON", "why": "VARCHAR", "cells": "JSON"})
 
@@ -261,7 +318,8 @@ class DuckStore(Store):
             out.append({"item": item, "coords": json.loads(coords), "v": v, **({"nil": True} if nil else {})})
         if self._calc:
             for item, coords, value, err in cur.execute(
-                    f"SELECT item, to_json(coords), to_json(value), err FROM calc WHERE model = ? AND item IN ({marks})",
+                    f"SELECT item, to_json(coords), to_json(value), err FROM calc WHERE model = ? AND item IN ({marks}) "
+                    "QUALIFY row_number() OVER (PARTITION BY item, CAST(coords AS VARCHAR) ORDER BY commit_id DESC) = 1",
                     [name, *wanted]).fetchall():
                 out.append({"item": item, "coords": json.loads(coords), "v": json.loads(value) if value else None,
                             **({"err": err} if err else {})})
@@ -284,7 +342,8 @@ class DuckStore(Store):
                        + where.format(col="coords") + " ORDER BY commit_id", [name, item, *args]).fetchall()]
         out: dict[str, Any] = {"item": item, "coords": coords, "formula": _formula_text(definition), "history": history}
         calc = cur.execute("SELECT to_json(value), err, to_json(reads) FROM calc WHERE model = ? AND item = ? AND "
-                           + where.format(col="coords"), [name, item, *args]).fetchall() if self._calc else []
+                           + where.format(col="coords")
+                           + " ORDER BY commit_id DESC LIMIT 1", [name, item, *args]).fetchall() if self._calc else []
         if calc:
             value, err, reads = calc[0]
             out |= {"kind": "calc", "v": json.loads(value) if value else None, "err": err, "reads": []}
@@ -301,8 +360,8 @@ class DuckStore(Store):
         where = " AND ".join(f"json_extract_string(to_json({{col}}), '$.{d}') = ?" for d in coords) or "true"
         args = [str(v) for v in coords.values()]
         if self._calc:
-            r = cur.execute("SELECT to_json(value), err FROM calc WHERE model = ? AND item = ? AND " + where.format(col="coords"),
-                            [name, item, *args]).fetchall()
+            r = cur.execute("SELECT to_json(value), err FROM calc WHERE model = ? AND item = ? AND " + where.format(col="coords")
+                            + " ORDER BY commit_id DESC LIMIT 1", [name, item, *args]).fetchall()
             if r:
                 return {"v": json.loads(r[0][0]) if r[0][0] else None, **({"err": r[0][1]} if r[0][1] else {})}
         r = cur.execute("SELECT to_json(value), value IS NULL FROM cell WHERE model = ? AND item = ? AND " + where.format(col="coords")

@@ -301,3 +301,59 @@ def test_reimporting_replaces_what_was_worked_out(store, tmp_path):
 def test_a_backend_that_cannot_query_says_so():
     with pytest.raises(NotImplementedError, match="use repo"):
         ListStore().read_cells("m", ["x"])
+
+
+# == a write works out what it touches, so a read only reads ==
+def row(item, t, value):
+    return {"line_item": item, "coords": {"t": t}, "value": value, "source": {"document": "Update"}}
+
+
+def test_a_write_recalculates_what_it_touches_and_a_read_finds_it(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    assert store.append("m", [row("cost", "Q2", 1)], "Q2 cost corrected") == 2
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["margin"])}
+    assert got == {("margin", "Q1"): 6, ("margin", "Q2"): 2}          # Q2 follows the new cost; Q1 is as it was
+    assert store.check_failures("m") == []                              # and the check that failed now holds
+    assert store.commits("m")[-1] == (2, "Q2 cost corrected")
+
+
+def test_a_write_works_out_only_the_cells_it_touches(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("cost", "Q2", 1)])
+    new = store.con.execute("SELECT item, to_json(coords) FROM calc WHERE model = 'm' AND commit_id = 2").fetchall()
+    assert [(i, json.loads(c)) for i, c in new] == [("margin", {"t": "Q2"})]   # not Q1, not the entered cells
+
+
+def test_a_new_failure_is_kept(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("sales", "Q2", 0)])
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "margin_positive" and failure["at"] == {"t": "Q2"}
+
+
+def test_what_a_write_stored_is_what_the_model_works_out(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("sales", "Q1", 50), row("cost", "Q2", 2)])
+    model = store.repo("m").model
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "cost", "margin"])}
+    assert got == {(i, t): model.get(i, t=t) for i in ("sales", "cost", "margin") for t in ("Q1", "Q2")}
+
+
+def test_a_calculated_cell_keeps_its_history_and_its_new_inputs(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("cost", "Q1", 1)])
+    d = store.read_cell("m", "margin", {"t": "Q1"})
+    assert d["v"] == 9
+    assert {(r["item"], r["v"]) for r in d["reads"]} == {("sales", 10), ("cost", 1)}
+    assert len(store.con.execute("SELECT 1 FROM calc WHERE model = 'm' AND item = 'margin' AND "
+                                 "json_extract_string(to_json(coords), '$.t') = 'Q1'").fetchall()) == 2   # both commits are there
+
+
+def test_a_write_to_an_unknown_model_or_a_failed_write_changes_nothing(store, tmp_path):
+    with pytest.raises(UnknownModel):
+        store.append("nope", [row("cost", "Q1", 1)])
+    store.import_model("m", *parts(small_model(), tmp_path))
+    with pytest.raises(tm.errors.TraceModelError):
+        store.append("m", [row("no_such_item", "Q1", 1)])
+    assert store.commits("m") == [(1, "")]
+    assert {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["margin"])}[("margin", "Q1")] == 6

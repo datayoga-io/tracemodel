@@ -98,8 +98,10 @@ with DuckStore("models.duckdb") as store:                 # read-only unless wri
 - **Ask without loading the model.** `store.repo(name)` replays the whole model into memory. To read a page of a large
   model, ask the store: `store.read_cells("retail", ["sales", "margin"])` returns those items' cells, `store.read_cell`
   one cell with its source and history (or its formula and the cells it read), and `store.check_failures` the checks
-  that fail. Calculated values and failing checks are worked out once, when the model is stored, so nothing is
-  calculated at read time.
+  that fail. Calculated values and failing checks are worked out when the model is written, so nothing is
+  calculated at read time. `store.append("retail", rows, "Q2 corrected")` adds a commit: the writer recalculates only the
+  cells that read the changed ones (and the checks) and stores the new values with the commit, so a reader finds them
+  already there, and a calculated cell keeps its history as an entered one does.
 - **One writer at a time**, and any number of readers. To back up, copy the file when no writer is open.
 - **Another backend** is one class: subclass `tracemodel.store.Store`, fill in `models`, `definition`, `cells`,
   `commits` and `import_model`, and you get `repo` and `import_run` for free. Code that takes a `Store` does not

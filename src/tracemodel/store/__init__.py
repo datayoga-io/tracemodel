@@ -65,6 +65,11 @@ class Store(ABC):
         """Store a model under `name`, replacing one of that name. `values` are `to_jsonl` rows; a row may say which
         commit it belongs to (`"commit": 1` is the first). Returns the number of cells."""
 
+    def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
+        """Add a commit of `values` to a stored model and return its number. A backend that keeps calculated values
+        works out the cells the change touches here, when it is written, so that reading never calculates."""
+        raise NotImplementedError(f"{type(self).__name__} cannot add a commit to a stored model")
+
     # == asking without loading the model (a backend that can, fills these in) ==
     def read_cells(self, name: str, items: Iterable[str]) -> list[dict[str, Any]]:
         """The cells of `items`, entered and calculated, as `{item, coords, v}` (plus `nil` or `err` when they apply)."""
