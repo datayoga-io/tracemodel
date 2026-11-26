@@ -559,8 +559,8 @@ function filterOptions(d, cur) {
 function renderBar() {
   var L = layoutFor(current);
   var gk = groupOf(current);
-  var html = '<button class="btn" type="button" data-layout="1" aria-expanded="' + layoutOpen + '">Layout</button>';
-  html += '<span class="kindtag">' + (gk.kind === 'view' ? 'View · no data of its own, edits go to the model' : 'Model table') + '</span>';
+  var html = '<span class="tabname"><b>' + esc(gk.title) + '</b> <span class="kind" title="' + (gk.kind === 'view' ? 'A view holds no data of its own: an edit goes to the model.' : 'A model table: the items that share these dimensions.') + '">' + (gk.kind === 'view' ? 'view' : 'model table') + '</span></span>';
+  html += '<button class="btn layout-toggle" type="button" data-layout="1" aria-expanded="' + layoutOpen + '" title="' + (layoutOpen ? 'Hide' : 'Show') + ' the layout: which dimensions go in rows, columns and filters">Layout <span class="chev" aria-hidden="true">' + (layoutOpen ? '▴' : '▾') + '</span></button>';
   html += '<span class="fgroup">';
   var fd = Object.keys(L.pick);
   if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Filtered: ' + fd.map(function (d) { return esc(dimName(d)) + ' (' + L.pick[d].length + ' of ' + fullMembers(d).length + ')'; }).join(', ') + '</span>';
