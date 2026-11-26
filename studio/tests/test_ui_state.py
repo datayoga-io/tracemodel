@@ -51,7 +51,7 @@ def test_defined_only_on_the_wide_table_is_quick(open_page):
     pg.click('[data-layout="1"]')
     t = time.time()
     pg.check('input[data-dense="rows"]')
-    pg.wait_for_function("document.querySelector('.densenote').innerText.indexOf('Defined rows')>=0")
+    pg.wait_for_function("document.querySelector('.densenote').innerText.indexOf('Empty rows hidden')>=0")
     assert time.time() - t < 3
     assert not pg.errors
 

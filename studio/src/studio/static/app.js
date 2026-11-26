@@ -565,7 +565,7 @@ function renderBar() {
   var fd = Object.keys(L.pick);
   if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Filtered: ' + fd.map(function (d) { return esc(dimName(d)) + ' (' + L.pick[d].length + ' of ' + fullMembers(d).length + ')'; }).join(', ') + '</span>';
   var dn = ['rows', 'columns'].filter(function (w) { return L.dense[w]; });
-  if (dn.length) html += '<span class="densenote">Defined ' + dn.join(' and ') + ' only</span>';
+  if (dn.length) html += '<span class="densenote">Empty ' + dn.join(' and ') + ' hidden</span>';
   var sx = sparseAxes(gk, L);
   if (sx && sx.auto) html += '<span class="densenote" title="Crossing every member would give ' + fmtN(Math.max(sx.rowSize, sx.colSize)) + ' ' + (sx.rowSize > sx.colSize ? 'rows' : 'columns') + ', nearly all empty.">Only combinations with a value</span>';
   if (levelsOn(gk, L) && L.rows.length) {
@@ -604,7 +604,7 @@ function renderLayout() {
   var html = '<div class="wells">';
   PANEL_WELLS.forEach(function (w) {
     var dense = w === 'rows' || w === 'columns'
-      ? '<label class="dense" title="Hide ' + w + ' with no value under them. A cell marked n/a counts as defined."><input type="checkbox" data-dense="' + w + '"' + (L.dense[w] ? ' checked' : '') + '>Defined only</label>' : '';
+      ? '<label class="dense" title="Hide ' + w + ' with no value in any cell. A cell marked n/a counts as a value."><input type="checkbox" data-dense="' + w + '"' + (L.dense[w] ? ' checked' : '') + '>Hide empty ' + w + '</label>' : '';
     html += '<div class="well' + (w === 'unused' ? ' spare' : '') + '" data-well="' + w + '"><div class="well-h"><h2>' + WELL_NAME[w] + '</h2><span class="hint">' + WELL_HINT[w] + '</span>' + dense + '</div><div class="well-body">';
     if (!L[w].length) html += '<div class="well-empty">Drop a dimension here</div>';
     L[w].forEach(function (d, i) {
@@ -641,7 +641,7 @@ function filterFixed(L) {
 
 // ---- Sparse axes. A table whose rows or columns would cross thousands of combinations (companies x periods x classes x
 // ...) is drawn from the cells that exist, not from every combination: an axis lists the members that a defined cell sits
-// under. Defined only asks for the same. The crossing is never walked, so the cost follows the cells, not the labels. ----
+// under. Hide empty asks for the same. The crossing is never walked, so the cost follows the cells, not the labels. ----
 function fmtN(n) { return Number(n).toLocaleString('en-US'); }
 var SPARSE_LIMIT = 2000;   // more row or column combinations than this, and the axis is drawn sparse
 var SP = null;             // while a grid is being built: { rows, cols, cells: [{it, co}], order: {dim: {label: position}} }
@@ -692,7 +692,7 @@ function sparseMembers(d, partial) {
 }
 
 // Column tree: every column dimension adds a header band. A collapsed group is one column that totals its children.
-// Items can sit at any level. Defined only drops members with nothing defined under them.
+// Items can sit at any level. Hide empty drops members with nothing defined under them.
 function buildCols(L, fixed) {
   var C = L.columns, leaves = [], bands = C.map(function () { return []; });
   function walk(depth, partial, path) {
@@ -943,8 +943,8 @@ function renderGrid() {
     if (levelsOn(g, L)) cols.leaves = cols.leaves.filter(function (lf) { return itemShown(g, L, lf.coords[IT]); });
     rows = treeRows(g, L, fixed, cols.leaves);
   } finally { SP = null; }
-  if (L.columns.length && !cols.leaves.length) { host.innerHTML = '<div class="empty-grid">No defined columns.</div>'; return; }
-  if (L.rows.length && !rows.length && !levelsOn(g, L)) { host.innerHTML = '<div class="empty-grid">No defined rows.</div>'; return; }
+  if (L.columns.length && !cols.leaves.length) { host.innerHTML = '<div class="empty-grid">No columns with a value.</div>'; return; }
+  if (L.rows.length && !rows.length && !levelsOn(g, L)) { host.innerHTML = '<div class="empty-grid">No rows with a value.</div>'; return; }
   lastCols = cols;
   selCell = null;
   table = new Tabulator(host, {
@@ -1369,7 +1369,7 @@ document.addEventListener('drop', function (e) {
 document.addEventListener('dragend', function () { dragDim = null; render(); });
 
 // ---- Permalink. The address holds where you are, so a refresh or a shared link opens the same place: the model, the tab,
-// the table, its layout (rows, columns, hidden, filters, defined only), the page of items and search, and the selected cell.
+// the table, its layout (rows, columns, hidden, filters, hide empty), the page of items and search, and the selected cell.
 // It is rewritten in place (no history entry per click), and read once, when the page loads.
 var MODEL_NAME = null;   // the model a DuckDB file has open (set by the model picker)
 var HASH_READY = false;  // not before the first read: drawing the default must not overwrite the address

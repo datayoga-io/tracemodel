@@ -95,7 +95,7 @@ Formulas are edited in [Monaco](https://microsoft.github.io/monaco-editor/) (the
 - A **model table** holds the items that share their dimensions. A **view** is a saved layout over
   items from the tables and holds no data of its own.
 - Layout and filters are the page's: it fetches every cell, works out which rows and columns there
-  are (nesting, Items as a field, date parts, Defined only) and hands Tabulator a tree of rows and
+  are (nesting, Items as a field, date parts, hide empty) and hands Tabulator a tree of rows and
   nested column groups. Tabulator draws it and does the editing: a double-click or Enter edits a
   cell, a pointer opens a list of the labels it can point at, and the edit goes to the model.
 - The date parts (`payment_date.dt.year`, `.dt.fiscal_quarter` ...) are read from the date values in
