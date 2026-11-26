@@ -1,20 +1,10 @@
-"""A table with many items shows a page of them at a time, and fetches the cells of that page only. Skipped without Playwright and Chrome:
-
-    uv run --with playwright python -m pytest tests/test_ui_pager.py
+"""A table with many items shows a page of them at a time, and fetches the cells of that page only. Skipped without Playwright and Chrome (see conftest.py).
 """
-
-import json
-import socket
-import threading
-import time
 
 import pytest
 
 pytest.importorskip("playwright")
-import uvicorn
-from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import sync_playwright
-from studio.app import create_app, sample_studio
+from studio.app import sample_studio
 from studio.service import Studio
 
 import tracemodel as tm
@@ -33,48 +23,6 @@ def many():
             m.set_value(f"item_{i:02d}", {"d": "A"}, float(i), {"document": "Doc"})
     repo.commit("load")
     return Studio(repo, "Many items", [])
-
-
-def serve(studio):
-    s = socket.socket()
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    server = uvicorn.Server(uvicorn.Config(create_app(studio), host="127.0.0.1", port=port, log_level="warning"))
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    while not server.started:
-        time.sleep(0.05)
-    return server, thread, f"http://127.0.0.1:{port}"
-
-
-@pytest.fixture
-def open_page():
-    stop = []
-    with sync_playwright() as p:
-        try:
-            browser = p.chromium.launch(channel="chrome", args=["--no-sandbox"])
-        except PlaywrightError as e:
-            pytest.skip(f"no Chrome: {e}")
-
-        def go(studio):
-            server, thread, base = serve(studio)
-            stop.append((server, thread))
-            pg = browser.new_page(viewport={"width": 1440, "height": 900})
-            pg.asked = []
-            pg.errors = []
-            pg.on("request", lambda r: pg.asked.append(json.loads(r.post_data)["items"]) if r.url.endswith("/api/cells/items") and r.post_data else None)
-            pg.on("pageerror", lambda e: pg.errors.append(str(e)))
-            pg.set_default_timeout(6000)
-            pg.goto(base)
-            pg.wait_for_selector("#grid .tabulator-row")
-            return pg
-
-        yield go
-        browser.close()
-    for server, thread in stop:
-        server.should_exit = True
-        thread.join(5)
 
 
 def pager(pg):

@@ -31,6 +31,7 @@ function renderBanner() {
 function setTab(name) {
   closeBranchMenu();
   TAB = name;
+  if (window.saveHash) saveHash();
   Array.prototype.forEach.call(document.querySelectorAll('#tabs button'), function (b) {
     if (b.dataset.tab === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });

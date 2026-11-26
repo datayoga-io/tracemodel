@@ -261,9 +261,9 @@ function dimName(d) { return d === IT ? 'Items' : DIM_TITLE[d] || d; }
 function dimNames(ds) { return ds.map(dimName); }
 function strip(co) { var o = Object.assign({}, co); delete o[IT]; return o; }
 // The members a row or column shows: those that agree with the coordinates above them, then the chip's filter.
-function memberList(d, partial) {
+function memberList(d, partial, axis) {
   var pk = layoutFor(current).pick[d];
-  return memberListAll(d, partial).filter(function (c) { return !pk || pk.indexOf(c) >= 0; });
+  return (SP && SP[axis] ? sparseMembers(d, partial) : memberListAll(d, partial)).filter(function (c) { return !pk || pk.indexOf(c) >= 0; });
 }
 // A chip's filter, checked once a cell's coordinates are known: in Rows or Columns it drops members, in Not shown it narrows what sits under them.
 function pickOk(co, skip) {
@@ -382,6 +382,7 @@ function allMembers(d) { return isDt(d) ? dtMembers(d, {}) : DIMS[d]; }
 function fullMembers(d) { if (d === IT) { var g = groupOf(current); return g ? g.items.slice() : []; } return allMembers(d); }
 
 // ---- State. Layout is a view setting kept in the page, per view; it is not part of the model. ----
+var WIDE = window.matchMedia('(min-width: 1041px)');   // wide screens: the grid fills the window and scrolls inside it
 var layouts = {};        // view -> { columns, rows, unused: [dim], pick: {dim: [members shown]}, dense: {rows, columns} }
 var pickOpen = null;     // the chip whose filter list is open
 var current = 'group:lines';
@@ -565,6 +566,8 @@ function renderBar() {
   if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Filtered: ' + fd.map(function (d) { return esc(dimName(d)) + ' (' + L.pick[d].length + ' of ' + fullMembers(d).length + ')'; }).join(', ') + '</span>';
   var dn = ['rows', 'columns'].filter(function (w) { return L.dense[w]; });
   if (dn.length) html += '<span class="densenote">Defined ' + dn.join(' and ') + ' only</span>';
+  var sx = sparseAxes(gk, L);
+  if (sx && sx.auto) html += '<span class="densenote" title="Crossing every member would give ' + fmtN(Math.max(sx.rowSize, sx.colSize)) + ' ' + (sx.rowSize > sx.colSize ? 'rows' : 'columns') + ', nearly all empty.">Only combinations with a value</span>';
   if (levelsOn(gk, L) && L.rows.length) {
     var det = detailOf(gk, L), lo = hasModelLevel(gk) ? 0 : 1;
     html += '<span class="seg" role="group" aria-label="Level of detail"><span class="seg-l">Detail</span>';
@@ -636,15 +639,67 @@ function filterFixed(L) {
   return f;
 }
 
+// ---- Sparse axes. A table whose rows or columns would cross thousands of combinations (companies x periods x classes x
+// ...) is drawn from the cells that exist, not from every combination: an axis lists the members that a defined cell sits
+// under. Defined only asks for the same. The crossing is never walked, so the cost follows the cells, not the labels. ----
+function fmtN(n) { return Number(n).toLocaleString('en-US'); }
+var SPARSE_LIMIT = 2000;   // more row or column combinations than this, and the axis is drawn sparse
+var SP = null;             // while a grid is being built: { rows, cols, cells: [{it, co}], order: {dim: {label: position}} }
+function axisSize(g, L, axis) {
+  return axis.reduce(function (n, d) { return n * (d === IT ? g.items.length : (L.pick[d] || (DIMS[d] || [])).length || 1); }, 1);
+}
+// Which axes are sparse for this layout, or null: not for levels tables (items at several depths) or date parts.
+function sparseAxes(g, L) {
+  if (!g || levelsOn(g, L) || L.rows.concat(L.columns).some(isDt)) return null;
+  var rs = axisSize(g, L, L.rows), cs = axisSize(g, L, L.columns);
+  var r = L.dense.rows || rs > SPARSE_LIMIT, c = L.dense.columns || cs > SPARSE_LIMIT;
+  return r || c ? { rows: r, cols: c, rowSize: rs, colSize: cs, auto: (rs > SPARSE_LIMIT && !L.dense.rows) || (cs > SPARSE_LIMIT && !L.dense.columns) } : null;
+}
+function sparseBegin(g, L, fixed) {
+  var ax = sparseAxes(g, L);
+  if (!ax) { SP = null; return; }
+  ax.cells = []; ax.order = {};
+  g.items.forEach(function (it) {
+    var dims = ITEMS[it].dims, store = CELLS[it] || {};
+    Object.keys(store).forEach(function (k) {
+      var c = store[k];
+      if (!c || !(c.nil || isDefined(it, c.v))) return;
+      var parts = k.split('|'), co = {};
+      dims.forEach(function (d, i) { co[d] = parts[i]; });
+      if (fits(Object.assign({}, fixed, co))) ax.cells.push({ it: it, co: co });
+    });
+  });
+  SP = ax;
+}
+// The members of an axis dimension under the coordinates above it: those with a defined cell, in the dimension's own order.
+function sparseMembers(d, partial) {
+  var seen = {}, out = [];
+  SP.cells.forEach(function (c) {
+    var v = d === IT ? c.it : c.co[d];
+    if (v === undefined || seen[v] === 1) return;
+    for (var k in partial) {
+      if (k === IT) { if (c.it !== partial[k]) return; }
+      else if (k in c.co && c.co[k] !== partial[k]) return;
+    }
+    seen[v] = 1; out.push(v);
+  });
+  var order = SP.order[d];
+  if (!order) {
+    order = SP.order[d] = {};
+    (d === IT ? (groupOf(current) ? groupOf(current).items : []) : allMembers(d)).forEach(function (m, i) { order[m] = i; });
+  }
+  return out.sort(function (a, b) { return (order[a] === undefined ? 1e9 : order[a]) - (order[b] === undefined ? 1e9 : order[b]); });
+}
+
 // Column tree: every column dimension adds a header band. A collapsed group is one column that totals its children.
 // Items can sit at any level. Defined only drops members with nothing defined under them.
 function buildCols(L, fixed) {
   var C = L.columns, leaves = [], bands = C.map(function () { return []; });
   function walk(depth, partial, path) {
     var count = 0, d = C[depth];
-    memberList(d, Object.assign({}, fixed, partial)).forEach(function (c) {
+    memberList(d, Object.assign({}, fixed, partial), 'cols').forEach(function (c) {
       var p = Object.assign({}, partial); p[d] = c;
-      if (L.dense.columns && !definedAcross(Object.assign({}, fixed, p), L.rows)) return;
+      if (L.dense.columns && !(SP && SP.cols) && !definedAcross(Object.assign({}, fixed, p), L.rows)) return;
       var pk = path + '/' + c, k = current + '|c|' + pk, last = depth === C.length - 1;
       if (last) {
         leaves.push({ coords: p });
@@ -668,9 +723,9 @@ function eachRow(R, base, isCollapsed, emit, dense) {
   function gkey(p) { return current + '|r|' + JSON.stringify(p); }
   function level(idx, partial, depth) {
     var d = R[idx], last = idx === R.length - 1;
-    memberList(d, Object.assign({}, base, partial)).forEach(function (c) {
+    memberList(d, Object.assign({}, base, partial), 'rows').forEach(function (c) {
       var p = Object.assign({}, partial); p[d] = c;
-      if (dense && !definedAcross(Object.assign({}, base, p), layoutFor(current).columns)) return;
+      if (dense && !(SP && SP.rows) && !definedAcross(Object.assign({}, base, p), layoutFor(current).columns)) return;
       var calc = d === IT && ITEMS[c].kind === 'calc' ? ' <span class="kind calc">calc</span>' : '';
       if (last) { emit({ group: false, partial: p, label: memberLabel(d, c), extra: calc, depth: depth, tag: d === IT ? 'item' : dimName(d) }); return; }
       var k = gkey(p);
@@ -881,16 +936,19 @@ function renderGrid() {
   var host = document.getElementById('grid');
   if (table) { table.destroy(); table = null; }
   host.innerHTML = '';
-  var g = groupOf(current), L = layoutFor(current), fixed = filterFixed(L);
-  var cols = L.columns.length ? buildCols(L, fixed) : { leaves: [{ coords: {} }], bands: [] };
-  if (levelsOn(g, L)) cols.leaves = cols.leaves.filter(function (lf) { return itemShown(g, L, lf.coords[IT]); });
-  var rows = treeRows(g, L, fixed, cols.leaves);
+  var g = groupOf(current), L = layoutFor(current), fixed = filterFixed(L), cols, rows;
+  sparseBegin(g, L, fixed);
+  try {
+    cols = L.columns.length ? buildCols(L, fixed) : { leaves: [{ coords: {} }], bands: [] };
+    if (levelsOn(g, L)) cols.leaves = cols.leaves.filter(function (lf) { return itemShown(g, L, lf.coords[IT]); });
+    rows = treeRows(g, L, fixed, cols.leaves);
+  } finally { SP = null; }
   if (L.columns.length && !cols.leaves.length) { host.innerHTML = '<div class="empty-grid">No defined columns.</div>'; return; }
   if (L.rows.length && !rows.length && !levelsOn(g, L)) { host.innerHTML = '<div class="empty-grid">No defined rows.</div>'; return; }
   lastCols = cols;
   selCell = null;
   table = new Tabulator(host, {
-    data: rows, columns: columnDefs(g, L, cols), layout: 'fitData', maxHeight: '72vh', index: 'id',
+    data: rows, columns: columnDefs(g, L, cols), layout: 'fitData', index: 'id', ...(WIDE.matches ? { height: '100%' } : { maxHeight: '72vh' }),
     dataTree: true, dataTreeStartExpanded: function (row) { return treeState[current + '|' + row.getData()._k] !== false; },
     dataTreeChildIndent: 16, editTriggerEvent: 'dblclick', movableColumns: false,
     rowContextMenu: function (e, row) { return row.getData()._ghost ? false : rowMenu(row.getData()); },
@@ -1134,6 +1192,7 @@ function coordChips(co, item) {
   return '<div class="coords">' + ITEMS[item].dims.map(function (d) { return '<span class="coord">' + d + ' = ' + esc(co[d]) + '</span>'; }).join('') + '</div>';
 }
 function renderDetail() {
+  saveHash();
   var el = document.getElementById('detail');
   if (!sel) { el.innerHTML = '<p class="empty">Select a cell to see its source, or what it rests on.</p>'; return; }
   var it = ITEMS[sel.item], k = key(sel.item, sel.coords), d = DETAIL[k];
@@ -1309,8 +1368,75 @@ document.addEventListener('drop', function (e) {
 });
 document.addEventListener('dragend', function () { dragDim = null; render(); });
 
+// ---- Permalink. The address holds where you are, so a refresh or a shared link opens the same place: the model, the tab,
+// the table, its layout (rows, columns, hidden, filters, defined only), the page of items and search, and the selected cell.
+// It is rewritten in place (no history entry per click), and read once, when the page loads.
+var MODEL_NAME = null;   // the model a DuckDB file has open (set by the model picker)
+var HASH_READY = false;  // not before the first read: drawing the default must not overwrite the address
+function hashParams() { try { return new URLSearchParams(location.hash.slice(1)); } catch (e) { return new URLSearchParams(); } }
+function saveHash() {
+  if (!HASH_READY || !DEF || !groupOf(current)) return;
+  var p = new URLSearchParams(), L = layouts[current];
+  if (MODEL_NAME) p.set('model', MODEL_NAME);
+  if (typeof TAB !== 'undefined' && TAB !== 'model') p.set('tab', TAB);
+  p.set('view', current);
+  if (L) {
+    p.set('rows', L.rows.join(',')); p.set('cols', L.columns.join(',')); p.set('off', L.unused.join(','));
+    var pk = {};
+    Object.keys(L.pick).forEach(function (d) { if (d !== IT || !pagedItems(current)) pk[d] = L.pick[d]; });   // a page of items is saved as the page
+    if (Object.keys(pk).length) p.set('pick', JSON.stringify(pk));
+    var dn = (L.dense.rows ? 'r' : '') + (L.dense.columns ? 'c' : '');
+    if (dn) p.set('dense', dn);
+  }
+  var iv = itemView[current];
+  if (iv && (iv.offset || iv.q)) p.set('page', JSON.stringify([iv.offset, iv.q]));
+  if (layoutOpen) p.set('layout', '1');
+  if (sel && ITEMS[sel.item]) p.set('cell', JSON.stringify([sel.item, sel.coords]));
+  try { history.replaceState(null, '', '#' + p.toString()); } catch (e) { /* a sandboxed frame: no address to keep */ }
+}
+// Open the model the address names, when the file has it (a studio shows one model at a time, for every page).
+function ensureModel() {
+  var want = hashParams().get('model');
+  return api('GET', '/api/models').then(function (r) {
+    MODEL_NAME = r.current;
+    if (want && want !== r.current && r.models.some(function (m) { return m.name === want; }))
+      return api('POST', '/api/models/open', { name: want }).then(function () { MODEL_NAME = want; });
+  }).catch(function () { /* a repo or the sample: one model */ });
+}
+function listOf(s) { return s ? s.split(',').filter(Boolean) : []; }
+// Put the saved place back, ignoring any part the model no longer has. Returns the tab to open.
+function restoreFromHash() {
+  var p = hashParams(), v = p.get('view');
+  if (!v || !groupOf(v)) return null;
+  current = v;
+  var L = layoutFor(v);
+  var rows = listOf(p.get('rows')), cols = listOf(p.get('cols')), off = listOf(p.get('off'));
+  var want = rows.concat(cols, off).sort().join('|'), have = L.rows.concat(L.columns, L.unused).sort().join('|');
+  if (want === have) { L.rows = rows; L.columns = cols; L.unused = off; }   // the same dimensions, put somewhere else
+  try {
+    var pk = JSON.parse(p.get('pick') || '{}');
+    Object.keys(pk).forEach(function (d) {
+      if (d === IT || !(isDt(d) || DIMS[d]) || !Array.isArray(pk[d])) return;
+      var ok = isDt(d) ? pk[d] : pk[d].filter(function (m) { return DIMS[d].indexOf(m) >= 0; });
+      if (ok.length) L.pick[d] = ok;
+    });
+  } catch (e) { /* a damaged filter: none */ }
+  var dn = p.get('dense') || '';
+  L.dense = { rows: dn.indexOf('r') >= 0, columns: dn.indexOf('c') >= 0 };
+  try {
+    var pg = JSON.parse(p.get('page') || 'null');
+    if (Array.isArray(pg) && typeof pg[0] === 'number') itemView[v] = { offset: Math.max(0, pg[0]), q: String(pg[1] || '') };
+  } catch (e) { /* no page */ }
+  layoutOpen = p.get('layout') === '1';
+  try {
+    var c = JSON.parse(p.get('cell') || 'null');
+    if (Array.isArray(c) && ITEMS[c[0]] && c[1] && typeof c[1] === 'object') sel = { item: c[0], coords: c[1] };
+  } catch (e) { /* no cell */ }
+  return p.get('tab');
+}
+
 function boot() {
-  return api('GET', '/api/model').then(function (def) { load(def); return reload(); }).then(function () {
+  return ensureModel().then(function () { return api('GET', '/api/model'); }).then(function (def) { load(def); return reload(); }).then(function () {
     document.getElementById('title').textContent = DEF.title;
     document.title = DEF.title + ' · tracemodel studio';
     if (!SECTIONS.length) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">This model has no items yet.</td></tr></tbody>'; return; }
@@ -1319,8 +1445,11 @@ function boot() {
     var calm = SECTIONS.reduce(function (a, b) { return bigs(b) < bigs(a) || (bigs(b) === bigs(a) && b.items.length > a.items.length) ? b : a; });
     current = 'group:' + calm.group;
     sel = ITEMS.payment_amount ? { item: 'payment_amount', coords: { line: 'L05' } } : null;
+    var tab = restoreFromHash();
+    HASH_READY = true;
     render();
-    if (window.vcsRefresh) vcsRefresh();
+    if (tab === 'history' || tab === 'compare') setTab(tab);
+    else if (window.vcsRefresh) vcsRefresh();
   }).catch(function (e) {
     document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load the model: ' + esc(e.message) + '</td></tr></tbody>';
   });

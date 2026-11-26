@@ -6,6 +6,7 @@
   var pick = document.getElementById('model-picker');
   function fmt(n) { return Number(n).toLocaleString('en-US'); }
   api('GET', '/api/models').then(function (r) {
+    MODEL_NAME = r.current; if (window.saveHash) saveHash();
     if (!r.models.length) return;
     pick.innerHTML = r.models.map(function (m) {
       return '<option value="' + esc(m.name) + '"' + (m.name === r.current ? ' selected' : '') + '>' + esc(m.title) + ' · ' + fmt(m.cells) + ' cells</option>';
@@ -15,7 +16,10 @@
   pick.addEventListener('change', function () {
     var name = pick.value;
     pick.disabled = true;
-    api('POST', '/api/models/open', { name: name }).then(function () { location.reload(); })
+    api('POST', '/api/models/open', { name: name }).then(function () {
+      history.replaceState(null, '', '#model=' + encodeURIComponent(name));   // the new model opens on its own first table
+      location.reload();
+    })
       .catch(function (e) { pick.disabled = false; notify(e.message); });
   });
 })();

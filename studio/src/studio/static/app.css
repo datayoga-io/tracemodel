@@ -420,3 +420,25 @@ a:focus-visible, [tabindex]:focus-visible, .tabulator-row:focus-visible, .commit
 .itempager { padding: 6px 12px; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; border-bottom: 1px solid var(--line); font-size: 13px; }
 .itempager[hidden] { display: none; }
 .itempager input[type="search"] { font: inherit; font-size: 13px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--ink); min-width: 200px; margin-left: auto; }
+
+/* ---- Wide screens: the page is as tall as the window. The side lists, the grid and the cell panel scroll inside it,
+   each on its own; the page itself does not scroll. ---- */
+@media (min-width: 1041px) {
+  html, body { height: 100%; }
+  body { overflow: hidden; margin: 0; padding-block: 12px; }
+  .wrap { height: 100%; gap: 10px; }
+  .wrap > * { flex: none; }
+  #model-tab, #vcs:not([hidden]) { flex: 1 1 0; min-height: 0; }
+  #vcs:not([hidden]) { overflow: auto; }
+  .about[open] { max-height: 40vh; overflow: auto; }
+  .main { flex: 1 1 0; min-height: 0; align-items: stretch; grid-template-rows: minmax(0, 1fr); }
+  .side { overflow-y: auto; min-height: 0; }
+  .side > .panel { flex: none; }
+  .main > .panel { min-height: 0; }
+  .main > [aria-label="Cell detail"] { overflow: auto; }
+  .main > [aria-label="Grid"] { display: flex; flex-direction: column; overflow: hidden; }
+  .main > [aria-label="Grid"] > * { flex: none; }
+  .main > [aria-label="Grid"] > .layoutpanel { max-height: 40%; overflow: auto; }
+  .main > [aria-label="Grid"] > .gridwrap { flex: 1 1 0; min-height: 160px; position: relative; }
+  .gridwrap > #grid { position: absolute; inset: 0; }
+}
