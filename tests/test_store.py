@@ -242,3 +242,62 @@ def test_another_backend_gets_repo_and_import_run_for_free(tmp_path):
 
 def test_the_duckdb_store_is_a_store(store):
     assert isinstance(store, Store)
+
+
+# == asking without loading the model ==
+SMALL = {"s": ("Q1", 10, "Q2", 3), "c": ("Q1", 4, "Q2", 9)}
+
+
+def small_model():
+    """sales and cost by quarter, margin calculated, and a check that margin stays above zero in Q2 (it does not)."""
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("sales", ("t",))
+    m.add_item("cost", ("t",))
+    m.add_item("margin", ("t",), formula='lambda x: x["sales"] - x["cost"]')
+    m.add_check("margin_positive", 'lambda x: x["margin"] > 0', coords={"t": "Q2"})
+    for item, (a, x, b, y) in SMALL.items():
+        name = {"s": "sales", "c": "cost"}[item]
+        m.set_value(name, {"t": a}, x, {"document": "Report"})
+        m.set_value(name, {"t": b}, y, {"document": "Report"})
+    return m
+
+
+def test_calculated_values_are_kept_and_read_without_the_model(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}
+    assert got == {("sales", "Q1"): 10, ("sales", "Q2"): 3, ("margin", "Q1"): 6, ("margin", "Q2"): -6}
+    assert store.read_cells("m", ["cost"]) and all(c["item"] == "cost" for c in store.read_cells("m", ["cost"]))
+    assert store.read_cells("m", []) == []
+
+
+def test_a_cell_says_what_is_behind_it(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    calc = store.read_cell("m", "margin", {"t": "Q1"})
+    assert calc["kind"] == "calc" and calc["v"] == 6 and calc["formula"] == "lambda x: x['sales'] - x['cost']"
+    assert sorted((r["item"], r["v"]) for r in calc["reads"]) == [("cost", 4), ("sales", 10)]
+    entered = store.read_cell("m", "sales", {"t": "Q2"})
+    assert entered["kind"] == "entered" and entered["v"] == 3 and entered["formula"] is None
+    assert entered["source"] == {"document": "Report"} and [h["value"] for h in entered["history"]] == [3]
+    with pytest.raises(UnknownModel):
+        store.read_cell("m", "nope", {})
+
+
+def test_failing_checks_are_kept(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "margin_positive" and failure["at"] == {"t": "Q2"} and failure["why"] == "-6 against 0"
+
+
+def test_reimporting_replaces_what_was_worked_out(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    fixed = small_model()
+    fixed.set_value("sales", {"t": "Q2"}, 30, {"document": "Report"})
+    store.import_model("m", *parts(fixed, tmp_path, "again"))
+    assert store.check_failures("m") == []
+    assert {c["coords"]["t"]: c["v"] for c in store.read_cells("m", ["margin"])} == {"Q1": 6, "Q2": 21}
+
+
+def test_a_backend_that_cannot_query_says_so():
+    with pytest.raises(NotImplementedError, match="use repo"):
+        ListStore().read_cells("m", ["x"])

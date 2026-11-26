@@ -13,6 +13,10 @@ A backend says how its models are kept. It does four reads and one write:
 
 `Store` builds `repo()` and `import_run()` from those, so a backend does not repeat them.
 
+`repo()` loads the whole model into memory. A backend that can answer without that also fills in `read_cells`,
+`read_cell` and `check_failures`: the values it keeps are already worked out, so a page of a large model costs the
+page, not the model.
+
 The DuckDB backend is `tracemodel.store.duck.DuckStore` (install with `pytracemodel[duckdb]`). It is not imported
 here, so this module needs no extra package.
 """
@@ -61,6 +65,19 @@ class Store(ABC):
         """Store a model under `name`, replacing one of that name. `values` are `to_jsonl` rows; a row may say which
         commit it belongs to (`"commit": 1` is the first). Returns the number of cells."""
 
+    # == asking without loading the model (a backend that can, fills these in) ==
+    def read_cells(self, name: str, items: Iterable[str]) -> list[dict[str, Any]]:
+        """The cells of `items`, entered and calculated, as `{item, coords, v}` (plus `nil` or `err` when they apply)."""
+        raise NotImplementedError(f"{type(self).__name__} cannot read cells without loading the model: use repo()")
+
+    def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
+        """One cell with its history, or its formula and the cells it read."""
+        raise NotImplementedError(f"{type(self).__name__} cannot read a cell without loading the model: use repo()")
+
+    def check_failures(self, name: str) -> list[dict[str, Any]]:
+        """The failing runs of the model's checks, as `{check_id, at, why, cells}`."""
+        raise NotImplementedError(f"{type(self).__name__} cannot list failures without loading the model: use repo()")
+
     def close(self) -> None:
         """Release what the store holds open. Does nothing unless a backend has something to release."""
 
@@ -73,9 +90,12 @@ class Store(ABC):
         steps += [tm_ops.Op("item.add", i["name"], None, i) for i in definition["items"]]
         steps += [tm_ops.Op("check.set", c["id"], None, c) for c in definition["checks"]]
         for commit, text in self.commits(name):
+            rows = self.cells(name, commit)
+            if not rows and not steps:
+                continue   # a commit that holds no cell has nothing to commit
             steps += [tm_ops.Op("value.set", {"item": r["line_item"], "coords": r["coords"]}, None,
                                 {k: v for k, v in r.items() if k not in ("line_item", "coords")})
-                      for r in self.cells(name, commit)]
+                      for r in rows]
             tm_ops.replay(repo.model, steps)
             repo.commit(message or text or f"Loaded {name}")
             steps = []
