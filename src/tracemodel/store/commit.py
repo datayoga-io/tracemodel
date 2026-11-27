@@ -413,6 +413,7 @@ class Writer:
             if more:
                 records, rows = self._moved(plan, more, base)
             offset = end + (len(_line({"kind": "header", "format": LOG_FORMAT})) if end == 0 else 0)
+            rows = [{**r, "log_off": offset} if r.get("t") == "commit" else r for r in rows]   # where its changes start now
             offset += sum(len(_line(_data(r))) for r in records)
             size = self.log_path.stat().st_size if self.log_path.exists() else 0
             if size != end:   # a crash left a cut-short line or changes with no commit: no writer is mid-write, drop them

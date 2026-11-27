@@ -18,6 +18,7 @@ from .values import Ref
 
 if TYPE_CHECKING:
     from .model import Model
+    from .state import StateReader
 
 KINDS = (
     "dimension.add", "dimension.update", "dimension.remove", "coords.add", "coords.remove",
@@ -121,10 +122,10 @@ def apply(model: Model, op: Op) -> None:
         raise ValueError(f"unknown op kind {kind!r}")
 
 
-def state(model: Model, op: Op) -> Any:
-    """The object `op` changes, as it stands in `model`, in the shape of `op.new`: None when the
-    model doesn't have it."""
-    from .model import _check_data, _dimension_data, _item_data, _value_data
+def state(model: StateReader, op: Op) -> Any:
+    """The object `op` changes, as it stands in `model` (a `Model`, or anything that reads as one: see
+    `tracemodel.state`), in the shape of `op.new`: None when the model doesn't have it."""
+    from .model import _check_data, _dimension_data, _item_data
 
     kind = op.kind.split(".")[0]
     if kind in ("dimension", "coords"):
@@ -139,8 +140,7 @@ def state(model: Model, op: Op) -> Any:
     item = model.items.get(op.key["item"])
     if item is None:
         return None
-    entry = model._entries.get((item.name, tuple(op.key["coords"].get(d) for d in item.dims)))
-    return None if entry is None else _value_data(entry)
+    return model.entered_data(item.name, tuple(op.key["coords"].get(d) for d in item.dims))
 
 
 def same(a: Any, b: Any) -> bool:

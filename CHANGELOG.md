@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **A store-backed repo reads history without replaying it:** `LogStore.repo(name, author)` returns a `StoreRepo` that
+  answers `log`, `show`, `history`, `branches`, `branch_point`, `conflicts`, `diff` and `at` from the index, equal to
+  what `Repo` gives, and opens by reading only the manifest. `ops.state` and `diff` now read their models through
+  `tracemodel.state.StateReader`, a small read interface that `Model` and the store's view both implement, so there is
+  one implementation of the logic. `Model` gains `entered_data`, `entered_keys`, `calculated_labels`,
+  `calculated_value` and `changed_cells` for it; nothing about how a model behaves changes. Writing through a
+  store-backed repo is not built yet.
+
 - **The store's recalculation moved to its own module:** the dirty-cell calculation that `DuckStore.append` and
   `import_model` use now lives in `tracemodel.store.calc`, over a small state-reader interface, so another storage
   backend can share it. One behavior changed: a cell formula that the guarded compiler refuses is stored as that

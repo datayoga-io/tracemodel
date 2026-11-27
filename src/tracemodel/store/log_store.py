@@ -31,6 +31,7 @@ from ..repo import CommitInfo
 from . import Store, UnknownModel, commit, compact, load
 from .index import Health, HealthReport, IndexProblem, check_health
 from .query import Query
+from .repo import StoreRepo
 
 __all__ = ["LogStore", "ModelNameError", "model_dir"]
 
@@ -143,8 +144,11 @@ class LogStore(Store):
         done = self.load(name, definition, values, said[-1] if said else None, author="store")
         return done.cells
 
-    def repo(self, name: str, author: str = "store", message: str | None = None) -> Any:
-        raise NotImplementedError("LogStore has no repo() yet: a repo over the store arrives with plan unit U8")
+    def repo(self, name: str, author: str = "store", message: str | None = None, *, branch: str = "main") -> StoreRepo:  # type: ignore[override]
+        """The model as a `StoreRepo`: the read half of `Repo` (log, show, history, branches, conflicts, diff, at),
+        answered from the index. Opening reads nothing; no model or log is loaded. The writes are plan unit U9. `message`
+        is for `Store.repo` and unused. Raises `UnknownModel`."""
+        return StoreRepo(self, name, author, branch)
 
     # == writing ==
     def create(self, name: str) -> None:

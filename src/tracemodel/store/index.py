@@ -9,7 +9,8 @@ lives in `<model dir>/index/`:
 
 Every row says what it is in `t` and carries the commit that wrote it. The tables:
 
-    commit      id, ordinal, parent, depth, author, at, message, count, last, info (approval info)
+    commit      id, ordinal, parent, depth, author, at, message, count, last, info (approval info), log_off (where its
+                changes start in the log)
     ref_move    id, ordinal, name, expected, target, author, at, note
     review      id, ordinal, branch, scope, action, actor, at, head, note
     definition  kind (dimension, item, check), name, definition, commit, ord, removed, error, n (order in the commit)
@@ -64,7 +65,9 @@ FORMAT = "tracemodel-index/1"   # the manifest and tail layout
 # 2: every derived row (definition, cell, calc, edge, check_run) carries `ord`, the ordinal of its commit, so a read as of
 # a head is an integer predicate on `ord` and not a join on commit ids. The project is alpha and has no migration: an
 # index of engine 1 is rebuilt from the log.
-ENGINE = 2
+# 3: a commit row carries `log_off`, the log offset where its first change starts, so a read of one commit's ops goes to
+# the log at that offset and reads nothing else. An index of engine 2 has no such column: it is reported Stale.
+ENGINE = 3
 DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8,
                   "compact_memory_mb": 256}
 BLOCK_COMMITS = 100             # a block of a build ends after this many commits...
@@ -80,7 +83,7 @@ _TAIL = re.compile(r"tail-\d{6}\.ndjson\Z")
 
 # The columns of every table. A name has one type everywhere, so a segment can be one file of all the tables.
 TABLES: dict[str, tuple[str, ...]] = {
-    "commit": ("id", "ordinal", "parent", "depth", "author", "at", "message", "count", "last", "info"),
+    "commit": ("id", "ordinal", "parent", "depth", "author", "at", "message", "count", "last", "info", "log_off"),
     "ref_move": ("id", "ordinal", "name", "expected", "target", "author", "at", "note"),
     "review": ("id", "ordinal", "branch", "scope", "action", "actor", "at", "head", "note"),
     "definition": ("kind", "name", "definition", "commit", "ord", "removed", "error", "n"),
@@ -91,6 +94,7 @@ TABLES: dict[str, tuple[str, ...]] = {
 }
 COLUMN_TYPES: dict[str, str] = {
     "b": "BIGINT", "ordinal": "BIGINT", "ord": "BIGINT", "depth": "BIGINT", "count": "BIGINT", "n": "BIGINT",
+    "log_off": "BIGINT",
     "info": "JSON", "definition": "JSON", "value": "JSON", "source": "JSON", "cells": "JSON",
     "removed": "BOOLEAN", "cleared": "BOOLEAN", "passed": "BOOLEAN",
 }
@@ -757,6 +761,7 @@ class IndexBuilder:
         self.last = {"change": ROOT, "ref": ROOT, "review": ROOT}
         self.heads: dict[str, str] = {}
         self.pending: list[Change] = []
+        self.pending_at: list[int] = []   # the log offset each pending change starts at
         self._block_commits = 0
         self._unbased_commits = self._unbased_rows = 0   # written since `base` last was opened (a streaming build)
         # the commits
@@ -816,12 +821,14 @@ class IndexBuilder:
         for i, r in enumerate(records):
             if consume:
                 records[i] = None   # type: ignore[index]
+            at = self.offset
             self.offset += len(_line(_data(r)))
             self.last_id = r.id
             if isinstance(r, Change):
                 self._chain(r, self.last["change"])
                 self.last["change"] = r.id
                 self.pending.append(r)
+                self.pending_at.append(at)
             elif isinstance(r, Commit):
                 self._chain(r, r.parent)
                 self._commit(r)
@@ -889,6 +896,8 @@ class IndexBuilder:
             raise LogError(f"commit {c.id[:8]} names {c.count} changes ending at {c.last[:8]}, which aren't open")
         end = ids.index(c.last) + 1
         changes, self.pending = self.pending[end - c.count:end], self.pending[:end - c.count] + self.pending[end:]
+        log_off = self.pending_at[end - c.count]
+        self.pending_at = self.pending_at[:end - c.count] + self.pending_at[end:]
         self.commit_count += 1
         self._block_commits += 1
         self.parent[c.id] = c.parent
@@ -896,7 +905,7 @@ class IndexBuilder:
         mine = len(self.rows) + 1   # the rows after the commit's own are its derived rows
         self.rows.append({"t": "commit", "id": c.id, "ordinal": self.commit_count, "parent": c.parent,
                           "depth": self.depth[c.id], "author": c.author, "at": c.at, "message": c.message,
-                          "count": c.count, "last": c.last, "info": c.info or None})
+                          "count": c.count, "last": c.last, "info": c.info or None, "log_off": log_off})
         self._position(c.parent)
         self.lineage.add(c.id)
         try:

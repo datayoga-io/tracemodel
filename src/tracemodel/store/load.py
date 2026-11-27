@@ -657,7 +657,7 @@ def _final_rows(commit: Commit, ref: Ref, snap: _Snap, definition_rows: list[dic
     of the load before it."""
     return [{"t": "commit", "id": commit.id, "ordinal": snap.counts["commit"] + 1, "parent": commit.parent,
              "depth": snap.depth + 1, "author": commit.author, "at": commit.at, "message": commit.message,
-             "count": commit.count, "last": commit.last, "info": commit.info or None},
+             "count": commit.count, "last": commit.last, "info": commit.info or None, "log_off": snap.start},
             {"t": "ref_move", "id": ref.id, "ordinal": snap.counts["ref"] + 1, "name": ref.name, "expected": ref.expected,
              "target": ref.target, "author": ref.author, "at": ref.at, "note": ref.note},
             *definition_rows]

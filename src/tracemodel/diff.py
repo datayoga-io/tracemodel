@@ -7,7 +7,6 @@ that moved, each with the changes that moved it.
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -16,7 +15,7 @@ from .ops import Op, same, state
 from .table import Table
 
 if TYPE_CHECKING:
-    from .model import Model
+    from .state import StateReader
 
 __all__ = ["Change", "Diff", "diff"]
 
@@ -79,9 +78,10 @@ class Diff:
         return self.table()._repr_html_()
 
 
-def diff(before: Model, after: Model, calculated: bool = False, title: str = "diff") -> Diff:
-    """What differs between two models. With calculated=True, also every calculated cell whose
-    value differs, each with the differing definitions and entered values it rests on."""
+def diff(before: StateReader, after: StateReader, calculated: bool = False, title: str = "diff") -> Diff:
+    """What differs between two models (or any two states that read as one: see `tracemodel.state`). With
+    calculated=True, also every calculated cell whose value differs, each with the differing definitions and
+    entered values it rests on."""
     out: list[Change] = []
     for kind, names in (("dimension", _union(before.dimensions, after.dimensions)),
                         ("item", _union(before.items, after.items)),
@@ -90,15 +90,27 @@ def diff(before: Model, after: Model, calculated: bool = False, title: str = "di
         for name in names:
             probe = Op(op_kind, name)
             out += _compare(probe.target, state(before, probe), state(after, probe))
-    keys = list(dict.fromkeys([*before._entries, *after._entries]))
+    narrowed = after.changed_cells(before)   # a state that knows its rows says which cells to compare
+    if narrowed is None:
+        keys = list(dict.fromkeys([*before.entered_keys(), *after.entered_keys()]))
+    else:
+        keys = _by_item(narrowed.entered, before, after)
     for item, labels in keys:
-        source = after if (item, labels) in after._entries else before
+        source = after if after.entered_data(item, labels) is not None else before
+        if item not in source.items:
+            continue  # a value of an item neither state has: nothing to compare
         probe = Op("value.set", {"item": item, "coords": dict(zip(source.items[item].dims, labels))})
         out += _compare(probe.target, state(before, probe), state(after, probe))
     if calculated:
         moves = {c.target for c in out if c.kind != "item" or _moves_values(c)}
-        out += _calculated(before, after, moves)
+        out += _calculated(before, after, moves, None if narrowed is None else _by_item(narrowed.calculated, before, after))
     return Diff(out, title)
+
+
+def _by_item(cells: list[tuple[str, tuple[str, ...]]], before: StateReader, after: StateReader) -> list[tuple[str, tuple[str, ...]]]:
+    """Cells in the order the states' items are (before's, then after's), each item's by label."""
+    rank = {n: i for i, n in enumerate(_union(before.items, after.items))}
+    return sorted(dict.fromkeys(cells), key=lambda c: (rank.get(c[0], len(rank)), c[1]))
 
 
 def _moves_values(c: Change) -> bool:
@@ -117,14 +129,21 @@ def _union(a: dict[str, Any], b: dict[str, Any]) -> list[str]:
     return list(dict.fromkeys([*a, *b]))
 
 
-def _calculated(before: Model, after: Model, differing: set[str]) -> list[Change]:
+def _calculated(before: StateReader, after: StateReader, differing: set[str],
+                narrowed: list[tuple[str, tuple[str, ...]]] | None = None) -> list[Change]:
     out = []
     for name in _union(before.items, after.items):
-        cells, was = _formula_cells(after, name), _formula_cells(before, name)
-        for model_labels in [*cells, *(c for c in was if c not in cells)]:
+        if narrowed is None:
+            cells, was = dict.fromkeys(after.calculated_labels(name)), dict.fromkeys(before.calculated_labels(name))
+            candidates = [*cells, *(c for c in was if c not in cells)]
+        else:  # only the cells the states' rows say may differ, as pairs under each side's dimensions
+            candidates = list(dict.fromkeys(tuple(zip(m.items[name].dims, labels, strict=False))
+                                            for n, labels in narrowed if n == name
+                                            for m in (after, before) if name in m.items))
+        for model_labels in candidates:
             coords = dict(model_labels)  # a cell no longer calculated (entered now) counts as removed
-            a = _calc(before, name, coords) if model_labels in was else None
-            b = _calc(after, name, coords) if model_labels in cells else None
+            a = before.calculated_value(name, model_labels)
+            b = after.calculated_value(name, model_labels)
             if a == b or (a is None and b is None):
                 continue
             target = "calc:" + Op("value.set", {"item": name, "coords": coords}).target.split(":", 1)[1]
@@ -134,35 +153,7 @@ def _calculated(before: Model, after: Model, differing: set[str]) -> list[Change
     return out
 
 
-def _formula_cells(model: Model, name: str) -> dict[tuple[tuple[str, str], ...], None]:
-    """The cells a formula calculates: every cell of a formula item without an entered value,
-    and every cell formula."""
-    from .model import _is_formula
-
-    item = model.items.get(name)
-    if item is None:
-        return {}
-    out: dict[tuple[tuple[str, str], ...], None] = {}  # ordered: the dims' order
-    for labels in itertools.product(*(model.dimensions[d].coords for d in item.dims)):
-        e = model._entries.get((name, labels))
-        if (e is None and item.formula is not None) or (e is not None and _is_formula(e.value)):
-            out[tuple(zip(item.dims, labels))] = None
-    return out
-
-
-def _calc(model: Model, name: str, coords: dict[str, str]) -> Any:
-    from .expr import Cell
-
-    item = model.items.get(name)
-    if item is None or any(coords.get(d) not in model.dimensions[d] for d in item.dims):
-        return None
-    try:
-        return model._value(Cell(model, item, dict(coords)), {})
-    except Exception:  # noqa: BLE001 - a cell that can't be calculated has no value to compare
-        return None
-
-
-def _because(model: Model, name: str, coords: dict[str, str], differing: set[str]) -> tuple[str, ...]:
+def _because(model: StateReader, name: str, coords: dict[str, str], differing: set[str]) -> tuple[str, ...]:
     """The differing objects a calculated cell rests on: the entered values it reads, the items
     whose formulas it runs through, and the dimensions those use."""
     read: list[str] = [f"item:{name}"]

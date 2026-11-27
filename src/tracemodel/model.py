@@ -36,6 +36,7 @@ from .expr import Cell, OutOfRange, diff
 from .formula import Formula, FormulaBase, Uncompiled, compare, env_from_data
 from .ops import Op
 from .periods import PeriodRange
+from .state import Changed
 from .table import Table
 from .values import (
     NIL,
@@ -1121,6 +1122,47 @@ class Model:
             if value is None:
                 raise MissingValue(f"{line_item}{_fmt(full)}: its formula {formula!r} reads a cell with no value")
         return 0 if value is NIL and item.dtype not in _NOT_NUMBERS else value
+
+    # == the state reader (see tracemodel.state): what ops.state and diff read ==
+    def entered_data(self, item: str, labels: tuple[str, ...]) -> dict[str, Any] | None:
+        """The value entered for a cell as plain data (an op's `new`), None when there is none."""
+        e = self._entries.get((item, labels))
+        return None if e is None else _value_data(e)
+
+    def entered_keys(self) -> list[tuple[str, tuple[str, ...]]]:
+        """Every cell with an entered value, as `(item, labels)`."""
+        return list(self._entries)
+
+    def calculated_labels(self, item: str) -> dict[tuple[tuple[str, str], ...], None]:
+        """The cells a formula calculates: every cell of a formula item without an entered value, and every cell
+        formula, as (dimension, label) pairs in the item's dimension order."""
+        it = self.items.get(item)
+        if it is None:
+            return {}
+        out: dict[tuple[tuple[str, str], ...], None] = {}  # ordered: the dims' order
+        for labels in itertools.product(*(self.dimensions[d].coords for d in it.dims)):
+            e = self._entries.get((item, labels))
+            if (e is None and it.formula is not None) or (e is not None and _is_formula(e.value)):
+                out[tuple(zip(it.dims, labels))] = None
+        return out
+
+    def calculated_value(self, item: str, cell: tuple[tuple[str, str], ...]) -> Any:
+        """The value a formula calculates for a cell (a tuple of (dimension, label) pairs), None when the cell is
+        not one a formula calculates, or cannot be calculated."""
+        it = self.items.get(item)
+        if it is None or tuple(d for d, _ in cell) != it.dims or any(label not in self.dimensions[d] for d, label in cell):
+            return None
+        e = self._entries.get((item, tuple(label for _, label in cell)))
+        if not ((e is None and it.formula is not None) or (e is not None and _is_formula(e.value))):
+            return None
+        try:
+            return self._value(Cell(self, it, dict(cell)), {})
+        except Exception:  # noqa: BLE001 - a cell that can't be calculated has no value to compare
+            return None
+
+    def changed_cells(self, other: Any) -> Changed | None:
+        """A model cannot say which cells differ from another's without comparing them: None."""
+        return None
 
     def entry(self, line_item: str, **coords: str) -> Entry | Table:
         """One entry when coords are complete; otherwise a table of the matching entries."""

@@ -25,7 +25,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import tracemodel as tm
 
@@ -56,6 +56,29 @@ class AmbiguousRef(UnknownRef):
 
 class UnknownDimension(QueryError, errors.UnknownCoord):
     """A dimension the item (or the model) does not have."""
+
+
+class CommitRow(NamedTuple):
+    """One commit as the index holds it: no ops, which are read from the log at `log_off` (`count` changes)."""
+
+    id: str
+    parent: str
+    depth: int
+    author: str
+    at: str
+    message: str
+    count: int
+    last: str
+    info: dict[str, Any]
+    log_off: int | None
+
+
+_COMMIT_COLUMNS = 'id, parent, depth, author, "at", message, "count", "last", info, log_off'
+
+
+def _commit_row(r: tuple) -> CommitRow:
+    i, p, d, a, at, m, n, last, info, off = r
+    return CommitRow(i, p, d, a, at, m or "", n, last, _decode(info) or {}, off)
 
 
 class Defn:
@@ -272,8 +295,10 @@ class Query:
     def _head(self, as_of: str | None) -> _Head | None:
         """The ancestry of a head, worked out if it is not kept. None when there is nothing to read (main, no commit)."""
         commit = self.resolve(as_of)
-        if commit is None:
-            return None
+        return None if commit is None else self._head_at(commit)
+
+    def _head_at(self, commit: str) -> _Head:
+        """The ancestry of a commit given by its id (not by a name that could be a branch's)."""
         with self._lock:
             got = self._heads.get(commit)
             if got is not None:
@@ -308,6 +333,132 @@ class Query:
                     self._run(lambda con, t=old.table: con.execute(f'DROP TABLE IF EXISTS "{t}"'))
             return head
 
+    # == commits, for a repo ==
+    @_reading
+    def ref_heads(self) -> dict[str, str]:
+        """Every branch that has ever moved and where it points now (ROOT: nothing, as a dropped branch does)."""
+        return dict(self._branch_heads())
+
+    @_reading
+    def match(self, prefix: str) -> list[str]:
+        """The commit with this id, else up to two whose ids start with `prefix` (none for an empty prefix)."""
+        parents = self._commit_parents()
+        if prefix in parents:
+            return [prefix]
+        if not prefix:
+            return []
+        if self._ids is None:
+            self._ids = sorted(parents)
+        at = bisect.bisect_left(self._ids, prefix)
+        return list(itertools.islice(itertools.takewhile(lambda c: c.startswith(prefix), self._ids[at:]), 2))
+
+    @_reading
+    def commit_rows(self, ids: Iterable[str]) -> dict[str, CommitRow]:
+        """The commits with these ids."""
+        want = list(dict.fromkeys(ids))
+        if not want:
+            return {}
+        rows = self._run(lambda con: con.execute(
+            f'SELECT {_COMMIT_COLUMNS} FROM "commit" WHERE id IN (SELECT unnest(?::VARCHAR[]))', [want]).fetchall())
+        return {r[0]: _commit_row(r) for r in rows}
+
+    @_reading
+    def lineage(self, commit: str, after_depth: int = 0) -> list[CommitRow]:
+        """The commits of a commit's ancestry (itself first), newest first, deeper than `after_depth`: the commits
+        after the one at that depth on the line. A row each, with no ops."""
+        head = self._head_at(commit)
+        rows = self._run(lambda con: con.execute(
+            f'SELECT {_COMMIT_COLUMNS} FROM "commit" WHERE {head.within("ordinal")} AND depth > ? '
+            "ORDER BY ordinal DESC", [int(after_depth)]).fetchall())
+        return [_commit_row(r) for r in rows]
+
+    @_reading
+    def common(self, a: str, b: str) -> str | None:
+        """The newest commit both ancestries hold, None when they share none."""
+        ha, hb = self._head_at(a), self._head_at(b)
+        rows = self._run(lambda con: con.execute(
+            f'SELECT id FROM "commit" WHERE {ha.within("ordinal")} AND {hb.within("ordinal")} '
+            "ORDER BY ordinal DESC LIMIT 1").fetchall())
+        return rows[0][0] if rows else None
+
+    @_reading
+    def touching(self, commit: str, kind: str, name: str, key: str | None = None) -> list[str]:
+        """The commits of the ancestry that wrote a row for one object, oldest first: a definition (`kind` dimension,
+        item or check, and its `name`) or an entered cell (`kind` "cell", `name` the item and `key` its labels)."""
+        head = self._head_at(commit)
+        if kind == "cell":
+            sql, params = 'SELECT DISTINCT "commit", ord FROM "cell" WHERE item = ? AND key = ? AND ', [name, key]
+        else:
+            sql, params = 'SELECT DISTINCT "commit", ord FROM definition WHERE kind = ? AND name = ? AND ', [kind, name]
+        rows = self._run(lambda con: con.execute(f'{sql}{head.within("ord")} ORDER BY ord', params).fetchall())
+        return [c for c, _ in rows]
+
+    @_reading
+    def changed(self, a: str, b: str) -> tuple[list[tuple[str, tuple[str, ...]]], list[tuple[str, tuple[str, ...]]]]:
+        """The cells that may differ between two commits: those a commit in one ancestry and not the other wrote a row
+        for. `(entered, calculated)` as `(item, labels)`: an entered cell is also a calculated candidate."""
+        ha, hb = self._head_at(a), self._head_at(b)
+
+        def go(con: Any) -> tuple[list, list]:
+            only = f"(({ha.within('ord')} AND NOT {hb.within('ord')}) OR ({hb.within('ord')} AND NOT {ha.within('ord')}))"
+            entered = con.execute(f'SELECT DISTINCT item, key FROM "cell" WHERE {only}').fetchall()
+            calced = con.execute(f'SELECT DISTINCT item, key FROM "calc" WHERE {only}').fetchall()
+            return entered, calced
+
+        entered, calced = self._run(go)
+        def keys(rows: list) -> list[tuple[str, tuple[str, ...]]]:
+            return sorted((i, tuple(json.loads(k))) for i, k in rows)
+
+        return keys(entered), keys([*entered, *calced])
+
+    @_reading
+    def cells_at(self, commit: str, keys: Iterable[tuple[str, str]]) -> dict[tuple[str, str], dict[str, Any]]:
+        """What the commit's ancestry holds for each `(item, key)`: its latest entered row (`entered`: `(value, source,
+        cleared)` or None) and its latest calculated row (`calc`: `(state, value, error)` or None)."""
+        want = list(dict.fromkeys(keys))
+        out: dict[tuple[str, str], dict[str, Any]] = {k: {"entered": None, "calc": None} for k in want}
+        if not want:
+            return out
+        head = self._head_at(commit)
+        pairs = "(SELECT unnest(?::VARCHAR[]) AS i, unnest(?::VARCHAR[]) AS k)"
+        items, ckeys = [k[0] for k in want], [k[1] for k in want]
+
+        def go(con: Any) -> tuple[list, list]:
+            def latest(table: str, cols: str) -> list:
+                return con.execute(
+                    f"SELECT item, key, {cols} FROM (SELECT t.item, t.key, {', '.join('t.' + c for c in cols.split(', '))}, "
+                    "row_number() OVER (PARTITION BY t.item, t.key ORDER BY t.ord DESC) AS rn "
+                    f'FROM "{table}" t WHERE (t.item, t.key) IN (SELECT i, k FROM {pairs}) AND {head.within("t.ord")}) '
+                    "WHERE rn = 1", [items, ckeys]).fetchall()
+            return latest("cell", "value, source, cleared"), latest("calc", "state, value, error")
+
+        entered, calced = self._run(go)
+        for item, key, value, source, cleared in entered:
+            out[(item, key)]["entered"] = (_decode(value), _decode(source), bool(cleared))
+        for item, key, state, value, error in calced:
+            out[(item, key)]["calc"] = (state, _decode(value), error)
+        return out
+
+    @_reading
+    def entered_cells(self, commit: str) -> list[tuple[str, tuple[str, ...]]]:
+        """Every cell with an entered value as of a commit, as `(item, labels)`."""
+        head = self._head_at(commit)
+        rows = self._run(lambda con: con.execute(
+            "SELECT item, key FROM (SELECT t.item, t.key, t.cleared, row_number() OVER (PARTITION BY t.item, t.key "
+            f'ORDER BY t.ord DESC) AS rn FROM "cell" t WHERE {head.within("t.ord")}) WHERE rn = 1 AND NOT cleared '
+            "ORDER BY item, key").fetchall())
+        return [(i, tuple(json.loads(k))) for i, k in rows]
+
+    @_reading
+    def calculated_cells(self, commit: str, item: str) -> list[tuple[str, ...]]:
+        """The cells of `item` a formula calculates as of a commit (a calculated row that says value, nil or error, and
+        no entered value over it), as their labels, in label order."""
+        head = self._head_at(commit)
+        flt = "(t.item = ?)"
+        sql = (f"WITH {self._resolved(head, flt, flt)} SELECT key FROM r WHERE NOT entered "
+               "AND state IN ('value', 'nil', 'error') ORDER BY key")
+        return [tuple(json.loads(k)) for (k,) in self._run(lambda con: con.execute(sql, [item, item]).fetchall())]
+
     # == the definition ==
     @_reading
     def definition(self, as_of: str | None = None) -> Defn:
@@ -316,14 +467,17 @@ class Query:
             return Defn({}, {}, {})
         if head.defn is None:
             def go(con: Any) -> Defn:
+                # every definition row of the ancestry, in the order written, folded as a model folds its ops: a name
+                # keeps its place when it changes, and goes to the end when it is removed and added again
                 rows = con.execute(
-                    "SELECT kind, name, definition FROM (SELECT d.kind, d.name, d.definition, d.removed, d.ord, d.n, "
-                    "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY d.ord DESC, d.n DESC) AS rn "
-                    f"FROM definition d WHERE {head.within('d.ord')}) WHERE rn = 1 AND NOT removed "
-                    "ORDER BY ord, n").fetchall()
+                    "SELECT d.kind, d.name, d.definition, d.removed FROM definition d "
+                    f"WHERE {head.within('d.ord')} ORDER BY d.ord, d.n").fetchall()
                 parts: dict[str, dict[str, dict]] = {"dimension": {}, "item": {}, "check": {}}
-                for kind, name, data in rows:
-                    parts[kind][name] = json.loads(data)
+                for kind, name, data, removed in rows:
+                    if removed:
+                        parts[kind].pop(name, None)
+                    else:
+                        parts[kind][name] = json.loads(data)
                 return Defn(parts["dimension"], parts["item"], parts["check"])
             head.defn = self._run(go)
         return head.defn
