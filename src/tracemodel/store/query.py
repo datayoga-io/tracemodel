@@ -1,13 +1,16 @@
 """Reads over one model's derived index: as of a branch or a commit, filtered, paged, aggregated; check history.
 
 `Query` answers for one model directory. It opens the index through `index.open_reader` (no lock, no writes, no
-calculation), and for each head asked about it builds an ancestry table of that head's commits, kept until the manifest,
-a tail or the log changes. A read as of a head takes, for each cell, the row with the greatest depth among the commits in
-that ancestry (the plan's KTD3): entered cells, calculated cells and definitions all resolve that way.
+calculation), and for each head asked about it works out which commit ordinals are its ancestry, kept until the manifest,
+a tail or the log changes. Every derived row carries `ord`, the ordinal of its commit, and along one lineage a later
+commit has a greater ordinal. A read as of a head takes, for each cell, the row with the greatest `ord` among the commits
+of that ancestry (the plan's KTD3): entered cells, calculated cells and definitions all resolve that way. The ancestry
+is a few runs of consecutive ordinals (one run for a line of history), asked as `ord BETWEEN a AND b`, which Parquet
+statistics can skip with and which joins nothing; a lineage of more than `_RUNS` runs is a small table of integers.
 
 Every value that comes from a caller, the log or the index (labels, item, dimension and branch names, commit prefixes,
 filters) reaches DuckDB as a bound parameter. Only identifiers fixed in this module (table names, and the ancestry
-tables it names itself) and integer positions are put in SQL text.
+tables it names itself) and integers (ordinal bounds, positions) are put in SQL text.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from .calc import ckey
 HOW = ("sum", "count", "min", "max", "avg")
 _NUMERIC = ("int", "float")
 _ANCESTRIES = 8   # heads whose ancestry is kept per model
+_RUNS = 16   # an ancestry of this many runs of ordinals or fewer is asked as ranges; more, as a table of ordinals
 _PINNED = 500   # a filter that names every dimension is a list of keys when it names this many cells or fewer
 
 
@@ -80,11 +84,21 @@ class Defn:
 
 @dataclass
 class _Head:
-    """What is kept for one head: its ancestry table and its definition."""
+    """What is kept for one head: the runs of commit ordinals that are its ancestry (or, past `_RUNS`, a table of them)
+    and its definition."""
 
     id: str
-    table: str
+    runs: list[tuple[int, int]]
+    table: str | None = None
     defn: Defn | None = None
+
+    def within(self, column: str) -> str:
+        """SQL: `column` (an integer column named in this module) is the ordinal of a commit in the ancestry."""
+        if self.table is not None:
+            return f'{column} IN (SELECT ord FROM "{self.table}")'
+        if not self.runs:
+            return "false"
+        return "(" + " OR ".join(f"{column} BETWEEN {int(a)} AND {int(b)}" for a, b in self.runs) + ")"
 
 
 def _decode(text: str | None) -> Any:
@@ -135,6 +149,8 @@ class Query:
         self._heads: OrderedDict[str, _Head] = OrderedDict()
         self._tables = 0
         self._parents: dict[str, str] | None = None   # commit -> its parent, for the open index
+        self._ordinals: dict[str, int] = {}           # commit -> its ordinal
+        self._messages: dict[int, str] = {}           # ordinal -> message, of the commits a history has asked about
         self._refs: dict[str, str] | None = None      # branch -> head
         self._ids: list[str] | None = None            # the commit ids, sorted, for prefixes
         self._depth = 0
@@ -179,6 +195,8 @@ class Query:
     def _drop(self) -> None:
         self._heads.clear()
         self._parents = self._refs = self._ids = None
+        self._ordinals = {}
+        self._messages = {}
         if self._reader is not None:
             self._reader.close()
             self._reader = None
@@ -195,7 +213,9 @@ class Query:
     # == heads ==
     def _commit_parents(self) -> dict[str, str]:
         if self._parents is None:
-            self._parents = dict(self._run(lambda con: con.execute('SELECT id, parent FROM "commit"').fetchall()))
+            rows = self._run(lambda con: con.execute('SELECT id, parent, ordinal FROM "commit"').fetchall())
+            self._parents = {i: p for i, p, _ in rows}
+            self._ordinals = {i: o for i, _, o in rows}
         return self._parents
 
     def _branch_heads(self) -> dict[str, str]:
@@ -204,6 +224,15 @@ class Query:
             self._refs = dict(self._run(lambda con: con.execute(
                 "SELECT name, arg_max(target, ordinal) FROM ref_move GROUP BY name").fetchall()))
         return self._refs
+
+    def _message_of(self, ords: Iterable[int]) -> dict[int, str]:
+        """The messages of the commits with these ordinals, asked of the index once each while it stays open."""
+        miss = sorted({o for o in ords if o not in self._messages})
+        if miss:
+            rows = self._run(lambda con: con.execute(
+                'SELECT ordinal, message FROM "commit" WHERE ordinal IN (SELECT unnest(?::BIGINT[]))', [miss]).fetchall())
+            self._messages.update((o, m or "") for o, m in rows)
+        return self._messages
 
     @_reading
     def branches(self) -> dict[str, str]:
@@ -241,7 +270,7 @@ class Query:
         return hits[0]
 
     def _head(self, as_of: str | None) -> _Head | None:
-        """The ancestry table of a head, built if it is not kept. None when there is nothing to read (main, no commit)."""
+        """The ancestry of a head, worked out if it is not kept. None when there is nothing to read (main, no commit)."""
         commit = self.resolve(as_of)
         if commit is None:
             return None
@@ -253,21 +282,30 @@ class Query:
 
             def build(con: Any) -> _Head:
                 parents = self._commit_parents()
-                chain, c = [], commit
+                ords, c = [], commit
                 while c and c != ROOT:
-                    chain.append(c)
+                    ords.append(self._ordinals[c])
                     c = parents[c]
+                ords.sort()
+                runs: list[tuple[int, int]] = []
+                for o in ords:
+                    if runs and runs[-1][1] + 1 == o:
+                        runs[-1] = (runs[-1][0], o)
+                    else:
+                        runs.append((o, o))
+                if len(runs) <= _RUNS:
+                    return _Head(commit, runs)
                 self._tables += 1
                 table = f"anc_{self._tables}"   # named here, never from the caller
-                con.execute(f'CREATE TABLE "{table}" AS SELECT id, depth, message FROM "commit" '
-                            "WHERE id IN (SELECT unnest(?::VARCHAR[]))", [chain])
-                return _Head(commit, table)
+                con.execute(f'CREATE TABLE "{table}" AS SELECT unnest(?::BIGINT[]) AS ord', [ords])
+                return _Head(commit, runs, table)
 
             head = self._run(build)
             self._heads[commit] = head
             while len(self._heads) > _ANCESTRIES:
                 _, old = self._heads.popitem(last=False)
-                self._run(lambda con, t=old.table: con.execute(f'DROP TABLE IF EXISTS "{t}"'))
+                if old.table is not None:
+                    self._run(lambda con, t=old.table: con.execute(f'DROP TABLE IF EXISTS "{t}"'))
             return head
 
     # == the definition ==
@@ -279,10 +317,10 @@ class Query:
         if head.defn is None:
             def go(con: Any) -> Defn:
                 rows = con.execute(
-                    "SELECT kind, name, definition FROM (SELECT d.kind, d.name, d.definition, d.removed, k.depth, d.n, "
-                    "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY k.depth DESC, d.n DESC) AS rn "
-                    f'FROM definition d JOIN "{head.table}" k ON d."commit" = k.id) WHERE rn = 1 AND NOT removed '
-                    "ORDER BY depth, n").fetchall()
+                    "SELECT kind, name, definition FROM (SELECT d.kind, d.name, d.definition, d.removed, d.ord, d.n, "
+                    "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY d.ord DESC, d.n DESC) AS rn "
+                    f"FROM definition d WHERE {head.within('d.ord')}) WHERE rn = 1 AND NOT removed "
+                    "ORDER BY ord, n").fetchall()
                 parts: dict[str, dict[str, dict]] = {"dimension": {}, "item": {}, "check": {}}
                 for kind, name, data in rows:
                     parts[kind][name] = json.loads(data)
@@ -322,16 +360,16 @@ class Query:
         return ("(" + " OR ".join(terms) + ")" if terms else "false"), params
 
     @staticmethod
-    def _resolved(table: str, flt_e: str, flt_c: str) -> str:
+    def _resolved(head: _Head, flt_e: str, flt_c: str) -> str:
         """SQL for the CTE `r` of the cells as of a head: one row per cell with `state` (value, nil, error), `v` (JSON
         text), `err` and `entered`. An entered value wins over a calculated one; a cleared or formula cell is calculated."""
         return (
             f'e AS (SELECT item, key, value, source, cleared FROM (SELECT t.item, t.key, t.value, t.source, t.cleared, '
-            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
-            f'FROM "cell" t JOIN "{table}" k ON t."commit" = k.id WHERE {flt_e}) WHERE rn = 1), '
+            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY t.ord DESC) AS rn '
+            f'FROM "cell" t WHERE {flt_e} AND {head.within("t.ord")}) WHERE rn = 1), '
             f'c AS (SELECT item, key, state, value, error FROM (SELECT t.item, t.key, t.state, t.value, t.error, '
-            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
-            f'FROM "calc" t JOIN "{table}" k ON t."commit" = k.id WHERE {flt_c}) WHERE rn = 1), '
+            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY t.ord DESC) AS rn '
+            f'FROM "calc" t WHERE {flt_c} AND {head.within("t.ord")}) WHERE rn = 1), '
             "j AS (SELECT coalesce(e.item, c.item) AS item, coalesce(e.key, c.key) AS key, "
             "(e.item IS NOT NULL AND NOT e.cleared AND NOT coalesce(json_type(e.value) = 'OBJECT' "
             "AND json_exists(e.value, '$.formula'), false)) AS entered, e.value AS ev, "
@@ -354,7 +392,7 @@ class Query:
         flt, fp = self._filter(defn, wanted, where, "t")
         if not wanted:
             return []
-        sql = (f"WITH {self._resolved(head.table, flt, flt)} SELECT item, key, state, v, err FROM r "
+        sql = (f"WITH {self._resolved(head, flt, flt)} SELECT item, key, state, v, err FROM r "
                "WHERE state IN ('value', 'nil', 'error') ORDER BY list_position(?::VARCHAR[], item), key")
         params: list[Any] = [*fp, *fp, wanted]
         if limit is not None or offset:
@@ -393,7 +431,7 @@ class Query:
         gp = [f"$[{spec['dims'].index(d)}]" for d in by]
         gnames = ", ".join(f"g{i}" for i in range(len(by)))
         agg = {"sum": "sum(x)", "count": "count(*)", "min": "min(x)", "max": "max(x)", "avg": "avg(x)"}[how]
-        sql = (f"WITH {self._resolved(head.table, flt, flt)}, "
+        sql = (f"WITH {self._resolved(head, flt, flt)}, "
                f"s AS (SELECT state, try_cast(v AS DOUBLE) AS x{groups} FROM r WHERE state IN ('value', 'error')) "
                f"SELECT {agg} FILTER (WHERE state = 'value'), count(*) FILTER (WHERE state = 'value'), "
                f"count(*) FILTER (WHERE state = 'error'){''.join(f', g{i}' for i in range(len(by)))} "
@@ -417,7 +455,7 @@ class Query:
         defn = self.definition(None if commit is None else commit)
         if commit is None:
             sql = (f'SELECT item, key, value, source FROM (SELECT t.*, row_number() OVER (PARTITION BY t.item, t.key '
-                   f'ORDER BY k.depth DESC) AS rn FROM "cell" t JOIN "{head.table}" k ON t."commit" = k.id) '
+                   f'ORDER BY t.ord DESC) AS rn FROM "cell" t WHERE {head.within("t.ord")}) '
                    "WHERE rn = 1 AND NOT cleared ORDER BY item, key")
             params: list[Any] = []
         else:
@@ -440,7 +478,7 @@ class Query:
         if head is None:
             return []
         rows = self._run(lambda con: con.execute(
-            f'SELECT id, message FROM "{head.table}" ORDER BY depth').fetchall())
+            f'SELECT id, message FROM "commit" WHERE {head.within("ordinal")} ORDER BY ordinal').fetchall())
         return [(i, m or "") for i, m in rows]
 
     @_reading
@@ -450,15 +488,15 @@ class Query:
         if head is None:
             return Defn({}, {}, {}), 0
         n = self._run(lambda con: con.execute(
-            f'SELECT count(*) FROM (SELECT t.cleared, row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
-            f'FROM "cell" t JOIN "{head.table}" k ON t."commit" = k.id) WHERE rn = 1 AND NOT cleared').fetchone()[0])
+            f'SELECT count(*) FROM (SELECT t.cleared, row_number() OVER (PARTITION BY t.item, t.key ORDER BY t.ord DESC) AS rn '
+            f'FROM "cell" t WHERE {head.within("t.ord")}) WHERE rn = 1 AND NOT cleared').fetchone()[0])
         return self.definition(as_of), n
 
     # == one cell ==
     def _one(self, head: _Head, item: str, key: str) -> dict[str, Any]:
         """The value of one cell as of a head, entered or calculated: `{v}` plus `nil` or `err`."""
         flt = "(t.item = ? AND t.key = ?)"
-        sql = (f"WITH {self._resolved(head.table, flt, flt)} SELECT state, v, err FROM r "
+        sql = (f"WITH {self._resolved(head, flt, flt)} SELECT state, v, err FROM r "
                "WHERE state IN ('value', 'nil', 'error')")
         rows = self._run(lambda con: con.execute(sql, [item, key, item, key]).fetchall())
         if not rows:
@@ -481,11 +519,12 @@ class Query:
         coords = {d: str(coords[d]) for d in spec["dims"]}
         key = ckey(coords[d] for d in spec["dims"])
         rows = self._run(lambda con: con.execute(
-            f'SELECT t."commit", k.message, t.value, t.source, t.cleared FROM "cell" t JOIN "{head.table}" k '
-            'ON t."commit" = k.id WHERE t.item = ? AND t.key = ? ORDER BY k.depth',
+            'SELECT t."commit", t.ord, t.value, t.source, t.cleared FROM "cell" t '
+            f'WHERE t.item = ? AND t.key = ? AND {head.within("t.ord")} ORDER BY t.ord',
             [item, key]).fetchall())
-        history = [{"commit": c, "message": m or "", "value": _decode(v), "nil": v is None and not cleared,
-                    "source": _decode(src), "cleared": bool(cleared)} for c, m, v, src, cleared in rows]
+        messages = self._message_of(o for _, o, *_ in rows)
+        history = [{"commit": c, "message": messages[o], "value": _decode(v), "nil": v is None and not cleared,
+                    "source": _decode(src), "cleared": bool(cleared)} for c, o, v, src, cleared in rows]
         last = history[-1] if history and not history[-1]["cleared"] else None
         own = last["value"] if last and isinstance(last["value"], dict) and "formula" in last["value"] else None
         out: dict[str, Any] = {"item": item, "coords": coords, "history": history,
@@ -519,8 +558,8 @@ class Query:
         defn = self.definition(as_of)
         rows = self._run(lambda con: con.execute(
             "SELECT check_id, run_key, why, cells FROM (SELECT t.check_id, t.run_key, t.why, t.cells, t.passed, "
-            "row_number() OVER (PARTITION BY t.check_id, t.run_key ORDER BY k.depth DESC) AS rn "
-            f'FROM check_run t JOIN "{head.table}" k ON t."commit" = k.id) WHERE rn = 1 AND NOT passed '
+            "row_number() OVER (PARTITION BY t.check_id, t.run_key ORDER BY t.ord DESC) AS rn "
+            f'FROM check_run t WHERE {head.within("t.ord")}) WHERE rn = 1 AND NOT passed '
             "ORDER BY check_id, run_key").fetchall())
         return [{"check_id": c, "at": dict(json.loads(rk)), "why": why, "cells": _decode(cells)}
                 for c, rk, why, cells in rows if c in defn.checks]
@@ -533,10 +572,11 @@ class Query:
         if head is None:
             return []
         rows = self._run(lambda con: con.execute(
-            f'SELECT t."commit", k.message, t.run_key, t.passed, t.why, t.cells FROM check_run t JOIN "{head.table}" k '
-            'ON t."commit" = k.id WHERE t.check_id = ? ORDER BY k.depth, t.run_key',
+            'SELECT t."commit", t.ord, t.run_key, t.passed, t.why, t.cells FROM check_run t '
+            f'WHERE t.check_id = ? AND {head.within("t.ord")} ORDER BY t.ord, t.run_key',
             [check_id]).fetchall())
+        messages = self._message_of(o for _, o, *_ in rows)
         if not rows and check_id not in self.definition(as_of).checks:
             raise errors.UnknownItem(f"no check {check_id!r}")
-        return [{"commit": c, "message": m or "", "at": dict(json.loads(rk)), "passed": p, "why": why, "cells": _decode(cells)}
-                for c, m, rk, p, why, cells in rows]
+        return [{"commit": c, "message": messages[o], "at": dict(json.loads(rk)), "passed": p, "why": why,
+                 "cells": _decode(cells)} for c, o, rk, p, why, cells in rows]

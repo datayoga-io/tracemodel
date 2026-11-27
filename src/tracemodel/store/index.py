@@ -12,12 +12,15 @@ Every row says what it is in `t` and carries the commit that wrote it. The table
     commit      id, ordinal, parent, depth, author, at, message, count, last, info (approval info)
     ref_move    id, ordinal, name, expected, target, author, at, note
     review      id, ordinal, branch, scope, action, actor, at, head, note
-    definition  kind (dimension, item, check), name, definition, commit, removed, error, n (order in the commit)
-    cell        item, key, value, source, commit, cleared       (entered values; a formula cell's value is {"formula": ...})
-    calc        item, key, state, value, error, commit          (calculated values; state as in `calc.StateReader`)
-    edge        src_item, src_key, dst_kind, dst_item, dst_key, commit
+    definition  kind (dimension, item, check), name, definition, commit, ord, removed, error, n (order in the commit)
+    cell        item, key, value, source, commit, ord, cleared  (entered values; a formula cell's value is {"formula": ...})
+    calc        item, key, state, value, error, commit, ord     (calculated values; state as in `calc.StateReader`)
+    edge        src_item, src_key, dst_kind, dst_item, dst_key, commit, ord
                 (what the destination reads; a row with no source says the destination reads nothing now)
-    check_run   check_id, run_key, passed, why, cells, commit
+    check_run   check_id, run_key, passed, why, cells, commit, ord
+
+`ord` is the `ordinal` of the commit that wrote the row (its place in the log). A parent always has a smaller ordinal
+than its child, so along one lineage the greatest `ord` is the latest.
 
 `key` is the JSON list of a cell's labels in its item's dimension order. All rows are append-only; a read as of a
 head takes, for each cell, the latest row among the commits in that head's ancestry (see the plan, KTD3).
@@ -57,7 +60,11 @@ from ..values import NIL
 from . import calc
 
 FORMAT = "tracemodel-index/1"   # the manifest and tail layout
-ENGINE = 1                      # the calculation: when this changes, stored calculated values are stale
+# The calculation and the row shape: when this changes, an index built before is reported Stale and is rebuilt.
+# 2: every derived row (definition, cell, calc, edge, check_run) carries `ord`, the ordinal of its commit, so a read as of
+# a head is an integer predicate on `ord` and not a join on commit ids. The project is alpha and has no migration: an
+# index of engine 1 is rebuilt from the log.
+ENGINE = 2
 DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8,
                   "compact_memory_mb": 256}
 BLOCK_COMMITS = 100             # a block of a build ends after this many commits...
@@ -76,14 +83,14 @@ TABLES: dict[str, tuple[str, ...]] = {
     "commit": ("id", "ordinal", "parent", "depth", "author", "at", "message", "count", "last", "info"),
     "ref_move": ("id", "ordinal", "name", "expected", "target", "author", "at", "note"),
     "review": ("id", "ordinal", "branch", "scope", "action", "actor", "at", "head", "note"),
-    "definition": ("kind", "name", "definition", "commit", "removed", "error", "n"),
-    "cell": ("item", "key", "value", "source", "commit", "cleared"),
-    "calc": ("item", "key", "state", "value", "error", "commit"),
-    "edge": ("src_item", "src_key", "dst_kind", "dst_item", "dst_key", "commit"),
-    "check_run": ("check_id", "run_key", "passed", "why", "cells", "commit"),
+    "definition": ("kind", "name", "definition", "commit", "ord", "removed", "error", "n"),
+    "cell": ("item", "key", "value", "source", "commit", "ord", "cleared"),
+    "calc": ("item", "key", "state", "value", "error", "commit", "ord"),
+    "edge": ("src_item", "src_key", "dst_kind", "dst_item", "dst_key", "commit", "ord"),
+    "check_run": ("check_id", "run_key", "passed", "why", "cells", "commit", "ord"),
 }
 COLUMN_TYPES: dict[str, str] = {
-    "b": "BIGINT", "ordinal": "BIGINT", "depth": "BIGINT", "count": "BIGINT", "n": "BIGINT",
+    "b": "BIGINT", "ordinal": "BIGINT", "ord": "BIGINT", "depth": "BIGINT", "count": "BIGINT", "n": "BIGINT",
     "info": "JSON", "definition": "JSON", "value": "JSON", "source": "JSON", "cells": "JSON",
     "removed": "BOOLEAN", "cleared": "BOOLEAN", "passed": "BOOLEAN",
 }
@@ -886,6 +893,7 @@ class IndexBuilder:
         self._block_commits += 1
         self.parent[c.id] = c.parent
         self.depth[c.id] = self.depth[c.parent] + 1
+        mine = len(self.rows) + 1   # the rows after the commit's own are its derived rows
         self.rows.append({"t": "commit", "id": c.id, "ordinal": self.commit_count, "parent": c.parent,
                           "depth": self.depth[c.id], "author": c.author, "at": c.at, "message": c.message,
                           "count": c.count, "last": c.last, "info": c.info or None})
@@ -897,6 +905,8 @@ class IndexBuilder:
             if isinstance(e, IndexBuildError | LogError):
                 raise
             raise IndexBuildError(f"commit {c.id[:8]} can't be calculated: {type(e).__name__}: {e}") from e
+        for row in self.rows[mine:]:
+            row["ord"] = self.commit_count
         self.cursor = c.id
         self.last_commit = c.id
 

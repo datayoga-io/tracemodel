@@ -50,7 +50,7 @@ COMPACT_LOCK = "compact.lock"
 _PART = re.compile(r"(\d{6})\.")
 # rows in a segment are sorted by the table, then the columns that name the item or key a read looks for
 _SORT = ("t", "item", "key", "kind", "name", "check_id", "run_key", "src_item", "src_key", "dst_kind", "dst_item",
-         "dst_key", "ordinal", "commit", "id")
+         "dst_key", "ordinal", "ord", "commit", "id")
 _hook: Callable[[str], None] | None = None   # tests set this to fail at a step: "sealed", "segment_written", "published",
 #                                              "merge_written", "merge_published"
 

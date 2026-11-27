@@ -299,6 +299,7 @@ def _remap(rows: list[dict[str, Any]], old_commit: str, new_commit: Commit, new_
     for row in rows:
         if row.get("commit") == old_commit:
             row["commit"] = new_commit.id
+            row["ord"] += commits   # a derived row has the ordinal of its commit
         t = row["t"]
         if t == "commit":
             row["ordinal"] += commits

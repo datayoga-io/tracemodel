@@ -78,7 +78,7 @@ class PersistedState:
         """Answer as of the commit `top` (ROOT: an empty index)."""
         if top == self._top:
             return
-        self.con.execute('CREATE OR REPLACE TEMP TABLE anc AS SELECT id, depth FROM "commit" '
+        self.con.execute('CREATE OR REPLACE TEMP TABLE anc AS SELECT ordinal AS ord FROM "commit" '
                          "WHERE id IN (SELECT unnest(?::VARCHAR[]))", [self.chain(top)])
         self._top = top
 
@@ -88,8 +88,8 @@ class PersistedState:
         refused formula is left off the item, as the builder leaves it)."""
         rows = self.con.execute(
             "SELECT kind, name, definition, error FROM (SELECT d.kind, d.name, d.definition, d.removed, d.error, "
-            "k.depth, d.n, row_number() OVER (PARTITION BY d.kind, d.name ORDER BY k.depth DESC, d.n DESC) AS rn "
-            'FROM definition d JOIN anc k ON d."commit" = k.id) WHERE rn = 1 AND NOT removed ORDER BY depth, n').fetchall()
+            "d.ord, d.n, row_number() OVER (PARTITION BY d.kind, d.name ORDER BY d.ord DESC, d.n DESC) AS rn "
+            'FROM definition d JOIN anc k ON d.ord = k.ord) WHERE rn = 1 AND NOT removed ORDER BY ord, n').fetchall()
         parts: dict[str, dict[str, Any]] = {"dimension": {}, "item": {}, "check": {}}
         refused: dict[str, str] = {}
         for kind, name, data, error in rows:
@@ -103,8 +103,8 @@ class PersistedState:
 
     def _latest(self, table: str, cols: str, part: str, on: str, keys: list[list[str]]) -> list[tuple]:
         return self.con.execute(
-            f"SELECT {cols} FROM (SELECT t.*, row_number() OVER (PARTITION BY {part} ORDER BY k.depth DESC) AS rn "
-            f'FROM "{table}" t JOIN anc k ON t."commit" = k.id JOIN {_PAIRS} ON {on}) WHERE rn = 1', keys).fetchall()
+            f"SELECT {cols} FROM (SELECT t.*, row_number() OVER (PARTITION BY {part} ORDER BY t.ord DESC) AS rn "
+            f'FROM "{table}" t JOIN anc k ON t.ord = k.ord JOIN {_PAIRS} ON {on}) WHERE rn = 1', keys).fetchall()
 
     def entered(self, keys: list[calc.Key]) -> dict[calc.Key, Any]:
         out: dict[calc.Key, Any] = {}
@@ -132,8 +132,8 @@ class PersistedState:
             return {}
         rows = self.con.execute(
             "SELECT kind, name, definition, removed FROM (SELECT d.kind, d.name, d.definition, d.removed, "
-            "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY k.depth DESC, d.n DESC) AS rn "
-            'FROM definition d JOIN anc k ON d."commit" = k.id JOIN '
+            "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY d.ord DESC, d.n DESC) AS rn "
+            'FROM definition d JOIN anc k ON d.ord = k.ord JOIN '
             "(SELECT unnest(?::VARCHAR[]) AS i, unnest(?::VARCHAR[]) AS j) w ON d.kind = w.i AND d.name = w.j) WHERE rn = 1",
             _pairs(list(names), lambda n: n)).fetchall()
         return {(kind, name): json.loads(data) for kind, name, data, removed in rows if not removed}
@@ -160,7 +160,7 @@ class PersistedState:
     def formula_keys(self) -> list[calc.Key]:
         """Cells that were ever entered with a formula in this lineage (the builder checks each is one still)."""
         rows = self.con.execute(
-            'SELECT DISTINCT t.item, t.key FROM "cell" t JOIN anc k ON t."commit" = k.id WHERE t.value IS NOT NULL '
+            'SELECT DISTINCT t.item, t.key FROM "cell" t JOIN anc k ON t.ord = k.ord WHERE t.value IS NOT NULL '
             "AND json_type(t.value) = 'OBJECT' AND json_exists(t.value, '$.formula')").fetchall()
         return [(i, tuple(json.loads(k))) for i, k in rows]
 
@@ -168,13 +168,13 @@ class PersistedState:
         """Cells of `items` that have any calculated row in this lineage."""
         if not items:
             return []
-        rows = self.con.execute('SELECT DISTINCT t.item, t.key FROM "calc" t JOIN anc k ON t."commit" = k.id '
+        rows = self.con.execute('SELECT DISTINCT t.item, t.key FROM "calc" t JOIN anc k ON t.ord = k.ord '
                                 "WHERE t.item IN (SELECT unnest(?::VARCHAR[]))", [list(items)]).fetchall()
         return [(i, tuple(json.loads(k))) for i, k in rows]
 
     def failing_runs(self) -> list[tuple[str, str]]:
         """Check runs that failed at some commit of this lineage (the builder checks each still does)."""
-        return self.con.execute('SELECT DISTINCT t.check_id, t.run_key FROM check_run t JOIN anc k ON t."commit" = k.id '
+        return self.con.execute('SELECT DISTINCT t.check_id, t.run_key FROM check_run t JOIN anc k ON t.ord = k.ord '
                                 "WHERE NOT t.passed").fetchall()
 
     def _edges(self, kind: str, keys: Collection[calc.Key]) -> list[tuple[str, str, str, str]]:
@@ -182,7 +182,7 @@ class PersistedState:
         out: list[tuple[str, str, str, str]] = []
         for i in range(0, len(keys), calc.CHUNK):
             out += self.con.execute(
-                'SELECT DISTINCT e.src_item, e.src_key, e.dst_item, e.dst_key FROM edge e JOIN anc k ON e."commit" = k.id '
+                'SELECT DISTINCT e.src_item, e.src_key, e.dst_item, e.dst_key FROM edge e JOIN anc k ON e.ord = k.ord '
                 f"JOIN {_PAIRS} ON e.src_item = w.i AND e.src_key = w.j WHERE e.dst_kind = '{kind}'",   # kind: fixed here
                 _pairs(keys[i:i + calc.CHUNK], _cell_pair)).fetchall()
         return out

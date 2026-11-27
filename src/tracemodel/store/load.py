@@ -447,10 +447,11 @@ class _Deriver:
     `strict` (a log from elsewhere, derived again by `repair`) raises `_NotALoad` for anything a load does not make,
     so the general path can say what is wrong with it; a load's own staging raises the error."""
 
-    def __init__(self, stage: _Stage, tail_seq: int, base: tuple[int, str, str], commit: str, *, strict: bool):
+    def __init__(self, stage: _Stage, tail_seq: int, base: tuple[int, str, str], commit: str, ordinal: int, *,
+                 strict: bool):
         import duckdb
 
-        self.stage, self.base, self.commit, self.strict = stage, base, commit, strict
+        self.stage, self.base, self.commit, self.ordinal, self.strict = stage, base, commit, ordinal, strict
         self.writer = ix.TailWriter(stage.tail, tail_seq)
         tmp = stage.dir / "tmp"
         tmp.mkdir(mode=0o700, exist_ok=True)
@@ -483,6 +484,8 @@ class _Deriver:
 
     def _block(self, rows: list[dict[str, Any]]) -> None:
         if rows:
+            for row in rows:
+                row["ord"] = self.ordinal   # the commit's ordinal, on every derived row
             self.writer.append_block(rows, *self.base)
 
     # -- the whole derivation ----------------------------------------------------
@@ -521,8 +524,8 @@ class _Deriver:
         self._calculate()
         self._checks()
         return [{"t": "definition", "kind": ix._DEFINITION_KIND[op.kind.split(".")[0]], "name": op.key,
-                 "definition": op.new if op.new is not None else op.old, "commit": self.commit, "removed": op.new is None,
-                 "error": None, "n": n} for n, op in enumerate(self.def_ops)]
+                 "definition": op.new if op.new is not None else op.old, "commit": self.commit, "ord": self.ordinal,
+                 "removed": op.new is None, "error": None, "n": n} for n, op in enumerate(self.def_ops)]
 
     def _define(self) -> None:
         try:
@@ -722,7 +725,8 @@ def load(model_dir: str | Path, name: str, definition: Mapping[str, Any], rows: 
                 previous[0].unlink(missing_ok=True)
             previous = (log, changes)
             stage.tail.unlink(missing_ok=True)
-            deriver = _Deriver(stage, max(snap.valid_seq, snap.last_seq), snap.base, commit.id, strict=False)
+            deriver = _Deriver(stage, max(snap.valid_seq, snap.last_seq), snap.base, commit.id, snap.counts["commit"] + 1,
+                              strict=False)
             try:
                 definition_rows = deriver.run(_ops_from(log, changes))
                 seq = deriver.writer.seq
@@ -823,7 +827,8 @@ def repair(writer: Writer) -> bool:
         return False
     stage = _Stage(model_dir)
     try:
-        deriver = _Deriver(stage, max(snap.valid_seq, snap.last_seq), snap.base, shape.commit.id, strict=True)
+        deriver = _Deriver(stage, max(snap.valid_seq, snap.last_seq), snap.base, shape.commit.id, snap.counts["commit"] + 1,
+                              strict=True)
         try:
             with open(log_path, "rb") as f:
                 f.seek(snap.start)
