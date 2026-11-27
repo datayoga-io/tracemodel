@@ -7,9 +7,16 @@ The sequence (plan KTD7). `index/compact.lock` lets one process compact at a tim
 2. Without the writer lock: write a sorted segment from the sealed tail(s) to a temporary name, then rename it.
 3. Under the writer lock again, briefly: the manifest lists the segment and no longer lists the sealed tail(s).
    Then the sealed tail files are removed.
-4. When more than `merge_after_segments` segments exist, all of them are rewritten as one the same way (write, rename,
-   publish). The files it replaced stay for `GRACE` seconds so a reader holding the old manifest can finish; the next
-   compaction (or `cleanup`) removes them.
+4. While more than `merge_after_segments` segments exist, the smallest few (at most `MERGE_FANOUT`, and while their
+   rows together fit the memory budget; never fewer than two) are rewritten as one the same way
+   (write, rename, publish). The files it replaced stay for `GRACE` seconds so a reader holding the old manifest can
+   finish; the next compaction (or `cleanup`) removes them.
+
+Memory is a budget (`StoreConfig.compact_memory_mb`), not a function of the tail, the segments or their number. The tail
+is validated block by block (`index.scan_tails`, which keeps only a summary per block). DuckDB writes each segment with
+`memory_limit` set and a spill directory inside the index directory (`.compact-tmp-*`, owner only, removed afterwards),
+so the sort goes to disk when it does not fit. A tail bigger than the budget becomes several segments, one per slice of
+blocks of about the budget's size; any number of segments is valid for readers, and merges bring the count down.
 
 A file the manifest lists is never removed. A crash at any step leaves every row readable: before step 3's publish the
 sealed tail is still listed, after it the segment is. The next compaction finishes a sealed tail it finds listed, and
@@ -20,6 +27,8 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -31,6 +40,11 @@ from ..lockfile import DEFAULT_TIMEOUT, StoreBusy, WriterLock
 from . import index as ix
 from .index import DEFAULT_CONFIG, IndexNotBuilt, IndexProblem, Manifest
 
+MB = 1024 * 1024
+MIN_MEMORY_MB = 64
+MERGE_FANOUT = 8   # segments one merge reads at once, at most
+THREADS = 2        # threads DuckDB uses to write a segment (each keeps its own buffers)
+SPILL_PREFIX = ".compact-tmp-"
 GRACE = 5.0   # seconds a segment the manifest no longer lists stays, for readers that read the manifest before
 COMPACT_LOCK = "compact.lock"
 _PART = re.compile(r"(\d{6})\.")
@@ -49,16 +63,21 @@ def _step(name: str) -> None:
 # == configuration =============================================================
 @dataclass(frozen=True)
 class StoreConfig:
-    """When a tail is compacted and segments are merged. Kept in the manifest, so every process uses the same."""
+    """When a tail is compacted and segments are merged, and the memory a compaction may use (`compact_memory_mb`:
+    DuckDB's `memory_limit` while it writes a segment; what does not fit spills to disk, and a tail larger than the
+    budget is written as several segments). Kept in the manifest, so every process uses the same."""
 
     compact_after_commits: int = DEFAULT_CONFIG["compact_after_commits"]
     compact_after_bytes: int = DEFAULT_CONFIG["compact_after_bytes"]
     merge_after_segments: int = DEFAULT_CONFIG["merge_after_segments"]
+    compact_memory_mb: int = DEFAULT_CONFIG["compact_memory_mb"]   # the memory budget of a compaction or merge, in MiB
 
     def __post_init__(self) -> None:
         for name, value in asdict(self).items():
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a whole number of at least 1, not {value!r}")
+        if self.compact_memory_mb < MIN_MEMORY_MB:   # DuckDB's JSON reader alone keeps buffers of this order
+            raise ValueError(f"compact_memory_mb must be at least {MIN_MEMORY_MB}, not {self.compact_memory_mb}")
 
     def to_data(self) -> dict[str, int]:
         return asdict(self)
@@ -116,17 +135,27 @@ def _next_segment(idx: Path, m: Manifest) -> str:
     return f"seg-{max((_number(n) for n in names if ix._SEGMENT.match(n)), default=0) + 1:06d}.parquet"
 
 
+_COMMIT_KEY = b',"t":"commit",'   # a quote inside a value is escaped, so this is a row's own key
+
+
 def tail_size(model_dir: str | Path, m: Manifest) -> tuple[int, int]:
-    """The commits and bytes the manifest's tail files hold (commits counted from their rows, bytes from the files)."""
+    """The commits and bytes the manifest's tail files hold (commits counted from their rows, bytes from the files).
+    The files are read a megabyte at a time."""
     idx = ix.index_dir(model_dir)
     commits = size = 0
+    keep = len(_COMMIT_KEY) - 1
     for name in m.tails:
         try:
-            raw = (idx / name).read_bytes()
+            with open(idx / name, "rb") as f:
+                carry = b""
+                while chunk := f.read(MB):
+                    size += len(chunk)
+                    data = carry + chunk
+                    commits += data.count(_COMMIT_KEY)
+                    carry = data[-keep:]   # a key cut by the chunk's end is counted with the next chunk (it is shorter
+                    #                        than the key, so it cannot hold one itself)
         except FileNotFoundError:
             continue
-        size += len(raw)
-        commits += raw.count(b',"t":"commit",')   # a quote inside a value is escaped, so this is a row's own key
     return commits, size
 
 
@@ -186,20 +215,48 @@ def _seal(model_dir: Path, m: Manifest) -> Manifest | None:
 
 
 _SELECT = ", ".join(f'"{c}"' for c in ("t", *ix.COLUMNS))
+_JSON_COLUMNS = ", ".join(f"'{c}': '{ix.column_type(c)}'" for c in ("b", "t", *ix.COLUMNS))
 
 
-def _write_sorted(idx: Path, final: Path, fill: Callable[[Any], str]) -> int:
+def _sql_path(p: Path) -> str:
+    return "'" + str(p.resolve()).replace("'", "''") + "'"   # a path this module made, quoted as a string literal
+
+
+def _slice_bytes(config: StoreConfig) -> int:
+    """The most tail bytes one segment is written from: a tail bigger than this becomes several segments."""
+    return config.compact_memory_mb * MB // 8   # sorting a wide row (every table's columns) takes a few times its bytes
+
+
+ROW_BYTES = 1600   # what sorting one row takes (every table's columns are in it), with room to spare
+
+
+def _merge_rows(config: StoreConfig) -> int:
+    """The most rows one merge sorts."""
+    return config.compact_memory_mb * MB // ROW_BYTES
+
+
+@contextmanager
+def _spill(idx: Path) -> Iterator[Path]:
+    """A directory for DuckDB to spill into and for slices of a tail: inside the index directory, owner only, removed."""
+    path = Path(tempfile.mkdtemp(prefix=f"{SPILL_PREFIX}{os.getpid()}-", dir=idx))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _write_sorted(idx: Path, final: Path, fill: Callable[[Any], str], config: StoreConfig, spill: Path) -> int:
     """Write the rows `fill(connection)` names (a table or view) as one sorted Parquet file at `final`, through a
-    temporary name that is renamed. Returns the number of rows. Names are fixed in this module; the files are
-    bound as parameters."""
-    con = ix.connect(idx)
+    temporary name that is renamed. DuckDB streams: its memory is limited to the budget and the sort spills into
+    `spill`. Returns the number of rows (no file when there are none). Names are fixed in this module."""
+    con = ix.connect(idx, THREADS, memory_limit=config.compact_memory_mb * MB, temp_dir=spill)
     tmp = final.with_name(f"{final.name}.{os.getpid()}.tmp")
     try:
         source = fill(con)
         order = ", ".join(f'"{c}"' for c in _SORT)
-        rows = con.execute(f"SELECT count(*) FROM {source}").fetchall()[0][0]
+        rows = con.execute(f"COPY (SELECT {_SELECT} FROM {source} ORDER BY {order}) TO {_sql_path(tmp)} "
+                           "(FORMAT parquet)").fetchall()[0][0]
         if rows:
-            con.sql(f"SELECT {_SELECT} FROM {source} ORDER BY {order}").write_parquet(str(tmp))
             os.chmod(tmp, 0o600)
             fd = os.open(tmp, os.O_RDONLY)
             try:
@@ -213,10 +270,13 @@ def _write_sorted(idx: Path, final: Path, fill: Callable[[Any], str]) -> int:
         tmp.unlink(missing_ok=True)
 
 
-def _from_tails(paths: list[Path], valid_seq: int) -> Callable[[Any], str]:
+def _from_file(path: Path) -> Callable[[Any], str]:
     def fill(con: Any) -> str:
-        ix.load_tail_rows(con, [str(p.resolve()) for p in paths], valid_seq)
-        return "tail_rows"
+        # A table, not a view: DuckDB spills a table to the spill directory, but a sort fed straight from the JSON
+        # reader runs out of its budget (the reader keeps 32 MB buffers per thread that nothing can spill).
+        con.execute(f"CREATE TABLE slice_rows AS SELECT {_SELECT} FROM read_json({_sql_path(path)}, "
+                    f"format = 'newline_delimited', columns = {{{_JSON_COLUMNS}}})")
+        return "slice_rows"
     return fill
 
 
@@ -227,43 +287,112 @@ def _from_segments(paths: list[Path]) -> Callable[[Any], str]:
     return fill
 
 
+def _slices(spans: list[ix.TailBlock], limit: int) -> list[list[ix.TailBlock]]:
+    """The blocks that hold, in order, in groups of about `limit` bytes (a block is never split)."""
+    out: list[list[ix.TailBlock]] = []
+    size = 0
+    for span in spans:
+        if not out or size + (span.end - span.start) > limit:
+            out.append([])
+            size = 0
+        out[-1].append(span)
+        size += span.end - span.start
+    return out
+
+
+def _copy_rows(spans: list[ix.TailBlock], dest: Path) -> None:
+    """The rows of the blocks (not their markers) as one file, copied a megabyte at a time."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        for span in spans:
+            with open(span.path, "rb") as f:
+                f.seek(span.start)
+                left = span.end - span.start
+                while left > 0:
+                    chunk = f.read(min(left, MB))
+                    if not chunk:
+                        raise IndexProblem(f"{span.path.name} is shorter than its scan said")
+                    out.write(chunk)
+                    left -= len(chunk)
+
+
 def _finish_tails(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, sealed: list[str]) -> str:
-    """Write a segment from the sealed tails and publish it. Returns the segment's name ("" if there was none)."""
+    """Write segments from the sealed tails (one per slice of their blocks) and publish them. Returns the first
+    segment's name ("" if there was none)."""
     m = ix.read_manifest(model_dir)
+    config = StoreConfig.from_data(m.config)
     _, paths = ix.manifest_paths(model_dir, replace(m, tails=sealed))
     scan = ix.scan_tails(paths)
-    name = _next_segment(idx, m)
-    rows = _write_sorted(idx, idx / ix.SEGMENTS_DIR / name, _from_tails(paths, scan.valid_seq))
-    name = name if rows else ""
+    names: list[str] = []
+    with _spill(idx) as spill:
+        for n, group in enumerate(_slices(scan.spans, _slice_bytes(config))):
+            piece = spill / f"slice-{n}.ndjson"
+            _copy_rows(group, piece)
+            name = _next_segment(idx, replace(m, segments=[*m.segments, *names]))
+            rows = _write_sorted(idx, idx / ix.SEGMENTS_DIR / name, _from_file(piece), config, spill)
+            piece.unlink(missing_ok=True)
+            if rows:
+                names.append(name)
     _step("segment_written")
     with _writer(model_dir, held, timeout):
         m = ix.read_manifest(model_dir)
         if not all(t in m.tails for t in sealed):   # the index was rebuilt meanwhile: what we made is of no use
-            if name:
+            for name in names:
                 (idx / ix.SEGMENTS_DIR / name).unlink(missing_ok=True)
             return ""
-        ix.write_manifest(model_dir, replace(m, segments=[*m.segments, *([name] if name else [])],
+        ix.write_manifest(model_dir, replace(m, segments=[*m.segments, *names],
                                              tails=[t for t in m.tails if t not in sealed]))
         _step("published")
         for t in sealed:
             (idx / t).unlink(missing_ok=True)
-    return name
+    return names[0] if names else ""
+
+
+def _group(model_dir: Path, m: Manifest) -> list[str]:
+    """The segments one merge reads: the smallest ones (by rows), at most `MERGE_FANOUT`, while their rows together are
+    no more than a merge sorts within the budget. Empty when not even the two smallest fit: a merge is never bigger than
+    the budget, so the segments stay as they are (readers do not mind how many there are)."""
+    idx = ix.index_dir(model_dir)
+    paths, _ = ix.manifest_paths(model_dir, m)
+    con = ix.connect(idx, 1)
+    try:
+        sizes = dict(con.execute("SELECT file_name, num_rows FROM parquet_file_metadata(?)",
+                                 [[str(p.resolve()) for p in paths]]).fetchall())
+    finally:
+        con.close()
+    rows = {s: sizes[str(p.resolve())] for s, p in zip(m.segments, paths, strict=True)}
+    order = sorted(m.segments, key=lambda s: (rows[s], s))
+    limit = _merge_rows(StoreConfig.from_data(m.config))
+    group, total = [], 0
+    for s in order[:MERGE_FANOUT]:
+        if total + rows[s] > limit:
+            break
+        group.append(s)
+        total += rows[s]
+    return group if len(group) >= 2 else []
 
 
 def _merge(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, grace: float) -> str:
-    """Rewrite every segment as one. Returns the new segment's name."""
+    """Rewrite a bounded group of the smallest segments as one. Returns the new segment's name ("" if it was not
+    published)."""
     m = ix.read_manifest(model_dir)
-    old = list(m.segments)
-    segments, _ = ix.manifest_paths(model_dir, m)
+    old = _group(model_dir, m)
+    if not old:
+        return ""
+    segments, _ = ix.manifest_paths(model_dir, replace(m, segments=old))
     name = _next_segment(idx, m)
-    rows = _write_sorted(idx, idx / ix.SEGMENTS_DIR / name, _from_segments(segments))
+    with _spill(idx) as spill:
+        rows = _write_sorted(idx, idx / ix.SEGMENTS_DIR / name, _from_segments(segments),
+                             StoreConfig.from_data(m.config), spill)
     _step("merge_written")
     with _writer(model_dir, held, timeout):
         m = ix.read_manifest(model_dir)
         if not all(s in m.segments for s in old) or not rows:
             (idx / ix.SEGMENTS_DIR / name).unlink(missing_ok=True)
             return ""
-        ix.write_manifest(model_dir, replace(m, segments=[name, *(s for s in m.segments if s not in old)]))
+        first = min(m.segments.index(s) for s in old)
+        kept = [s for s in m.segments if s not in old]
+        ix.write_manifest(model_dir, replace(m, segments=[*kept[:first], name, *kept[first:]]))
         for s in old:   # the clock for the grace period starts now
             os.utime(idx / ix.SEGMENTS_DIR / s)
         _step("merge_published")
@@ -278,6 +407,8 @@ def _run(model_dir: Path, held: WriterLock | None, timeout: float, grace: float,
     except StoreBusy:
         return CompactResult()
     try:
+        for p in idx.glob(f"{SPILL_PREFIX}*"):   # a compaction that was killed (we hold the only compact lock)
+            shutil.rmtree(p, ignore_errors=True)
         with _writer(model_dir, held, timeout):
             m = ix.read_manifest(model_dir)
             cleanup(model_dir, m, grace=grace)
@@ -291,9 +422,14 @@ def _run(model_dir: Path, held: WriterLock | None, timeout: float, grace: float,
         _step("sealed")
         segment = _finish_tails(model_dir, idx, held, timeout, sealed) if sealed else ""
         merged = ""
-        m = ix.read_manifest(model_dir)
-        if len(m.segments) > StoreConfig.from_data(m.config).merge_after_segments:
-            merged = _merge(model_dir, idx, held, timeout, grace)
+        while True:   # one bounded group at a time, until the count is within the threshold
+            m = ix.read_manifest(model_dir)
+            if len(m.segments) <= StoreConfig.from_data(m.config).merge_after_segments:
+                break
+            made = _merge(model_dir, idx, held, timeout, grace)
+            if not made:
+                break
+            merged = made
         return CompactResult(True, segment, merged)
     finally:
         lock.release()

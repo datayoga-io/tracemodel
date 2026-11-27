@@ -193,12 +193,12 @@ def test_thresholds_set_by_one_process_are_used_by_another(tmp_path):
     p.start()
     p.join(30)
     assert p.exitcode == 0
-    assert cp.read_config(tmp_path) == cp.StoreConfig(2, 32 * 1024 * 1024, 3)
+    assert cp.read_config(tmp_path) == cp.StoreConfig(2, 32 * 1024 * 1024, 3, 256)
     q = ctx.Process(target=_read_config_in_child, args=(tmp_path, out))
     q.start()
     got = out.get(timeout=30)
     q.join(30)
-    assert got == {"compact_after_commits": 2, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 3}
+    assert got == {"compact_after_commits": 2, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 3, "compact_memory_mb": 256}
     add_commit(tmp_path, 1)
     add_commit(tmp_path, 2)
     assert cp.maybe_compact(tmp_path).ran   # this process follows the other's threshold

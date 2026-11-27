@@ -58,11 +58,13 @@ from . import calc
 
 FORMAT = "tracemodel-index/1"   # the manifest and tail layout
 ENGINE = 1                      # the calculation: when this changes, stored calculated values are stale
-DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8}
+DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8,
+                  "compact_memory_mb": 256}
 BLOCK_COMMITS = 100             # a block of a build ends after this many commits...
 BLOCK_ROWS = 50_000             # ...or this many rows
 BUILD_REBASE_COMMITS = 500       # ...and takes what it holds in memory from the index on disk after this many commits
 BUILD_CHUNK_BYTES = 2 * 1024 * 1024   # a from-scratch build reads the log this much at a time (a commit is never split)
+OPEN_RETRIES = 4                # a reader that finds a listed file gone reads the manifest again this many times
 MAX_CALC_CELLS = 5_000_000      # an item with more cells than this is refused, as in the old store
 
 INDEX_DIR, SEGMENTS_DIR, MANIFEST = "index", "segments", "manifest.json"
@@ -314,47 +316,68 @@ class TailWriter:
         self.close()
 
 
+@dataclass(frozen=True)
+class TailBlock:
+    """One block that holds, by its place in a tail file: its rows are the bytes `start` to `end`, its marker follows."""
+
+    path: Path
+    seq: int
+    start: int
+    end: int
+    rows: int
+
+
 @dataclass
 class TailScan:
-    """What the tail files hold that can be trusted."""
+    """What the tail files hold that can be trusted. Only a summary per block is kept, never the rows."""
 
     valid_seq: int = 0                          # the newest block that holds (0: none)
     marker: dict[str, Any] | None = None        # its marker
     blocks: int = 0
     damaged: str = ""                           # why the scan stopped before the end of a file, if it did
+    spans: list[TailBlock] = field(default_factory=list)   # the blocks that hold, in order
 
 
 def scan_tails(paths: Iterable[Path]) -> TailScan:
-    """Walk the tail files in order and find the blocks that hold: each ends with a marker whose count and checksum
-    match its rows and whose number follows the one before. The scan stops at the first that does not. Rows after the
-    last marker (a block being written, or cut short) are not blocks."""
+    """Walk the tail files in order, a line at a time, and find the blocks that hold: each ends with a marker whose
+    count and checksum match its rows and whose number follows the one before. The scan stops at the first that does
+    not. Rows after the last marker (a block being written, or cut short) are not blocks. Memory is a line's and a
+    block's summary, whatever the size of the files."""
     scan = TailScan()
     for path in paths:
         try:
-            raw = path.read_bytes()
+            _scan_file(scan, path)
         except FileNotFoundError:
             scan.damaged = f"{path.name} is missing"
+        if scan.damaged:
             return scan
-        block: list[bytes] = []
-        for line in raw.splitlines(keepends=True):
+    return scan
+
+
+def _scan_file(scan: TailScan, path: Path) -> None:
+    with open(path, "rb") as f:
+        digest, rows, start, pos = hashlib.sha256(), 0, 0, 0
+        for line in f:
             if not line.endswith(b"\n"):
                 break   # a cut-short line: the block it belongs to has no marker
             if not line.startswith(b'{"t":"marker"'):
-                block.append(line)
+                digest.update(line)
+                rows += 1
+                pos += len(line)
                 continue
             try:
                 marker = json.loads(line)
             except ValueError:
                 scan.damaged = f"{path.name}: a marker is not JSON"
-                return scan
-            body = b"".join(block)
-            if (marker.get("n") != len(block) or marker.get("sha") != hashlib.sha256(body).hexdigest()
+                return
+            if (marker.get("n") != rows or marker.get("sha") != digest.hexdigest()
                     or (scan.valid_seq and marker.get("b") != scan.valid_seq + 1)):
                 scan.damaged = f"{path.name}: block {marker.get('b')} does not match its marker"
-                return scan
+                return
             scan.valid_seq, scan.marker, scan.blocks = marker["b"], marker, scan.blocks + 1
-            block = []
-    return scan
+            scan.spans.append(TailBlock(path, marker["b"], start, pos, rows))
+            pos += len(line)
+            digest, rows, start = hashlib.sha256(), 0, pos
 
 
 # == health ====================================================================
@@ -445,15 +468,22 @@ class _FileGone(Exception):
     """A file the manifest listed is not there: the manifest was replaced after it was read."""
 
 
-def connect(idx: Path, threads: int | None = None) -> Any:
+def connect(idx: Path, threads: int | None = None, *, memory_limit: int | None = None,
+            temp_dir: Path | None = None) -> Any:
     """An in-memory DuckDB connection that can reach only the index directory `idx` (no database file is made).
-    `threads` limits the threads it uses (each keeps its own buffers)."""
+    `threads` limits the threads it uses (each keeps its own buffers). `memory_limit` (bytes) bounds its memory, and
+    `temp_dir` (inside `idx`) is where it spills what does not fit."""
     import duckdb
 
     con = duckdb.connect(":memory:", config={"autoinstall_known_extensions": False, "autoload_known_extensions": False})
     try:
         if threads is not None:
             con.execute("SET threads = ?", [threads])
+        if memory_limit is not None:
+            con.execute("SET memory_limit = ?", [f"{max(1, memory_limit // 1024)}KB"])
+            con.execute("SET preserve_insertion_order = false")
+        if temp_dir is not None:
+            con.execute("SET temp_directory = ?", [str(temp_dir.resolve())])
         con.execute("SET allowed_directories = ?", [[str(idx.resolve())]])
         con.execute("SET enable_external_access = false")
     except BaseException:
@@ -505,14 +535,17 @@ def open_reader(model_dir: str | Path, threads: int | None = None) -> IndexReade
     checked before any file is opened. Raises IndexNotBuilt, or ManifestError for a manifest that is not usable.
 
     Compaction replaces files and unlists the old ones. A reader that finds a listed file gone has read a manifest
-    that was replaced meanwhile, so it reads the manifest again and retries once."""
+    that was replaced meanwhile, so it reads the manifest again and retries (a few times, then once more without the
+    strict check)."""
     import duckdb
 
     model_dir = Path(model_dir)
-    try:
-        return _open_once(model_dir, strict=True, threads=threads)
-    except (_FileGone, duckdb.IOException):
-        return _open_once(model_dir, strict=False, threads=threads)
+    for _ in range(OPEN_RETRIES):   # a busy writer can replace the manifest again before the retry gets to its files
+        try:
+            return _open_once(model_dir, strict=True, threads=threads)
+        except (_FileGone, duckdb.IOException):
+            continue
+    return _open_once(model_dir, strict=False, threads=threads)
 
 
 # == the builder ===============================================================
@@ -1166,10 +1199,7 @@ class _Staging:
         prepare(self.dir)
         name = "tail-000001.ndjson"
         TailWriter(index_dir(self.dir) / name).close()
-        # No merging while building: a merge sorts every segment at once, which would be a build's one unbounded step.
-        # Sealing keeps the tail small; the segments are merged by the first compaction after the build.
-        write_manifest(self.dir, Manifest(0, "", 0, [], [name], {}, ROOT, ROOT, ROOT, 0,
-                                          {**config, "merge_after_segments": 2 ** 31}))
+        write_manifest(self.dir, Manifest(0, "", 0, [], [name], {}, ROOT, ROOT, ROOT, 0, dict(config)))
 
     def close_reader(self) -> None:
         if self.reader is not None:
@@ -1263,6 +1293,6 @@ def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, 
 __all__ = [
     "COLUMNS", "DEFAULT_CONFIG", "ENGINE", "FORMAT", "TABLES", "Health", "HealthReport", "IndexBehind", "IndexBuildError",
     "IndexBuilder", "IndexNotBuilt", "IndexProblem", "IndexReader", "IndexStale", "Manifest", "ManifestError",
-    "TailScan", "TailWriter", "build_index", "check_health", "connect", "delete_unlisted", "index_dir", "load_tail_rows",
+    "TailBlock", "TailScan", "TailWriter", "build_index", "check_health", "connect", "delete_unlisted", "index_dir", "load_tail_rows",
     "manifest_paths", "open_reader", "prepare", "read_manifest", "scan_tails", "validate_names", "write_manifest",
 ]
