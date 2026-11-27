@@ -334,15 +334,16 @@ class LogFile:
         """This log's writer lock, not yet taken: `with file.lock():` holds it for the block."""
         return WriterLock(self.lock_path, self.timeout)
 
-    def _scan(self, raw: bytes, header: bool) -> _Scan:
-        lines = raw.splitlines(keepends=True)
+    def _scan(self, lines: Iterable[bytes], header: bool, max_bytes: int | None = None) -> _Scan:
+        """Scan lines (each with its newline). With `max_bytes`, stop at the first record that isn't a change once at
+        least that many bytes have been read whole."""
         records: list[Record] = []
         good = settled = settled_n = 0
         torn = False
         for i, line in enumerate(lines):
             data = _parse(line)
             if data is None:
-                if i == len(lines) - 1 and not line.endswith(b"\n"):
+                if not line.endswith(b"\n"):   # only the last line of a file can lack its newline
                     torn = True
                     break
                 raise LogError(f"{self.path}: line {i + 1} is damaged (its checksum doesn't match)")
@@ -360,10 +361,12 @@ class LogFile:
             records.append(record)
             if not isinstance(record, Change):
                 settled, settled_n = good, len(records)
+                if max_bytes is not None and good >= max_bytes:
+                    break
         return _Scan(records, good, settled, settled_n, torn)
 
     def _scan_file(self) -> _Scan:
-        return self._scan(self.path.read_bytes(), header=True) if self.path.exists() else _Scan([], 0, 0, 0, False)
+        return self._scan(self.path.read_bytes().splitlines(keepends=True), header=True) if self.path.exists() else _Scan([], 0, 0, 0, False)
 
     def read(self, strict: bool = True, *, truncate: bool = True) -> list[Record]:
         """Every record. A last line cut short, or changes with no commit after them (a crash in the
@@ -388,17 +391,21 @@ class LogFile:
         self._size = scan.settled if scan.tail else scan.good
         return scan.records[:scan.settled_n]
 
-    def read_from(self, offset: int) -> tuple[list[Record], int]:
+    def read_from(self, offset: int, max_bytes: int | None = None) -> tuple[list[Record], int]:
         """The records written whole after byte `offset`, and the offset they end at, for a process
         that read the log earlier and wants only what was added since. A cut-short last line, and
         changes with no commit after them yet, are left for the next call. Nothing is cut from the
-        file and the size this object remembers is not changed."""
+        file and the size this object remembers is not changed.
+
+        With `max_bytes`, about that many bytes are read at a time, so a long log can be taken in
+        pieces: call again from the offset returned until no records come back. A piece ends at
+        the first commit, ref move or review after `max_bytes`, never inside a commit, so a commit
+        larger than `max_bytes` comes back whole."""
         if not self.path.exists():
             return [], offset
         with open(self.path, "rb") as f:
             f.seek(offset)
-            raw = f.read()
-        scan = self._scan(raw, header=offset == 0)
+            scan = self._scan(f, header=offset == 0, max_bytes=max_bytes)
         return scan.records[:scan.settled_n], offset + scan.settled
 
     def append(self, records: Iterable[Record], *, held: WriterLock | None = None) -> None:

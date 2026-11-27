@@ -177,20 +177,34 @@ class PersistedState:
         return self.con.execute('SELECT DISTINCT t.check_id, t.run_key FROM check_run t JOIN anc k ON t."commit" = k.id '
                                 "WHERE NOT t.passed").fetchall()
 
-    def _edges(self, kind: str, keys: Collection[calc.Key]) -> list[tuple[str, str]]:
+    def _edges(self, kind: str, keys: Collection[calc.Key]) -> list[tuple[str, str, str, str]]:
         keys = list(keys)
-        out: list[tuple[str, str]] = []
+        out: list[tuple[str, str, str, str]] = []
         for i in range(0, len(keys), calc.CHUNK):
             out += self.con.execute(
-                'SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN anc k ON e."commit" = k.id JOIN '
-                f"{_PAIRS} ON e.src_item = w.i AND e.src_key = w.j WHERE e.dst_kind = '{kind}'",   # kind: fixed here
+                'SELECT DISTINCT e.src_item, e.src_key, e.dst_item, e.dst_key FROM edge e JOIN anc k ON e."commit" = k.id '
+                f"JOIN {_PAIRS} ON e.src_item = w.i AND e.src_key = w.j WHERE e.dst_kind = '{kind}'",   # kind: fixed here
                 _pairs(keys[i:i + calc.CHUNK], _cell_pair)).fetchall()
         return out
 
     def readers(self, keys: Collection[calc.Key]) -> set[calc.Key]:
         """The cells any edge in this lineage says read one of `keys`."""
-        return {(i, tuple(json.loads(k))) for i, k in self._edges("cell", keys)}
+        return {(i, tuple(json.loads(k))) for _, _, i, k in self._edges("cell", keys)}
 
     def run_readers(self, keys: Collection[calc.Key]) -> set[tuple[str, str]]:
         """The check runs any edge in this lineage says read one of `keys`."""
-        return set(self._edges("check", keys))
+        return {(i, k) for _, _, i, k in self._edges("check", keys)}
+
+    def readers_by(self, keys: Collection[calc.Key]) -> dict[calc.Key, set[calc.Key]]:
+        """`readers`, for each of `keys` on its own (a key nothing reads is not in the answer)."""
+        out: dict[calc.Key, set[calc.Key]] = {}
+        for si, sk, i, k in self._edges("cell", keys):
+            out.setdefault((si, tuple(json.loads(sk))), set()).add((i, tuple(json.loads(k))))
+        return out
+
+    def run_readers_by(self, keys: Collection[calc.Key]) -> dict[calc.Key, set[tuple[str, str]]]:
+        """`run_readers`, for each of `keys` on its own (a key nothing reads is not in the answer)."""
+        out: dict[calc.Key, set[tuple[str, str]]] = {}
+        for si, sk, i, k in self._edges("check", keys):
+            out.setdefault((si, tuple(json.loads(sk))), set()).add((i, k))
+        return out

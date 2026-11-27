@@ -36,6 +36,8 @@ import json
 import math
 import os
 import re
+import shutil
+import tempfile
 from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
@@ -58,6 +60,8 @@ ENGINE = 1                      # the calculation: when this changes, stored cal
 DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8}
 BLOCK_COMMITS = 100             # a block of a build ends after this many commits...
 BLOCK_ROWS = 50_000             # ...or this many rows
+BUILD_REBASE_COMMITS = 500       # ...and takes what it holds in memory from the index on disk after this many commits
+BUILD_CHUNK_BYTES = 2 * 1024 * 1024   # a from-scratch build reads the log this much at a time (a commit is never split)
 MAX_CALC_CELLS = 5_000_000      # an item with more cells than this is refused, as in the old store
 
 INDEX_DIR, SEGMENTS_DIR, MANIFEST = "index", "segments", "manifest.json"
@@ -440,12 +444,15 @@ class _FileGone(Exception):
     """A file the manifest listed is not there: the manifest was replaced after it was read."""
 
 
-def connect(idx: Path) -> Any:
-    """An in-memory DuckDB connection that can reach only the index directory `idx` (no database file is made)."""
+def connect(idx: Path, threads: int | None = None) -> Any:
+    """An in-memory DuckDB connection that can reach only the index directory `idx` (no database file is made).
+    `threads` limits the threads it uses (each keeps its own buffers)."""
     import duckdb
 
     con = duckdb.connect(":memory:", config={"autoinstall_known_extensions": False, "autoload_known_extensions": False})
     try:
+        if threads is not None:
+            con.execute("SET threads = ?", [threads])
         con.execute("SET allowed_directories = ?", [[str(idx.resolve())]])
         con.execute("SET enable_external_access = false")
     except BaseException:
@@ -465,14 +472,14 @@ def load_tail_rows(con: Any, files: list[str], valid_seq: int) -> None:
         con.execute("CREATE TABLE tail_rows(" + ", ".join(f'"{c}" {column_type(c)}' for c in ("t", *COLUMNS)) + ")")
 
 
-def _open_once(model_dir: Path, strict: bool) -> IndexReader:
+def _open_once(model_dir: Path, strict: bool, threads: int | None = None) -> IndexReader:
     m = read_manifest(model_dir)
     segments, tails = manifest_paths(model_dir, m)
     if strict and not all(p.exists() for p in (*segments, *tails)):
         raise _FileGone
     scan = scan_tails(tails)
     report = _health(model_dir, m, scan)
-    con = connect(index_dir(model_dir))
+    con = connect(index_dir(model_dir), threads)
     try:
         load_tail_rows(con, [str(p.resolve()) for p in tails if not strict or p.exists()], scan.valid_seq)
         if segments:
@@ -492,7 +499,7 @@ def _open_once(model_dir: Path, strict: bool) -> IndexReader:
     return IndexReader(con, m, report)
 
 
-def open_reader(model_dir: str | Path) -> IndexReader:
+def open_reader(model_dir: str | Path, threads: int | None = None) -> IndexReader:
     """Open the index for reading, whether or not it is current (`reader.report` says). Every manifest entry is
     checked before any file is opened. Raises IndexNotBuilt, or ManifestError for a manifest that is not usable.
 
@@ -502,14 +509,15 @@ def open_reader(model_dir: str | Path) -> IndexReader:
 
     model_dir = Path(model_dir)
     try:
-        return _open_once(model_dir, strict=True)
+        return _open_once(model_dir, strict=True, threads=threads)
     except (_FileGone, duckdb.IOException):
-        return _open_once(model_dir, strict=False)
+        return _open_once(model_dir, strict=False, threads=threads)
 
 
 # == the builder ===============================================================
 Key = calc.Key
 _CLEARED = object()
+_NONE: frozenset[Any] = frozenset()
 _DEFINITION_KIND = {"dimension": "dimension", "coords": "dimension", "item": "item", "check": "check"}
 
 
@@ -641,7 +649,7 @@ class _State:
             for k in level:
                 reached.update(self.b.readers.get(k, ()))
             if base is not None and level:
-                reached |= base.readers(level)
+                reached |= self.b.base_readers(level)
             todo = [d for d in reached if d not in seen]
         cur = self.b.cur
         wanted = set(changed)
@@ -649,7 +657,7 @@ class _State:
         valid_runs = cur.run_keys()
         runs = {r for k in seen for r in self.b.run_readers.get(k, ()) if r in valid_runs}
         if base is not None and seen:
-            runs |= {r for r in base.run_readers(list(seen)) if r in valid_runs}
+            runs |= {r for r in self.b.base_run_readers(list(seen)) if r in valid_runs}
         return dirty, [(cid, dict(json.loads(rk))) for cid, rk in sorted(runs)]
 
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
@@ -673,6 +681,8 @@ class Persisted(Protocol):
     def failing_runs(self) -> list[tuple[str, str]]: ...
     def readers(self, keys: Collection[Key]) -> set[Key]: ...
     def run_readers(self, keys: Collection[Key]) -> set[tuple[str, str]]: ...
+    def readers_by(self, keys: Collection[Key]) -> dict[Key, set[Key]]: ...
+    def run_readers_by(self, keys: Collection[Key]) -> dict[Key, set[tuple[str, str]]]: ...
 
 
 class IndexBuilder:
@@ -691,6 +701,9 @@ class IndexBuilder:
 
     def __init__(self, sink: Callable[[list[dict[str, Any]], int, str, str], None], base: Persisted | None = None):
         self.sink, self.base = sink, base
+        # A builder that streams (see `build_index`): after each block is written it calls `rebase()` for a `Persisted`
+        # over the index as it now is, and forgets what it held in memory, which `base` now answers.
+        self.rebase: Callable[[], Persisted] | None = None
         self.block_commits, self.block_rows = BLOCK_COMMITS, BLOCK_ROWS
         self.rows: list[dict[str, Any]] = []
         self.offset = 0
@@ -704,6 +717,7 @@ class IndexBuilder:
         self.heads: dict[str, str] = {}
         self.pending: list[Change] = []
         self._block_commits = 0
+        self._unbased_commits = self._unbased_rows = 0   # written since `base` last was opened (a streaming build)
         # the commits
         self.parent: dict[str, str] = {}
         self.depth: dict[str, int] = {ROOT: 0}
@@ -719,10 +733,29 @@ class IndexBuilder:
         self.runs = _Versioned(base.runs if base else None)         # (check id, run key) -> (passed, why, cells text)
         self.readers: dict[Key, set[Key]] = {}                   # source -> cells that ever read it (a superset is safe)
         self.run_readers: dict[Key, set[tuple[str, str]]] = {}
+        self._base_readers: dict[Key, Collection[Key]] = {}   # what `base` says, for the lineage it is at (asked once each)
+        self._base_run_readers: dict[Key, Collection[tuple[str, str]]] = {}
         self.state = _State(self)
         if base is not None:
             self.parent.update(base.parents)
             self.depth.update(base.depths)
+
+    def base_readers(self, keys: Collection[Key]) -> set[Key]:
+        """`base.readers(keys)`, each key asked of `base` once while its lineage stays the same."""
+        assert self.base is not None
+        miss = [k for k in keys if k not in self._base_readers]
+        if miss:
+            got = self.base.readers_by(miss)
+            self._base_readers.update((k, got.get(k, _NONE)) for k in miss)
+        return set().union(*(self._base_readers[k] for k in keys))
+
+    def base_run_readers(self, keys: Collection[Key]) -> set[tuple[str, str]]:
+        assert self.base is not None
+        miss = [k for k in keys if k not in self._base_run_readers]
+        if miss:
+            got = self.base.run_readers_by(miss)
+            self._base_run_readers.update((k, got.get(k, _NONE)) for k in miss)
+        return set().union(*(self._base_run_readers[k] for k in keys))
 
     def resume(self, offset: int, last_id: str, last_commit: str, counts: dict[str, int], last: dict[str, str],
                heads: dict[str, str]) -> None:
@@ -733,11 +766,15 @@ class IndexBuilder:
         self.last, self.heads = dict(last), dict(heads)
 
     # -- records ---------------------------------------------------------------
-    def feed(self, records: Iterable[Any], start: int) -> None:
-        """Process `records`, which begin at log offset `start`."""
-        records = list(records)
+    def feed(self, records: Iterable[Any], start: int, *, consume: bool = False) -> None:
+        """Process `records`, which begin at log offset `start`. With `consume`, `records` is a list that is emptied as
+        it goes (each record is let go of once processed), so a big piece of the log is not held while it is calculated."""
+        if not consume:
+            records = list(records)
         self.offset = start + (len(_line({"kind": "header", "format": LOG_FORMAT})) if start == 0 and records else 0)
-        for r in records:
+        for i, r in enumerate(records):
+            if consume:
+                records[i] = None   # type: ignore[index]
             self.offset += len(_line(_data(r)))
             self.last_id = r.id
             if isinstance(r, Change):
@@ -770,7 +807,30 @@ class IndexBuilder:
             raise IndexBuildError("a block can't end inside a commit")
         if self.rows or self._block_commits:
             self.sink(self.rows, self.offset, self.last_commit, self.last_id)
+            self._unbased_commits += self._block_commits
+            self._unbased_rows += len(self.rows)
             self.rows, self._block_commits = [], 0
+            if self.rebase is not None and (self._unbased_commits >= BUILD_REBASE_COMMITS
+                                            or self._unbased_rows >= self.block_rows):
+                self._rebase()
+
+    def _rebase(self) -> None:
+        """Everything written so far is on disk: drop the versions, readers and definition ops held in memory (before
+        `rebase()` does its work, so the two are not held together), then take the `Persisted` it returns as `base`
+        and position again from it before the next commit."""
+        for v in (self.entered, self.calc, self.runs):
+            v.d.clear()
+            v.fetch = None
+            v.reset()
+        self.readers.clear()
+        self.run_readers.clear()
+        self._base_readers.clear()
+        self._base_run_readers.clear()
+        self.def_ops.clear()
+        self.cursor = "\0"   # not a commit: the next one positions from `base`
+        self._unbased_commits = self._unbased_rows = 0
+        self.base = base = self.rebase()   # type: ignore[misc]
+        self.entered.fetch, self.calc.fetch, self.runs.fetch = base.entered, base.calc, base.runs
 
     @staticmethod
     def _chain(record: Any, previous: str) -> None:
@@ -824,6 +884,8 @@ class IndexBuilder:
             base.set_lineage(top)
             for v in (self.entered, self.calc, self.runs):
                 v.reset()
+            self._base_readers.clear()
+            self._base_run_readers.clear()
             self.cur = _Def.build(self._formulas, *base.definition())
         else:
             self.cur = _Def(self._formulas)
@@ -1062,49 +1124,123 @@ def _next_tail(idx: Path, listed: Iterable[str]) -> int:
     return max(numbers, default=0) + 1
 
 
+def _feed_log(builder: IndexBuilder, log: LogFile, start: int) -> int:
+    """Feed the log from byte `start` to the end of its settled records, a bounded piece at a time (never inside a
+    commit). Returns the offset reached."""
+    offset = start
+    while True:
+        records, end = log.read_from(offset, BUILD_CHUNK_BYTES)
+        if records:
+            builder.feed(records, offset, consume=True)
+        if end == offset:
+            return offset
+        offset = end
+
+
+class _Staging:
+    """A build's index while it is made: a model directory of its own inside the index directory (`<idx>/.build-XXXX`,
+    with its own `index/`, lock and manifest), so the old index keeps answering until the new one is moved in whole.
+    Blocks go to its tail, `compact.maybe_compact` seals and merges it as it grows, and the builder reads earlier state
+    back from it through `PersistedState`."""
+
+    def __init__(self, idx: Path, config: dict[str, int], timeout: float):
+        self.dir = Path(tempfile.mkdtemp(prefix=".build-", dir=idx))
+        self.timeout, self.seq = timeout, 0
+        self.reader: Any = None
+        prepare(self.dir)
+        name = "tail-000001.ndjson"
+        TailWriter(index_dir(self.dir) / name).close()
+        # No merging while building: a merge sorts every segment at once, which would be a build's one unbounded step.
+        # Sealing keeps the tail small; the segments are merged by the first compaction after the build.
+        write_manifest(self.dir, Manifest(0, "", 0, [], [name], {}, ROOT, ROOT, ROOT, 0,
+                                          {**config, "merge_after_segments": 2 ** 31}))
+
+    def close_reader(self) -> None:
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+
+    def sink(self, rows: list[dict[str, Any]], offset: int, last: str, last_id: str) -> None:
+        tail = index_dir(self.dir) / read_manifest(self.dir).tails[-1]
+        with TailWriter(tail, self.seq) as w:
+            w.append_block(rows, offset, last, last_id)
+            self.seq = w.seq
+
+    def open(self) -> Any:
+        """Seal and compact the staging tail if it has grown, and open it for the next commits."""
+        from . import compact
+        from .persisted import PersistedState
+
+        self.close_reader()
+        compact.maybe_compact(self.dir, timeout=self.timeout, grace=0.0)
+        self.reader = open_reader(self.dir, threads=1)   # (its health, against a log that isn't here, is not asked)
+        return PersistedState(self.reader)
+
+    def publish(self, idx: Path, old: Manifest | None) -> tuple[list[str], list[str]]:
+        """Move the files the staging manifest lists into the index directory under names no listed file has.
+        Returns (segments, tails), in order. Call it with the writer lock held."""
+        m = read_manifest(self.dir)
+        src = index_dir(self.dir)
+        tails, segments = [], []
+        n = _next_tail(idx, old.tails if old else ())
+        for t in m.tails:
+            tails.append(f"tail-{n:06d}.ndjson")
+            os.replace(src / t, idx / tails[-1])
+            n += 1
+        seg_dir = idx / SEGMENTS_DIR
+        names = [*(old.segments if old else ()), *(p.name for p in seg_dir.iterdir())]
+        n = max((int(x[4:10]) for x in names if _SEGMENT.match(x)), default=0) + 1
+        for g in m.segments:
+            segments.append(f"seg-{n:06d}.parquet")
+            os.replace(src / SEGMENTS_DIR / g, seg_dir / segments[-1])
+            n += 1
+        return segments, tails
+
+    def discard(self) -> None:
+        self.close_reader()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
 def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, timeout: float = DEFAULT_TIMEOUT) -> Manifest:
     """Build the model's index from its log, replacing the one that is there.
 
-    The log is read and calculated without the lock, written as a new tail that no manifest lists yet. Then the writer
-    lock (`<model dir>/lock`) is taken to read whatever was appended meanwhile, write the manifest and remove what the
-    new manifest does not list. Raises LogError for a log that does not verify and IndexBuildError for one that does
-    not replay."""
+    The log is read once, a bounded piece at a time, and calculated commit by commit without the lock. A block is
+    written for every `BLOCK_COMMITS` commits to a staging index (its tail is compacted as it grows, with the thresholds
+    of `config`), and the commits after it read earlier state back from there, so memory is a block's and a commit's,
+    not the log's or the model's. Then the writer lock (`<model dir>/lock`) is taken to read whatever was appended
+    meanwhile, move the staged files in, write the manifest and remove what the new manifest does not list. Raises
+    LogError for a log that does not verify and IndexBuildError for one that does not replay."""
     model_dir = Path(model_dir)
     idx = prepare(model_dir)
     try:
         old = read_manifest(model_dir)
     except (IndexNotBuilt, ManifestError):
         old = None   # no index, or one that can't be trusted to say what it lists: only index-shaped files are removed
-    number = _next_tail(idx, old.tails if old else ())
-    name = f"tail-{number:06d}.ndjson"
-    (idx / name).unlink(missing_ok=True)
+    config = {**DEFAULT_CONFIG, **(config or (old.config if old else {}))}
     log = LogFile(model_dir / "log.ndjson", model_dir / "lock", timeout)
-    published = False
+    stage = _Staging(idx, config, timeout)
     try:
-        with TailWriter(idx / name) as tail:
-            builder = IndexBuilder(lambda rows, offset, last, last_id: tail.append_block(rows, offset, last, last_id))
-            records, end = log.read_from(0)
-            builder.feed(records, 0)
-            with log.lock():   # what a writer appended while we calculated is calculated now, then the index is published
-                more, end2 = log.read_from(end)
-                builder.feed(more, end)
-                builder.flush()
-                if builder.last_id and builder.offset != end2:
-                    raise IndexBuildError(f"the log ends at {end2} but its records add up to {builder.offset}")
-                # a log with no records (just its header) has no block and no marker to say where it ends: the
-                # index covers nothing, offset 0, and is Current while the log has no records past that
-                manifest = Manifest(end2 if builder.last_id else 0, builder.last_commit, tail.seq, [], [name],
-                                    {k: v for k, v in builder.heads.items() if v != ROOT}, builder.last["change"],
-                                    builder.last["ref"], builder.last["review"], builder.commit_count,
-                                    {**DEFAULT_CONFIG, **(config or (old.config if old else {}))},
-                                    last_id=builder.last_id)
-                write_manifest(model_dir, manifest)
-                published = True
-                delete_unlisted(model_dir, manifest)
-    except BaseException:
-        if not published:
-            (idx / name).unlink(missing_ok=True)   # no manifest lists it, so nothing reads it
-        raise
+        builder = IndexBuilder(stage.sink)
+        builder.rebase = stage.open
+        end = _feed_log(builder, log, 0)
+        with log.lock():   # what a writer appended while we calculated is calculated now, then the index is published
+            end2 = _feed_log(builder, log, end)
+            builder.rebase = None   # nothing follows: the last block is written and left as the tail
+            builder.flush()
+            if builder.last_id and builder.offset != end2:
+                raise IndexBuildError(f"the log ends at {end2} but its records add up to {builder.offset}")
+            stage.close_reader()
+            segments, tails = stage.publish(idx, old)
+            # a log with no records (just its header) has no block and no marker to say where it ends: the
+            # index covers nothing, offset 0, and is Current while the log has no records past that
+            manifest = Manifest(end2 if builder.last_id else 0, builder.last_commit, stage.seq, segments, tails,
+                                {k: v for k, v in builder.heads.items() if v != ROOT}, builder.last["change"],
+                                builder.last["ref"], builder.last["review"], builder.commit_count, config,
+                                last_id=builder.last_id)
+            write_manifest(model_dir, manifest)
+            delete_unlisted(model_dir, manifest)
+    finally:
+        stage.discard()
     return manifest
 
 
