@@ -156,13 +156,14 @@ class Manifest:
     format: str = FORMAT
     engine: int = field(default_factory=lambda: ENGINE)
     log_format: str = LOG_FORMAT
+    last_id: str = ""               # the last log record the index covered when this was written (compaction sets it)
 
     def to_data(self) -> dict[str, Any]:
         return {"format": self.format, "engine": self.engine, "log_format": self.log_format, "offset": self.offset,
                 "last_commit": self.last_commit, "last_seq": self.last_seq, "segments": self.segments,
                 "tails": self.tails, "branches": self.branches, "last_change": self.last_change,
                 "last_ref": self.last_ref, "last_review": self.last_review, "commits": self.commits,
-                "config": self.config}
+                "config": self.config, "last_id": self.last_id}
 
     @classmethod
     def from_data(cls, data: Any, where: str = "manifest") -> Manifest:
@@ -174,7 +175,7 @@ class Manifest:
             m = cls(int(data["offset"]), str(data["last_commit"]), int(data["last_seq"]), list(data["segments"]),
                     list(data["tails"]), dict(data["branches"]), str(data["last_change"]), str(data["last_ref"]),
                     str(data["last_review"]), int(data["commits"]), dict(data["config"]),
-                    engine=int(data["engine"]), log_format=str(data["log_format"]))
+                    engine=int(data["engine"]), log_format=str(data["log_format"]), last_id=str(data.get("last_id", "")))
         except (KeyError, TypeError, ValueError) as e:
             raise ManifestError(f"{where}: damaged ({type(e).__name__}: {e})") from None
         validate_names(m)
@@ -374,7 +375,12 @@ def _health(model_dir: Path, m: Manifest, scan: TailScan) -> HealthReport:
     """Where the index stands against the log, from its manifest and the tail scan."""
     marker = scan.marker
     covered, last, last_id = (marker["offset"], marker["last"], marker["last_id"]) if marker else (0, "", None)
-    base = {"covered": covered, "last_commit": last, "valid_seq": scan.valid_seq}
+    valid_seq = scan.valid_seq
+    if marker is None and not scan.damaged and m.last_seq > 0:
+        # a compaction sealed everything into segments and the new tail has no block yet: the manifest says where it ends
+        covered, last, last_id, valid_seq = m.offset, m.last_commit, m.last_id or None, m.last_seq
+        marker = {"from_manifest": True}   # a baseline to check the log against, like a marker
+    base = {"covered": covered, "last_commit": last, "valid_seq": valid_seq}
     if m.engine != ENGINE:
         return HealthReport(Health.Stale, f"the index was made by engine {m.engine}, this is engine {ENGINE}: rebuild it", **base)
     path = model_dir / "log.ndjson"
@@ -430,29 +436,45 @@ def _column_list(columns: Iterable[str]) -> str:
     return ", ".join(f'"{c}"' for c in columns)   # identifiers fixed in this module, never from a caller
 
 
-def open_reader(model_dir: str | Path) -> IndexReader:
-    """Open the index for reading, whether or not it is current (`reader.report` says). Every manifest entry is
-    checked before any file is opened. Raises IndexNotBuilt, or ManifestError for a manifest that is not usable."""
+class _FileGone(Exception):
+    """A file the manifest listed is not there: the manifest was replaced after it was read."""
+
+
+def connect(idx: Path) -> Any:
+    """An in-memory DuckDB connection that can reach only the index directory `idx` (no database file is made)."""
     import duckdb
 
-    model_dir = Path(model_dir)
-    m = read_manifest(model_dir)
-    segments, tails = manifest_paths(model_dir, m)
-    scan = scan_tails(tails)
-    report = _health(model_dir, m, scan)
-    idx = index_dir(model_dir).resolve()
     con = duckdb.connect(":memory:", config={"autoinstall_known_extensions": False, "autoload_known_extensions": False})
     try:
-        con.execute("SET allowed_directories = ?", [[str(idx)]])
+        con.execute("SET allowed_directories = ?", [[str(idx.resolve())]])
         con.execute("SET enable_external_access = false")
-        have = [str(p.resolve()) for p in tails if p.exists()]
-        spec = ", ".join(f"'{c}': '{column_type(c)}'" for c in ("b", "t", *COLUMNS))
-        if have:   # ignore_errors: a line cut short by a crash is not JSON, and is in no block that holds
-            con.execute(f"CREATE TABLE tail_rows AS SELECT {_column_list(('t', *COLUMNS))} FROM read_json(?, "
-                        f"format = 'newline_delimited', ignore_errors = true, columns = {{{spec}}}) "
-                        "WHERE t <> 'marker' AND b <= ?", [have, scan.valid_seq])
-        else:
-            con.execute("CREATE TABLE tail_rows(" + ", ".join(f'"{c}" {column_type(c)}' for c in ("t", *COLUMNS)) + ")")
+    except BaseException:
+        con.close()
+        raise
+    return con
+
+
+def load_tail_rows(con: Any, files: list[str], valid_seq: int) -> None:
+    """Make the table `tail_rows` of the rows of blocks 1..`valid_seq` in the tail `files` (absolute paths)."""
+    spec = ", ".join(f"'{c}': '{column_type(c)}'" for c in ("b", "t", *COLUMNS))
+    if files:   # ignore_errors: a line cut short by a crash is not JSON, and is in no block that holds
+        con.execute(f"CREATE TABLE tail_rows AS SELECT {_column_list(('t', *COLUMNS))} FROM read_json(?, "
+                    f"format = 'newline_delimited', ignore_errors = true, columns = {{{spec}}}) "
+                    "WHERE t <> 'marker' AND b <= ?", [files, valid_seq])
+    else:
+        con.execute("CREATE TABLE tail_rows(" + ", ".join(f'"{c}" {column_type(c)}' for c in ("t", *COLUMNS)) + ")")
+
+
+def _open_once(model_dir: Path, strict: bool) -> IndexReader:
+    m = read_manifest(model_dir)
+    segments, tails = manifest_paths(model_dir, m)
+    if strict and not all(p.exists() for p in (*segments, *tails)):
+        raise _FileGone
+    scan = scan_tails(tails)
+    report = _health(model_dir, m, scan)
+    con = connect(index_dir(model_dir))
+    try:
+        load_tail_rows(con, [str(p.resolve()) for p in tails if not strict or p.exists()], scan.valid_seq)
         if segments:
             con.read_parquet([str(p.resolve()) for p in segments], union_by_name=True).create_view("segment_rows")
             con.execute(f"CREATE VIEW rows_all AS SELECT {_column_list(('t', *COLUMNS))} FROM segment_rows "
@@ -462,10 +484,27 @@ def open_reader(model_dir: str | Path) -> IndexReader:
         for table, cols in TABLES.items():   # table names and columns are fixed in this module
             con.execute(f'CREATE VIEW "{table}" AS SELECT {_column_list(cols)} FROM rows_all WHERE t = \'{table}\'')
         con.execute("SET lock_configuration = true")
+        if strict and not all(p.exists() for p in (*segments, *tails)):   # files are only removed: all were there
+            raise _FileGone
     except BaseException:
         con.close()
         raise
     return IndexReader(con, m, report)
+
+
+def open_reader(model_dir: str | Path) -> IndexReader:
+    """Open the index for reading, whether or not it is current (`reader.report` says). Every manifest entry is
+    checked before any file is opened. Raises IndexNotBuilt, or ManifestError for a manifest that is not usable.
+
+    Compaction replaces files and unlists the old ones. A reader that finds a listed file gone has read a manifest
+    that was replaced meanwhile, so it reads the manifest again and retries once."""
+    import duckdb
+
+    model_dir = Path(model_dir)
+    try:
+        return _open_once(model_dir, strict=True)
+    except (_FileGone, duckdb.IOException):
+        return _open_once(model_dir, strict=False)
 
 
 # == the builder ===============================================================
@@ -941,7 +980,8 @@ def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, 
                 manifest = Manifest(end2, builder.last_commit, tail.seq, [], [name],
                                     {k: v for k, v in builder.heads.items() if v != ROOT}, builder.last["change"],
                                     builder.last["ref"], builder.last["review"], builder.commit_count,
-                                    {**DEFAULT_CONFIG, **(config or (old.config if old else {}))})
+                                    {**DEFAULT_CONFIG, **(config or (old.config if old else {}))},
+                                    last_id=builder.last_id)
                 write_manifest(model_dir, manifest)
                 published = True
                 delete_unlisted(model_dir, manifest)
@@ -955,6 +995,6 @@ def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, 
 __all__ = [
     "COLUMNS", "DEFAULT_CONFIG", "ENGINE", "FORMAT", "TABLES", "Health", "HealthReport", "IndexBehind", "IndexBuildError",
     "IndexBuilder", "IndexNotBuilt", "IndexProblem", "IndexReader", "IndexStale", "Manifest", "ManifestError",
-    "TailScan", "TailWriter", "build_index", "check_health", "delete_unlisted", "index_dir",
+    "TailScan", "TailWriter", "build_index", "check_health", "connect", "delete_unlisted", "index_dir", "load_tail_rows",
     "manifest_paths", "open_reader", "prepare", "read_manifest", "scan_tails", "validate_names", "write_manifest",
 ]
