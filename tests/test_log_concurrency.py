@@ -221,3 +221,22 @@ def test_a_reader_opening_while_a_commit_is_being_written_does_not_cut_it(tmp_pa
     assert not errors and sizes == sorted(sizes)           # the file only ever grew: nothing was cut
     repo = tm.Repo.open(tmp_path, "x")
     assert len(repo.log()) == 2 and repo._log.changes_in(commit.id)[-1].id == changes[-1].id
+
+
+def test_a_repo_and_a_store_writer_take_the_same_lock(tmp_path):
+    """`Repo.open` and the store lock one file in the directory, so a repo writer and a store writer exclude each other."""
+    first_repo(tmp_path)
+    repo = tm.Repo.open(tmp_path, "dana")
+    repo.model.set_value("qty", {"term": "T2"}, 7, SRC)
+    finished = threading.Event()
+
+    def write():
+        repo.commit("waits for the store's lock")
+        finished.set()
+
+    with WriterLock(tmp_path / "lock"):            # what a store writer holds while it appends
+        t = threading.Thread(target=write)
+        t.start()
+        assert not finished.wait(0.3)               # the repo writer is waiting, not interleaving
+    t.join(10)
+    assert finished.is_set() and len(tm.Repo.open(tmp_path, "x").log()) == 2

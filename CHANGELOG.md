@@ -7,8 +7,8 @@
   backend can share it. One behavior changed: a cell formula that the guarded compiler refuses is stored as that
   cell's error, and the cells that read it as errors, instead of aborting the whole write.
 
-- **Two processes can write one log:** appending to a repo's log now takes a lock, a file named `log.ndjson.lock`
-  next to it, so writers in different processes (or threads) no longer interleave their records. Before, the size
+- **Two processes can write one log:** appending to a repo's log now takes a lock, a file named `lock` in the repo's
+  directory, so writers in different processes (or threads) no longer interleave their records. Before, the size
   check and the append were two steps with nothing between them. A writer that cannot get the lock within ten
   seconds raises `tm.StoreBusy`; a lock held by a process that dies is released by the system. `LogFile.read_from(offset)`
   returns only the records added after a byte offset, leaving a half-written last line, or changes whose commit is

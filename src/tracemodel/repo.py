@@ -171,7 +171,7 @@ class Repo:
         whose changes someone else must accept (an agent): see tracemodel.review."""
         path = Path(path)
         path.mkdir(parents=True, exist_ok=True)
-        file = LogFile(path / "log.ndjson")
+        file = LogFile(path / "log.ndjson", lock_path=path / "lock")   # the lock a store takes on this directory too
         return cls(Log(file.read(strict=strict)), file, author, branch, clock, self_approve)
 
     @classmethod

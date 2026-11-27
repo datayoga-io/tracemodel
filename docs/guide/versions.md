@@ -141,7 +141,7 @@ Records are only appended, and each is named by a hash of its contents and of th
 so an edit to anything already written is caught when the log is read. A change is named after the
 change before it, so the last change's name covers every change in its commit, and a commit is one
 small record however many changes it holds. A model is a cache of the log, built by replaying it.
-Appending takes a lock, a file named `log.ndjson.lock` next to the log, so two processes writing the same
+Appending takes a lock, a file named `lock` in the repo's directory, so two processes writing the same
 directory never interleave their records; the system drops the lock if the process holding it dies. A writer that
 finds the log has grown since it opened it is refused at commit and told to open the repo again, and one that cannot
 get the lock within ten seconds gets `tm.StoreBusy`. The lock uses `flock`, so for now it works on POSIX systems and
