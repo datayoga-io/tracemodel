@@ -17,15 +17,16 @@ Memory of `verify` (what it is bounded by):
     temporary build directory, so a join or sort larger than that spills to disk;
   * Python holds eight bytes per commit (the parent of each, to walk a head's ancestry) and at most `examples`
     divergences. So it scales with the number of commits and the configured examples, not with the number of cells.
-The temporary directory (`<model>/.verify-XXXX`: the symlinked log, the fresh index and the spill) is removed when verify
-returns or fails. It is on the model's disk and holds about the size of the index.
+The temporary directory (`<model>/.verify-XXXX`: the symlinked log, the fresh index and the spill; owner only, and it holds
+a lock its run keeps) is removed when verify returns or fails, and by the next open of the model if the process was killed. It is on the model's disk and holds about the size of the index.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import shutil
-import tempfile
 import time
 from array import array
 from collections.abc import Iterable, Iterator, Mapping
@@ -34,17 +35,18 @@ from pathlib import Path
 from typing import Any
 
 from ..errors import DefinitionError, TraceModelError
+from ..lockfile import make_live_dir
 from ..log import FORMAT as LOG_FORMAT
 from ..log import ROOT, Change, Commit, LogError, _parse, _record, chain_id
-from . import UnknownModel
+from . import UnknownModel, load
 from . import index as ix
-from .log_store import LogStore, model_dir
+from .events import emit
+from .log_store import LogStore, log_path, model_dir
 
 __all__ = ["Problem", "RebuildResult", "VerifyReport", "convert", "rebuild", "verify", "verify_dir"]
 
 DEFAULT_EXAMPLES = 10
 DEFAULT_MEMORY_MB = 256
-LEFTOVER_AGE = 3600.0   # seconds a `.verify-*` or `.build-*` directory is left alone: a run in progress may own it
 RETRIES = 3             # tries when a compaction replaces files while the stored index is read
 
 
@@ -351,10 +353,10 @@ def verify_dir(model_dir: str | Path, *, examples: int = DEFAULT_EXAMPLES, memor
     model_dir = Path(model_dir)
     report = VerifyReport()
     started = time.time()
-    log_path = model_dir / "log.ndjson"
-    if not log_path.is_file():
+    log = log_path(model_dir)
+    if not log.is_file():
         raise UnknownModel(model_dir.name)
-    log_ok = _scan_log(log_path, report)
+    log_ok = _scan_log(log, report)
     health = ix.check_health(model_dir) if _has_manifest(model_dir) else None
     if health is None:
         report.health = "NotIndexed"
@@ -367,6 +369,13 @@ def verify_dir(model_dir: str | Path, *, examples: int = DEFAULT_EXAMPLES, memor
     if log_ok and health is not None and health.state is not ix.Health.Stale:
         _values(model_dir, report, examples, memory_mb)
     report.seconds = time.time() - started
+    name = model_dir.name
+    emit(logging.INFO, "verify", name, f"{name}: verify {'ok' if report.ok else 'found problems'}: {report.records} records, "
+         f"{report.commits} commits, {len(report.problems)} problems, {report.seconds:.3f}s", ok=report.ok,
+         records=report.records, commits=report.commits, problems=len(report.problems), seconds=round(report.seconds, 4))
+    for problem in report.problems:   # what each says may name rows; only its kind and count are logged
+        emit(logging.WARNING, "verify_problem", name, f"{name}: verify found a {problem.kind} problem", kind=problem.kind,
+             count=problem.count)
     return report
 
 
@@ -383,13 +392,13 @@ def _has_manifest(model_dir: Path) -> bool:
 def _values(model_dir: Path, report: VerifyReport, examples: int, memory_mb: int) -> None:
     import duckdb
 
-    tmp = Path(tempfile.mkdtemp(prefix=".verify-", dir=model_dir))
+    tmp, alive = make_live_dir(".verify-", model_dir)
     try:
         fresh = tmp / "fresh"
-        fresh.mkdir()
+        fresh.mkdir(mode=0o700)
         (fresh / "log.ndjson").symlink_to((model_dir / "log.ndjson").resolve())
         spill = tmp / "spill"
-        spill.mkdir()
+        spill.mkdir(mode=0o700)
         try:
             ix.build_index(fresh)
         except (LogError, ix.IndexProblem) as e:
@@ -408,6 +417,7 @@ def _values(model_dir: Path, report: VerifyReport, examples: int, memory_mb: int
                 if attempt == RETRIES - 1:
                     raise
     finally:
+        os.close(alive)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -419,7 +429,7 @@ def verify(root: str | Path, name: str, *, examples: int = DEFAULT_EXAMPLES,
 
 def _model(root: str | Path, name: str) -> Path:
     path = model_dir(root, name)
-    if not (path / "log.ndjson").is_file():
+    if not log_path(path).is_file():
         raise UnknownModel(f"{name} (no model of that name under {root})")
     return path
 
@@ -432,28 +442,20 @@ class RebuildResult:
     removed: list[str]
 
 
-def _sweep(model_dir: Path) -> list[str]:
-    """Remove what a killed rebuild or verify left that no run could still own (older than an hour)."""
-    now, gone = time.time(), []
-    for folder, prefix in ((ix.index_dir(model_dir), ".build-"), (model_dir, ".verify-")):
-        if not folder.is_dir():
-            continue
-        for p in folder.iterdir():
-            if p.name.startswith(prefix) and p.is_dir() and not p.is_symlink() and now - p.stat().st_mtime > LEFTOVER_AGE:
-                shutil.rmtree(p, ignore_errors=True)
-                gone.append(p.name)
-    return gone
-
-
 def rebuild_dir(model_dir: str | Path, *, timeout: float | None = None) -> RebuildResult:
     model_dir = Path(model_dir)
-    if not (model_dir / "log.ndjson").is_file():
+    if not log_path(model_dir).is_file():
         raise UnknownModel(model_dir.name)
     kwargs = {} if timeout is None else {"timeout": timeout}
+    started = time.monotonic()
     before = _listed(model_dir)
     manifest = ix.build_index(model_dir, **kwargs)
     now = _listed(model_dir)
-    removed = sorted(before - now) + _sweep(model_dir)
+    removed = sorted(before - now) + load.sweep(model_dir)   # and what a run that was killed left, whoever it was
+    seconds = time.monotonic() - started
+    emit(logging.INFO, "rebuild", model_dir.name, f"{model_dir.name}: rebuilt the index: {manifest.commits} commits, covers "
+         f"the log to byte {manifest.offset}, {len(removed)} files removed, {seconds:.3f}s", commits=manifest.commits,
+         offset=manifest.offset, removed=len(removed), seconds=round(seconds, 4))
     return RebuildResult(manifest.commits, manifest.offset, removed)
 
 
@@ -500,6 +502,7 @@ def convert(root: str | Path, name: str, definition: str | Path | Mapping[str, A
     must be empty (a model that already has a definition is refused, and nothing is written), the rows are checked as
     `set_value` checks them, and a row or definition that does not apply writes nothing. Memory is a chunk's however many
     rows there are. `message` defaults to "Load <name>"."""
+    model_dir(root, name)   # a name the store will not use is refused before any file is read
     if isinstance(definition, str | Path):
         try:
             data = json.loads(Path(definition).read_text(encoding="utf-8"))

@@ -27,7 +27,9 @@ cell, so there is nothing to calculate outside the lock and the whole of it happ
 from __future__ import annotations
 
 import json
+import logging
 import os
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -59,6 +61,7 @@ from ..repo import CommitInfo, Conflict, Conflicted
 from ..values import NIL
 from . import compact
 from . import index as ix
+from .events import emit
 from .persisted import PersistedState, Tips, read_tips
 
 DEFAULT_RETRIES = 5     # races between a writer's last read of the head and its lock that are retried on their own
@@ -341,6 +344,7 @@ class Writer:
         if not ops:
             raise LogError("nothing to commit")
         at = self.clock()
+        started = time.monotonic()
         races = repairs = 0
         while True:
             try:
@@ -361,12 +365,22 @@ class Writer:
                         raise ix.IndexBehind("the index kept falling behind the log while it was repaired") from None
                 continue
             break
-        try:   # the commit is written; compaction is housekeeping
+        seconds = time.monotonic() - started
+        emit(logging.INFO, "commit", self.dir.name, f"{self.dir.name}: commit {commit.id[:12]} on {branch}, {len(ops)} changes, "
+             f"{races + repairs} retries, {seconds:.3f}s", branch=branch, commit=commit.id[:12], changes=len(ops),
+             retries=races + repairs, seconds=round(seconds, 4))
+        self._compact_after("commit")
+        return CommitInfo(commit.id, commit.parent, commit.author, commit.at, commit.message, tuple(ops))
+
+    def _compact_after(self, what: str) -> None:
+        """Compact if the tail is over its limits. The write is done, so a failure is a warning and a record, not an error."""
+        try:
             compact.maybe_compact(self.dir, timeout=self.timeout)
         except Exception as e:   # noqa: BLE001
             import warnings
-            warnings.warn(f"compaction after a commit failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
-        return CommitInfo(commit.id, commit.parent, commit.author, commit.at, commit.message, tuple(ops))
+            warnings.warn(f"compaction after a {what} failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=3)
+            emit(logging.WARNING, "compact_failed", self.dir.name,
+                 f"{self.dir.name}: compaction after a {what} failed: {type(e).__name__}", error=type(e).__name__)
 
     def _plan(self, ops: list[Op], message: str, author: str, branch: str, base: str | None,
               info: dict[str, Any] | None, at: str, also: tuple[tuple[str, str], ...] = ()) -> _Plan:
@@ -464,6 +478,7 @@ class Writer:
         now. It may raise to refuse, and nothing is written. Each ref move's `expected` is then checked against the
         heads as the records before it leave them (`StaleRef`): what `Repo._append` checks. Returns the records."""
         repairs = 0
+        started = time.monotonic()
         while True:
             try:
                 self._repair_if_behind()
@@ -474,11 +489,10 @@ class Writer:
                     raise ix.IndexBehind("the index kept falling behind the log while it was repaired") from None
                 continue
             break
-        try:   # the records are written; compaction is housekeeping
-            compact.maybe_compact(self.dir, timeout=self.timeout)
-        except Exception as e:   # noqa: BLE001
-            import warnings
-            warnings.warn(f"compaction after a write failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+        seconds = time.monotonic() - started
+        emit(logging.INFO, "write", self.dir.name, f"{self.dir.name}: {len(records)} records, {repairs} retries, {seconds:.3f}s",
+             records=len(records), retries=repairs, seconds=round(seconds, 4))
+        self._compact_after("write")
         return records
 
     def _publish_records(self, build: Callable[[Tips], list[Record]]) -> list[Record]:
@@ -591,11 +605,17 @@ class Writer:
     def repair(self) -> bool:
         """Derive what the log holds past the index's last complete block, outside the lock, and append it under the
         lock. Returns whether the index was behind. A log or tail that can't be continued is rebuilt instead."""
-        was_behind = False
+        was_behind = rebuilt = False
+        started = time.monotonic()
         for _ in range(MAX_REPAIRS):
             report = ix.check_health(self.dir)
             if report.state is not ix.Health.Behind:
                 report.require_current()
+                if was_behind:
+                    seconds = time.monotonic() - started
+                    emit(logging.WARNING, "repair", self.dir.name, f"{self.dir.name}: repaired an index that was behind "
+                         f"the log ({'rebuilt' if rebuilt else 'continued'}, {seconds:.3f}s)", rebuilt=rebuilt,
+                         seconds=round(seconds, 4))
                 return was_behind
             was_behind = True
             m = ix.read_manifest(self.dir)
@@ -606,6 +626,7 @@ class Writer:
             if (scan.damaged or size < report.covered or m.offset > report.covered
                     or (report.covered and ix._last_line_id(self.log_path, report.covered) != expect)):
                 ix.build_index(self.dir, timeout=self.timeout)   # not a log this index can be continued from
+                rebuilt = True
                 continue
             from . import load  # a load that was appended and not published is derived again a chunk at a time
             if load.repair(self):
@@ -637,9 +658,11 @@ class Writer:
 
 # == creating a model ==========================================================
 def create(model_dir: str | Path, timeout: float = DEFAULT_TIMEOUT) -> None:
-    """A new, empty model: its directory, a log holding only its header, and an index that covers nothing."""
+    """A new, empty model: its directory (owner only), a log (owner only) holding only its header, and an index that covers nothing."""
     model_dir = Path(model_dir)
-    model_dir.mkdir(parents=True, exist_ok=False)
+    model_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
+    model_dir.chmod(0o700)   # whatever the umask said
+    os.close(os.open(model_dir / "log.ndjson", os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600))
     LogFile(model_dir / "log.ndjson", model_dir / "lock", timeout).append([])
     ix.build_index(model_dir, timeout=timeout)
 

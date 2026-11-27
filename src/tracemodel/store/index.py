@@ -40,9 +40,9 @@ import json
 import math
 import os
 import re
+import secrets
 import shlex
 import shutil
-import tempfile
 from collections.abc import Callable, Collection, Iterable
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -54,7 +54,7 @@ import tracemodel as tm
 
 from .. import errors, ops
 from ..errors import TraceModelError
-from ..lockfile import DEFAULT_TIMEOUT
+from ..lockfile import DEFAULT_TIMEOUT, make_live_dir, sweep_dead_dirs
 from ..log import FORMAT as LOG_FORMAT
 from ..log import ROOT, Change, Commit, LogError, LogFile, Ref, Review, _data, _line, _parse, chain_id
 from ..ops import Op
@@ -272,9 +272,9 @@ def write_manifest(model_dir: str | Path, m: Manifest) -> None:
     """Write the manifest to a temporary file in the index directory, sync it and replace the manifest with it."""
     validate_names(m)
     idx = index_dir(model_dir)
-    final, tmp = idx / MANIFEST, idx / f"{MANIFEST}.{os.getpid()}.tmp"
+    final, tmp = idx / MANIFEST, idx / f"{MANIFEST}.{secrets.token_hex(6)}.tmp"   # a name nobody can know beforehand
     data = json.dumps(m.to_data(), indent=1).encode()
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
@@ -290,9 +290,23 @@ def prepare(model_dir: str | Path) -> Path:
     """The model's index directory, made (owner only) if it is missing."""
     idx = index_dir(model_dir)
     for d in (idx, idx / SEGMENTS_DIR):
+        if d.is_symlink():   # chmod would follow it, and the index would be written wherever it leads
+            raise IndexProblem(f"{d} is a symbolic link: the index directory must be a plain directory of the model")
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         d.chmod(0o700)
     return idx
+
+
+def sweep_leftovers(model_dir: str | Path) -> list[str]:
+    """Remove what an index build or a compaction that died left in the model's index directory: the staging directories
+    of builds whose owner is gone, and (if no compaction or write is running now) a compaction's spill directories and
+    temporary files. Looks for nothing it cannot see at once and takes no lock otherwise. Returns the names removed."""
+    from . import compact
+
+    idx = index_dir(model_dir)
+    if not idx.is_dir() or idx.is_symlink():
+        return []
+    return sweep_dead_dirs(idx, ".build-") + compact.sweep_idle(Path(model_dir))
 
 
 def delete_unlisted(model_dir: str | Path, m: Manifest) -> list[str]:
@@ -523,6 +537,7 @@ def connect(idx: Path, threads: int | None = None, *, memory_limit: int | None =
             con.execute("SET temp_directory = ?", [str(temp_dir.resolve())])
         con.execute("SET allowed_directories = ?", [[str(idx.resolve())]])
         con.execute("SET enable_external_access = false")
+        con.execute("SET lock_configuration = true")   # nothing run on it can turn external access or autoloading back on
     except BaseException:
         con.close()
         raise
@@ -558,7 +573,6 @@ def _open_once(model_dir: Path, strict: bool, threads: int | None = None) -> Ind
             con.execute("CREATE VIEW rows_all AS SELECT * FROM tail_rows")
         for table, cols in TABLES.items():   # table names and columns are fixed in this module
             con.execute(f'CREATE VIEW "{table}" AS SELECT {_column_list(cols)} FROM rows_all WHERE t = \'{table}\'')
-        con.execute("SET lock_configuration = true")
         if strict and not all(p.exists() for p in (*segments, *tails)):   # files are only removed: all were there
             raise _FileGone
     except BaseException:
@@ -1238,7 +1252,7 @@ class _Staging:
     back from it through `PersistedState`."""
 
     def __init__(self, idx: Path, config: dict[str, int], timeout: float):
-        self.dir = Path(tempfile.mkdtemp(prefix=".build-", dir=idx))
+        self.dir, self._alive = make_live_dir(".build-", idx)
         self.timeout, self.seq = timeout, 0
         self.reader: Any = None
         prepare(self.dir)
@@ -1289,6 +1303,7 @@ class _Staging:
 
     def discard(self) -> None:
         self.close_reader()
+        os.close(self._alive)
         shutil.rmtree(self.dir, ignore_errors=True)
 
 

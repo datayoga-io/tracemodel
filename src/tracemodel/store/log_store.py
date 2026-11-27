@@ -17,6 +17,7 @@ repairs an index that fell behind first (see `commit.py`); `create` makes an emp
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import warnings
@@ -29,6 +30,7 @@ from ..lockfile import DEFAULT_TIMEOUT
 from ..ops import Op
 from ..repo import CommitInfo
 from . import Store, UnknownModel, commit, compact, load
+from .events import emit
 from .index import Health, HealthReport, IndexProblem, check_health
 from .query import Query
 from .repo import StoreRepo
@@ -63,6 +65,15 @@ def model_dir(root: str | Path, name: str) -> Path:
     return path
 
 
+def log_path(path: Path) -> Path:
+    """The log of the model in directory `path`; a symbolic link in its place is refused (KTD2: what the store opens is
+    the model's own file, never one somewhere else). Raises ModelNameError."""
+    log = path / "log.ndjson"
+    if log.is_symlink():
+        raise ModelNameError(f"model {path.name!r}: its log is a symbolic link; the log must be a plain file of the model")
+    return log
+
+
 class LogStore(Store):
     """The reads of a store root, one model per directory. Safe to share between threads; each model's reads take turns."""
 
@@ -78,7 +89,7 @@ class LogStore(Store):
     def _q(self, name: str) -> Query:
         """The reads of model `name`. Raises ModelNameError, or UnknownModel when there is no such model."""
         path = model_dir(self.root, name)
-        if not (path / "log.ndjson").is_file():
+        if not log_path(path).is_file():
             raise UnknownModel(name)
         with self._lock:
             q = self._queries.get(name)
@@ -89,7 +100,7 @@ class LogStore(Store):
 
     def _dir(self, name: str) -> Path:
         path = model_dir(self.root, name)
-        if not (path / "log.ndjson").is_file():
+        if not log_path(path).is_file():
             raise UnknownModel(name)
         load.sweep(path)
         return path
@@ -118,7 +129,11 @@ class LogStore(Store):
     def health(self, name: str) -> HealthReport:
         """Where the model's index stands against its log now: NotIndexed, Behind (reads answer with the last complete
         block until the next writer repairs it), Stale or Current. Reads the manifest, the tail and the end of the log."""
-        return check_health(self._dir(name))
+        report = check_health(self._dir(name))
+        if report.state is not Health.Current:
+            emit(logging.WARNING, "health", name, f"{name}: the index is {report.state.value}",
+                 state=report.state.value, reason=report.reason)
+        return report
 
     def definition(self, name: str, as_of: str | None = None, *, on_behind: str = "read") -> dict[str, Any]:
         """The model's definition as `Model.to_dict()` writes it, as of a head."""
@@ -170,7 +185,7 @@ class LogStore(Store):
         `message`, else "Load <name>". The tail a load leaves is compacted into segments before this returns, so a reader
         never holds it whole."""
         path = model_dir(self.root, name)
-        if not (path / "log.ndjson").is_file():
+        if not log_path(path).is_file():
             commit.create(path, self.timeout)
         writer = commit.Writer(path, self.timeout, self.retries, self._clock)
         info = load.load(path, name, definition, rows, (message or "").strip() or f"Load {name}", author=author, writer=writer)
@@ -178,6 +193,8 @@ class LogStore(Store):
             compact.maybe_compact(path, timeout=self.timeout)
         except Exception as e:   # noqa: BLE001
             warnings.warn(f"compaction after a load failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+            emit(logging.WARNING, "compact_failed", name, f"{name}: compaction after a load failed: {type(e).__name__}",
+                 error=type(e).__name__)
         return info
 
     def commit(self, name: str, ops: Iterable[Op | Mapping[str, Any]], message: str, *, author: str, branch: str = "main",

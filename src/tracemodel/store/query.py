@@ -752,14 +752,21 @@ class Query:
             now = self._one(head, item, key)
             out |= {"kind": "calc", "v": now["v"], "err": now.get("err"), "reads": [],
                     **({"nil": True} if now.get("nil") else {})}
-            model = defn.model()
-            with self._lock:
-                model.seed(replace=True)
-                if own is not None:
-                    model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
-                reads = model.cell_reads(item, **coords)
-                model.seed(replace=True)
-                sources = [(s, dict(zip(model.items[s].dims, labels, strict=True)), ckey(labels)) for s, labels in reads]
+            sources = []
+            try:
+                model = defn.model()
+                with self._lock:
+                    model.seed(replace=True)
+                    try:
+                        if own is not None:
+                            model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
+                        reads = model.cell_reads(item, **coords)
+                    finally:
+                        model.seed(replace=True)
+                    sources = [(s, dict(zip(model.items[s].dims, labels, strict=True)), ckey(labels)) for s, labels in reads]
+            except errors.DefinitionError:
+                pass   # a formula the guard refuses (it came from a log or an index edited by hand): the cell is stored as
+                #        an error, which `err` says, and it reads nothing
             for s_item, s_coords, s_key in sources:
                 out["reads"].append({"item": s_item, "coords": s_coords, **self._one(head, s_item, s_key)})
             return out | {"behind": self.behind}

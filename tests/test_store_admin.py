@@ -7,7 +7,6 @@ import os
 import random
 import subprocess
 import sys
-import time
 import zlib
 from pathlib import Path
 
@@ -323,13 +322,10 @@ def test_a_process_killed_during_a_rebuild_leaves_the_old_index_readable(tmp_pat
     manifest = (ix.index_dir(md) / "manifest.json").read_bytes()
     assert killed_in(md, where) == 9
     assert (ix.index_dir(md) / "manifest.json").read_bytes() == manifest
-    assert reads(root) == before and dump(md) == rows
+    assert [p for p in ix.index_dir(md).iterdir() if p.name.startswith(".build-")]   # the killed build's staging directory
+    assert reads(root) == before and dump(md) == rows   # (opening the model sweeps a leftover whose owner is gone)
     assert admin.verify(root, NAME).ok
-    left = [p for p in ix.index_dir(md).iterdir() if p.name.startswith(".build-")]
-    assert left   # the killed build's staging directory
-    for p in left:   # a leftover nothing could still own is swept by the next rebuild
-        old = time.time() - 2 * 3600
-        os.utime(p, (old, old))
+    assert not [p for p in ix.index_dir(md).iterdir() if p.name.startswith(".build-")]
     admin.rebuild(root, NAME)
     assert not [p for p in ix.index_dir(md).iterdir() if p.name.startswith(".build-")]
     assert reads(root) == before and admin.verify(root, NAME).ok

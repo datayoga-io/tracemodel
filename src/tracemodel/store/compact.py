@@ -25,8 +25,10 @@ removes `*.tmp` files and index files the manifest does not list. The log is nev
 
 from __future__ import annotations
 
+import logging
 import os
 import re
+import secrets
 import shutil
 import tempfile
 import time
@@ -38,6 +40,7 @@ from typing import Any
 
 from ..lockfile import DEFAULT_TIMEOUT, StoreBusy, WriterLock
 from . import index as ix
+from .events import emit
 from .index import DEFAULT_CONFIG, IndexNotBuilt, IndexProblem, Manifest
 
 MB = 1024 * 1024
@@ -250,7 +253,9 @@ def _write_sorted(idx: Path, final: Path, fill: Callable[[Any], str], config: St
     temporary name that is renamed. DuckDB streams: its memory is limited to the budget and the sort spills into
     `spill`. Returns the number of rows (no file when there are none). Names are fixed in this module."""
     con = ix.connect(idx, THREADS, memory_limit=config.compact_memory_mb * MB, temp_dir=spill)
-    tmp = final.with_name(f"{final.name}.{os.getpid()}.tmp")
+    tmp = final.with_name(f"{final.name}.{secrets.token_hex(6)}.tmp")   # a name nobody can know beforehand
+    if tmp.exists() or tmp.is_symlink():   # DuckDB would write through a link that is already there
+        raise IndexProblem(f"{tmp.name} exists: a temporary segment file is made new, never reused")
     try:
         source = fill(con)
         order = ", ".join(f'"{c}"' for c in _SORT)
@@ -316,7 +321,8 @@ def _copy_rows(spans: list[ix.TailBlock], dest: Path) -> None:
                     left -= len(chunk)
 
 
-def _finish_tails(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, sealed: list[str]) -> str:
+def _finish_tails(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, sealed: list[str],
+                  stats: dict[str, int]) -> str:
     """Write segments from the sealed tails (one per slice of their blocks) and publish them. Returns the first
     segment's name ("" if there was none)."""
     m = ix.read_manifest(model_dir)
@@ -333,6 +339,7 @@ def _finish_tails(model_dir: Path, idx: Path, held: WriterLock | None, timeout: 
             piece.unlink(missing_ok=True)
             if rows:
                 names.append(name)
+                stats["rows"] += rows
     _step("segment_written")
     with _writer(model_dir, held, timeout):
         m = ix.read_manifest(model_dir)
@@ -372,7 +379,7 @@ def _group(model_dir: Path, m: Manifest) -> list[str]:
     return group if len(group) >= 2 else []
 
 
-def _merge(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, grace: float) -> str:
+def _merge(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, grace: float, stats: dict[str, int]) -> str:
     """Rewrite a bounded group of the smallest segments as one. Returns the new segment's name ("" if it was not
     published)."""
     m = ix.read_manifest(model_dir)
@@ -390,6 +397,7 @@ def _merge(model_dir: Path, idx: Path, held: WriterLock | None, timeout: float, 
         if not all(s in m.segments for s in old) or not rows:
             (idx / ix.SEGMENTS_DIR / name).unlink(missing_ok=True)
             return ""
+        stats["rows"] = rows
         first = min(m.segments.index(s) for s in old)
         kept = [s for s in m.segments if s not in old]
         ix.write_manifest(model_dir, replace(m, segments=[*kept[:first], name, *kept[first:]]))
@@ -420,19 +428,59 @@ def _run(model_dir: Path, held: WriterLock | None, timeout: float, grace: float,
             if made is not None:
                 sealed = made.tails[:-1]
         _step("sealed")
-        segment = _finish_tails(model_dir, idx, held, timeout, sealed) if sealed else ""
+        started = time.monotonic()
+        before = len(ix.read_manifest(model_dir).segments)
+        stats = {"rows": 0}
+        segment = _finish_tails(model_dir, idx, held, timeout, sealed, stats) if sealed else ""
+        if sealed:
+            now = len(ix.read_manifest(model_dir).segments)
+            seconds = time.monotonic() - started
+            emit(logging.INFO, "compact", model_dir.name, f"{model_dir.name}: compacted {stats['rows']} rows, segments "
+                 f"{before} -> {now}, {seconds:.3f}s", rows=stats["rows"], segments_before=before, segments_after=now,
+                 seconds=round(seconds, 4))
         merged = ""
         while True:   # one bounded group at a time, until the count is within the threshold
             m = ix.read_manifest(model_dir)
             if len(m.segments) <= StoreConfig.from_data(m.config).merge_after_segments:
                 break
-            made = _merge(model_dir, idx, held, timeout, grace)
+            began = time.monotonic()
+            stats = {"rows": 0, "before": len(m.segments)}
+            made = _merge(model_dir, idx, held, timeout, grace, stats)
             if not made:
                 break
             merged = made
+            seconds = time.monotonic() - began
+            now = len(ix.read_manifest(model_dir).segments)
+            emit(logging.INFO, "merge", model_dir.name, f"{model_dir.name}: merged {stats['rows']} rows, segments "
+                 f"{stats['before']} -> {now}, {seconds:.3f}s", rows=stats["rows"], segments_before=stats["before"],
+                 segments_after=now, seconds=round(seconds, 4))
         return CompactResult(True, segment, merged)
     finally:
         lock.release()
+
+
+def sweep_idle(model_dir: Path) -> list[str]:
+    """Remove what a compaction or a write that died left in the index directory: spill directories, and segment and
+    manifest temporary files. Only when the leftovers are there to see, and only while no compaction (its lock) or write (the
+    writer lock) is running, which is asked without waiting; else nothing is touched. Returns the names removed."""
+    idx = ix.index_dir(model_dir)
+    seg = idx / ix.SEGMENTS_DIR
+    spills = [p for p in idx.glob(f"{SPILL_PREFIX}*") if p.is_dir() and not p.is_symlink()]
+    tmps = [p for d in (idx, seg) if d.is_dir() for p in d.iterdir() if p.name.endswith(".tmp") and (p.is_file() or p.is_symlink())]
+    if not spills and not tmps:
+        return []
+    try:
+        with WriterLock(idx / COMPACT_LOCK, timeout=0), WriterLock(model_dir / "lock", timeout=0):
+            removed = []
+            for p in spills:
+                shutil.rmtree(p, ignore_errors=True)
+                removed.append(p.name)
+            for p in tmps:
+                p.unlink(missing_ok=True)
+                removed.append(p.name)
+            return removed
+    except (StoreBusy, OSError):
+        return []
 
 
 # == the entry points ==========================================================

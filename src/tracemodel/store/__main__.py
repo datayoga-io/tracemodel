@@ -26,7 +26,7 @@ from ..lockfile import StoreBusy
 from ..log import LogError
 from . import UnknownModel, admin, compact
 from . import index as ix
-from .log_store import ModelNameError, model_dir
+from .log_store import ModelNameError, log_path, model_dir
 
 OK, PROBLEM, USAGE = 0, 1, 2
 
@@ -41,7 +41,7 @@ def _err(text: str) -> None:
 
 def _existing(root: str, name: str) -> Path:
     path = model_dir(root, name)
-    if not (path / "log.ndjson").is_file():
+    if not log_path(path).is_file():
         raise UnknownModel(f"{name} (no model of that name under {root})")
     return path
 

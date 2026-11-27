@@ -29,6 +29,7 @@ from __future__ import annotations
 import fcntl
 import itertools
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -42,7 +43,7 @@ import tracemodel as tm
 
 from .. import ops as tm_ops
 from ..errors import DefinitionError, TraceModelError
-from ..lockfile import WriterLock
+from ..lockfile import WriterLock, sweep_dead_dirs
 from ..log import FORMAT as LOG_FORMAT
 from ..log import (
     ROOT,
@@ -66,6 +67,7 @@ from ..values import NIL
 from . import calc
 from . import index as ix
 from .commit import Writer
+from .events import emit
 from .persisted import PersistedState
 
 CHUNK = calc.CHUNK
@@ -73,7 +75,6 @@ MAX_ATTEMPTS = 5            # stagings made when the log keeps moving before the
 WORK_MEMORY = "256MB"       # the limit of the DuckDB file that holds the load's values while it is calculated
 WORK_THREADS = 2
 STAGE_PREFIX = ".load-"
-STALE_GRACE = 60.0          # seconds a staging directory with no lock file yet is left alone
 _hook: Callable[[str], None] | None = None   # tests set this to act at a step: "staged", "locked", "log_appended", "published"
 
 
@@ -121,36 +122,13 @@ class _Stage:
 
 
 def sweep(model_dir: str | Path) -> list[str]:
-    """Remove the staging directories of loads that are no longer running (their lock is free). One whose lock file is
-    not there yet is a load just starting, and is left unless it is old. Returns the names removed."""
-    model_dir, removed = Path(model_dir), []
-    try:
-        entries = list(model_dir.iterdir())
-    except OSError:
-        return removed
-    for p in entries:
-        if not p.name.startswith(STAGE_PREFIX) or p.is_symlink() or not p.is_dir():
-            continue
-        try:
-            fd = os.open(p / "lock", os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-        except FileNotFoundError:
-            try:
-                if time.time() - p.stat().st_mtime > STALE_GRACE:
-                    shutil.rmtree(p, ignore_errors=True)
-                    removed.append(p.name)
-            except OSError:
-                pass
-            continue
-        except OSError:
-            continue
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            continue   # a live load
-        finally:
-            os.close(fd)
-        shutil.rmtree(p, ignore_errors=True)
-        removed.append(p.name)
+    """Remove what a run that is no longer alive left in the model's directory: the staging directories of loads (their
+    lock is free; one whose lock file is not there yet is a load just starting, and is left unless it is old), the
+    temporary directories of `verify` and of an index build, and a compaction's leftovers. Returns the names removed."""
+    model_dir = Path(model_dir)
+    removed = sweep_dead_dirs(model_dir, STAGE_PREFIX, "lock")
+    removed += sweep_dead_dirs(model_dir, ".verify-")
+    removed += ix.sweep_leftovers(model_dir)
     return removed
 
 
@@ -458,11 +436,7 @@ class _Deriver:
         self.con = duckdb.connect(str(stage.dir / "work.duckdb"), config={
             "memory_limit": WORK_MEMORY, "threads": WORK_THREADS, "temp_directory": str(tmp),
             "autoinstall_known_extensions": False, "autoload_known_extensions": False})
-        for name in ("work.duckdb", "work.duckdb.wal"):   # the directory is owner only; the files say so too
-            try:
-                os.chmod(stage.dir / name, 0o600)
-            except OSError:
-                pass
+        self._private()   # the directory is owner only; the files say so too
         self.con.execute("CREATE TABLE entered(item VARCHAR, ckey VARCHAR, kind VARCHAR, js VARCHAR)")
         self.con.execute("CREATE TABLE calced(item VARCHAR, ckey VARCHAR, state VARCHAR, js VARCHAR, err VARCHAR)")
         self.model = _bounded_checks(tm.Model())
@@ -477,7 +451,18 @@ class _Deriver:
 
     def close(self) -> None:
         self.writer.close()
+        self._private()
         self.con.close()
+
+    def _private(self) -> None:
+        """DuckDB makes its log and spill files with the process's umask: say owner only for what is there now. (The staging
+        directory is owner only already, so nothing could be reached through it in the meantime.)"""
+        for p in self.stage.dir.rglob("*"):
+            if not p.is_symlink():
+                try:
+                    p.chmod(0o700 if p.is_dir() else 0o600)
+                except OSError:
+                    pass   # gone since it was listed
 
     def _bad(self, why: str) -> Exception:
         return _NotALoad(why) if self.strict else DefinitionError(why)
@@ -487,6 +472,7 @@ class _Deriver:
             for row in rows:
                 row["ord"] = self.ordinal   # the commit's ordinal, on every derived row
             self.writer.append_block(rows, *self.base)
+        self._private()
 
     # -- the whole derivation ----------------------------------------------------
     def run(self, ops: Iterable[Op]) -> list[dict[str, Any]]:
@@ -702,6 +688,7 @@ def load(model_dir: str | Path, name: str, definition: Mapping[str, Any], rows: 
         raise DefinitionError("a load needs an author: who makes it, e.g. author='oren'")
     sweep(model_dir)
     at = writer.clock()
+    started = time.monotonic()
     counts = {"cells": 0}
     stage = _Stage(model_dir)
     try:
@@ -739,6 +726,11 @@ def load(model_dir: str | Path, name: str, definition: Mapping[str, Any], rows: 
                 shutil.rmtree(stage.dir / "tmp", ignore_errors=True)
                 (stage.dir / "work.duckdb").unlink(missing_ok=True)
                 continue
+            seconds = time.monotonic() - started
+            chunks = seq - max(snap.valid_seq, snap.last_seq)   # the blocks staged for it
+            emit(logging.INFO, "load", model_dir.name, f"{model_dir.name}: loaded {counts['cells']} cells in 1 commit "
+                 f"({changes} changes, {chunks} chunks), {seconds:.3f}s", cells=counts["cells"], changes=changes, commits=1,
+                 chunks=chunks, seconds=round(seconds, 4))
             return LoadInfo(commit.id, commit.author, commit.at, commit.message, changes, counts["cells"])
         raise LogError(f"{name} kept changing under the load ({MAX_ATTEMPTS} attempts): try again")
     finally:

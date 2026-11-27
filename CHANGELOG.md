@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **The store logs what it does, and its files are private:** commits, ref and review writes, writer-lock waits
+  (and `StoreBusy`), compactions and merges, bulk loads, repairs of a lagging index, health problems, rebuilds and
+  verifies are reported on the logger `tracemodel.store` with structured `extra` data (`store_event`, `model`, counts
+  and durations; see `tracemodel/store/events.py`). A cell value, source or formula is never logged. The model
+  directory is created `0700` and every file the store makes `0600`; lock, temp, staging and index paths that are
+  symbolic links are refused instead of followed; a killed build, verify or compaction leaves nothing that the next
+  open does not sweep; DuckDB's configuration is locked after it is set up. The package docstring says what the store
+  trusts and what it does not provide (the log's chain hash is unkeyed, so it detects accidental damage, not an
+  attacker who can write the directory).
+
 - **Check, rebuild and load a store from the command line:** `python -m tracemodel.store` has `health`, `verify`,
   `rebuild`, `compact`, `convert` and `config`. `verify` checks the log's chain record by record, then builds a fresh
   index of the same log and compares it with the stored one as of every branch head, reporting each cell that differs

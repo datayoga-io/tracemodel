@@ -1,5 +1,24 @@
 """Where models are kept between runs, behind one small interface.
 
+Security model (of `LogStore`, the log-backed store):
+
+* Trusted: the owner of the store's directories, and the processes that run as them. Whoever can write to a model's
+  directory can write to its log; the store makes every directory it creates 0700 and every file 0600, opens locks and
+  temporary files without following links and with names no one can know beforehand, and refuses a link where it expects
+  a plain file or directory (the log, the index directory, an index file).
+* Not trusted: formulas read from a log, an index row or a load, and names given by callers. Every formula goes through
+  the guarded compiler (`formula.py`): one it refuses becomes that cell's or item's error, with the guard's message, and
+  the store stays readable; a write built on a definition row the guard refuses is refused and nothing is written (rebuild
+  the index from the log). A model name must be letters, digits, `.`, `_` and `-` (no separators or `..`, at most 128
+  long) and name a real directory directly under the root, never a link. Index file names in the manifest must be bare
+  `seg-NNNNNN.parquet` or `tail-NNNNNN.ndjson` names. DuckDB runs in memory with external access and extension loading
+  off and its configuration locked, and every outside value is a bound parameter, never part of an SQL text.
+* Not provided: the chain hash in the log is unkeyed. It detects accidental damage and uncoordinated edits; it does not
+  stop someone with write access, who can edit a record and compute the ids that follow. There is no signing and no
+  anchoring of the log's head anywhere else. Writers exclude each other with `flock` on a local POSIX filesystem; a
+  network filesystem that does not honour it gives no exclusion. Nothing is encrypted, and what the store logs
+  (`tracemodel.store`, see `events.py`) holds counts, ids and durations, never cell data.
+
 A `Store` holds any number of named models and gives one back as a `Repo`. Everything above it (the studio, an agent,
 a script) asks for `store.repo(name)` and never sees how the models are kept, so a new backend is one class.
 
