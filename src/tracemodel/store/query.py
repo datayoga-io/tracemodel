@@ -1,0 +1,534 @@
+"""Reads over one model's derived index: as of a branch or a commit, filtered, paged, aggregated; check history.
+
+`Query` answers for one model directory. It opens the index through `index.open_reader` (no lock, no writes, no
+calculation), and for each head asked about it builds an ancestry table of that head's commits, kept until the manifest,
+a tail or the log changes. A read as of a head takes, for each cell, the row with the greatest depth among the commits in
+that ancestry (the plan's KTD3): entered cells, calculated cells and definitions all resolve that way.
+
+Every value that comes from a caller, the log or the index (labels, item, dimension and branch names, commit prefixes,
+filters) reaches DuckDB as a bound parameter. Only identifiers fixed in this module (table names, and the ancestry
+tables it names itself) and integer positions are put in SQL text.
+"""
+
+from __future__ import annotations
+
+import bisect
+import functools
+import itertools
+import json
+import math
+import threading
+from collections import OrderedDict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import tracemodel as tm
+
+from .. import errors
+from ..errors import TraceModelError
+from ..log import ROOT
+from . import index as ix
+from .calc import ckey
+
+HOW = ("sum", "count", "min", "max", "avg")
+_NUMERIC = ("int", "float")
+_ANCESTRIES = 8   # heads whose ancestry is kept per model
+_PINNED = 500   # a filter that names every dimension is a list of keys when it names this many cells or fewer
+
+
+class QueryError(TraceModelError):
+    """A read that can't be answered as asked."""
+
+
+class UnknownRef(QueryError):
+    """No branch, commit id or commit prefix of that name."""
+
+
+class AmbiguousRef(UnknownRef):
+    """A commit prefix that more than one commit starts with."""
+
+
+class UnknownDimension(QueryError, errors.UnknownCoord):
+    """A dimension the item (or the model) does not have."""
+
+
+class Defn:
+    """A model's definition as of one head: dimensions, items and checks by name, in the order they were added."""
+
+    def __init__(self, dimensions: dict[str, dict], items: dict[str, dict], checks: dict[str, dict]):
+        self.dimensions, self.items, self.checks = dimensions, items, checks
+        self._model: tm.Model | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"format": tm.model.FORMAT, "dimensions": list(self.dimensions.values()),
+                "items": list(self.items.values()), "checks": list(self.checks.values())}
+
+    def item(self, name: str) -> dict:
+        try:
+            return self.items[name]
+        except KeyError:
+            raise errors.UnknownItem(f"no item {name!r}; declared: {', '.join(self.items) or 'none'}") from None
+
+    def model(self) -> tm.Model:
+        """The definition as a `Model` with no values (built once; the caller seeds and resets it)."""
+        if self._model is None:
+            self._model = tm.Model.from_dict(self.to_dict())
+        return self._model
+
+
+@dataclass
+class _Head:
+    """What is kept for one head: its ancestry table and its definition."""
+
+    id: str
+    table: str
+    defn: Defn | None = None
+
+
+def _decode(text: str | None) -> Any:
+    return None if text is None else json.loads(text)
+
+
+def _formula_text(f: Any) -> str | None:
+    if isinstance(f, dict):
+        return f.get("python") or f.get("source")
+    return f
+
+
+def _reading(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """A read: takes the model's lock and opens the index if it changed, once for the call and the reads it makes. A file
+    the manifest listed can be gone when a merge replaced it after the reader opened: then open again and go once more."""
+    @functools.wraps(fn)
+    def wrapper(self: Query, *args: Any, **kwargs: Any) -> Any:
+        import duckdb
+
+        with self._lock:
+            if self._depth:
+                return fn(self, *args, **kwargs)
+            for attempt in (0, 1):
+                self._open()
+                self._depth += 1
+                try:
+                    return fn(self, *args, **kwargs)
+                except duckdb.IOException:
+                    if attempt:
+                        raise
+                    self._drop()
+                finally:
+                    self._depth -= 1
+    return wrapper
+
+
+class Query:
+    """Reads of one model: `<model dir>/log.ndjson` and its `index/`. Thread-safe (calls take turns)."""
+
+    def __init__(self, model_dir: str | Path, name: str):
+        self.dir, self.name = Path(model_dir), name
+        self._lock = threading.RLock()
+        self._reader: ix.IndexReader | None = None
+        self._stamp: tuple | None = None
+        self._heads: OrderedDict[str, _Head] = OrderedDict()
+        self._tables = 0
+        self._parents: dict[str, str] | None = None   # commit -> its parent, for the open index
+        self._refs: dict[str, str] | None = None      # branch -> head
+        self._ids: list[str] | None = None            # the commit ids, sorted, for prefixes
+        self._depth = 0
+
+    # == the index, and when it has changed ==
+    def _stamp_of(self, tails: Iterable[str]) -> tuple | None:
+        """What says the index or the log changed: the manifest's file, each tail's size and the log's. None when
+        there is no manifest."""
+        try:
+            m = (self.dir / ix.INDEX_DIR / ix.MANIFEST).stat()
+        except FileNotFoundError:
+            return None
+        parts: list[Any] = [m.st_ino, m.st_mtime_ns, m.st_size]
+        for n in tails:
+            try:
+                parts.append((n, (self.dir / ix.INDEX_DIR / n).stat().st_size))
+            except FileNotFoundError:
+                parts.append((n, -1))
+        try:
+            log = (self.dir / "log.ndjson").stat()
+            parts += [log.st_size, log.st_mtime_ns]
+        except FileNotFoundError:
+            parts.append(None)
+        return tuple(parts)
+
+    def _open(self) -> None:
+        """Open the index again if its stamp changed, which also forgets every ancestry. Raises the health problem
+        (IndexNotBuilt, IndexBehind, IndexStale) when the index is not current: a read never goes on over one that is not."""
+        reader = self._reader
+        stamp = self._stamp_of(reader.manifest.tails if reader is not None else ())
+        if reader is None or stamp is None or stamp != self._stamp:
+            self._drop()
+            before = self._stamp_of(ix.read_manifest(self.dir).tails)   # before the open: a later change is seen next time
+            self._reader, self._stamp = ix.open_reader(self.dir), before
+        self._reader.report.require_current()
+
+    def _drop(self) -> None:
+        self._heads.clear()
+        self._parents = self._refs = self._ids = None
+        if self._reader is not None:
+            self._reader.close()
+            self._reader = None
+
+    def close(self) -> None:
+        with self._lock:
+            self._drop()
+
+    def _run(self, fn: Callable[[Any], Any]) -> Any:
+        """Run `fn(cursor)` on the open index."""
+        assert self._reader is not None
+        return fn(self._reader.con.cursor())
+
+    # == heads ==
+    def _commit_parents(self) -> dict[str, str]:
+        if self._parents is None:
+            self._parents = dict(self._run(lambda con: con.execute('SELECT id, parent FROM "commit"').fetchall()))
+        return self._parents
+
+    def _branch_heads(self) -> dict[str, str]:
+        """Every branch that has ever moved and where it points now (ROOT: it points at nothing)."""
+        if self._refs is None:
+            self._refs = dict(self._run(lambda con: con.execute(
+                "SELECT name, arg_max(target, ordinal) FROM ref_move GROUP BY name").fetchall()))
+        return self._refs
+
+    @_reading
+    def branches(self) -> dict[str, str]:
+        """Each branch that points at a commit, and its head."""
+        return {n: t for n, t in sorted(self._branch_heads().items()) if t and t != ROOT}
+
+    @_reading
+    def resolve(self, as_of: str | None) -> str | None:
+        """The commit `as_of` means: a branch's head, else a commit id, else a unique prefix of one (the order
+        `Repo` uses). None means the head of main, and gives None when main has no commit yet. Answered from the
+        commits and ref moves read once for the open index, in Python: nothing from `as_of` reaches SQL."""
+        refs = self._branch_heads()
+        if as_of is None:
+            head = refs.get("main")
+            return head if head and head != ROOT else None
+        if not isinstance(as_of, str) or not as_of:
+            raise UnknownRef(f"{self.name}: {as_of!r} is not a branch, a commit id or a commit prefix")
+        if as_of in refs:
+            if refs[as_of] == ROOT:
+                raise UnknownRef(f"{self.name}: branch {as_of!r} has no commit yet")
+            return refs[as_of]
+        parents = self._commit_parents()
+        if as_of in parents:
+            return as_of
+        if self._ids is None:
+            self._ids = sorted(parents)
+        at = bisect.bisect_left(self._ids, as_of)
+        hits = list(itertools.islice(itertools.takewhile(lambda c: c.startswith(as_of), self._ids[at:]), 2))
+        if len(hits) > 1:
+            raise AmbiguousRef(f"{self.name}: more than one commit starts with {as_of!r}: "
+                               f"{', '.join(h[:12] for h in hits)}; give more of the id")
+        if not hits:
+            raise UnknownRef(f"{self.name}: {as_of!r} is not a branch ({', '.join(self.branches()) or 'none'}) "
+                             "or a commit id or prefix")
+        return hits[0]
+
+    def _head(self, as_of: str | None) -> _Head | None:
+        """The ancestry table of a head, built if it is not kept. None when there is nothing to read (main, no commit)."""
+        commit = self.resolve(as_of)
+        if commit is None:
+            return None
+        with self._lock:
+            got = self._heads.get(commit)
+            if got is not None:
+                self._heads.move_to_end(commit)
+                return got
+
+            def build(con: Any) -> _Head:
+                parents = self._commit_parents()
+                chain, c = [], commit
+                while c and c != ROOT:
+                    chain.append(c)
+                    c = parents[c]
+                self._tables += 1
+                table = f"anc_{self._tables}"   # named here, never from the caller
+                con.execute(f'CREATE TABLE "{table}" AS SELECT id, depth, message FROM "commit" '
+                            "WHERE id IN (SELECT unnest(?::VARCHAR[]))", [chain])
+                return _Head(commit, table)
+
+            head = self._run(build)
+            self._heads[commit] = head
+            while len(self._heads) > _ANCESTRIES:
+                _, old = self._heads.popitem(last=False)
+                self._run(lambda con, t=old.table: con.execute(f'DROP TABLE IF EXISTS "{t}"'))
+            return head
+
+    # == the definition ==
+    @_reading
+    def definition(self, as_of: str | None = None) -> Defn:
+        head = self._head(as_of)
+        if head is None:
+            return Defn({}, {}, {})
+        if head.defn is None:
+            def go(con: Any) -> Defn:
+                rows = con.execute(
+                    "SELECT kind, name, definition FROM (SELECT d.kind, d.name, d.definition, d.removed, k.depth, d.n, "
+                    "row_number() OVER (PARTITION BY d.kind, d.name ORDER BY k.depth DESC, d.n DESC) AS rn "
+                    f'FROM definition d JOIN "{head.table}" k ON d."commit" = k.id) WHERE rn = 1 AND NOT removed '
+                    "ORDER BY depth, n").fetchall()
+                parts: dict[str, dict[str, dict]] = {"dimension": {}, "item": {}, "check": {}}
+                for kind, name, data in rows:
+                    parts[kind][name] = json.loads(data)
+                return Defn(parts["dimension"], parts["item"], parts["check"])
+            head.defn = self._run(go)
+        return head.defn
+
+    # == the filter on labels ==
+    @staticmethod
+    def _filter(defn: Defn, items: Sequence[str], where: Mapping[str, Iterable[str]] | None, alias: str
+                ) -> tuple[str, list[Any]]:
+        """`(sql, params)`: the rows of `items` whose labels are among those `where` lists for a dimension. An item
+        that has no such dimension is not narrowed by it."""
+        where = {d: [str(x) for x in labels] for d, labels in (where or {}).items()}
+        for d in where:
+            if d not in defn.dimensions:
+                raise UnknownDimension(f"no dimension {d!r}; declared: {', '.join(defn.dimensions) or 'none'}")
+        terms: list[str] = []
+        params: list[Any] = []
+        for item in items:
+            dims = defn.item(item)["dims"]
+            term, p = [f"{alias}.item = ?"], [item]
+            combos = [list(dict.fromkeys(where[d])) for d in dims] if dims and all(d in where for d in dims) else None
+            if combos is not None and math.prod(map(len, combos)) <= _PINNED:
+                # every dimension named, a few cells: ask for their keys, which a segment's statistics can skip to
+                keys = [ckey(c) for c in itertools.product(*combos)]
+                term.append(f"{alias}.key IN ({', '.join('?' * len(keys))})" if keys else "false")
+                terms.append("(" + " AND ".join(term) + ")")
+                params += [*p, *keys]
+                continue
+            for d, labels in where.items():
+                if d in dims:
+                    term.append(f"list_contains(?::VARCHAR[], json_extract_string({alias}.key, ?))")
+                    p += [labels, f"$[{dims.index(d)}]"]
+            terms.append("(" + " AND ".join(term) + ")")
+            params += p
+        return ("(" + " OR ".join(terms) + ")" if terms else "false"), params
+
+    @staticmethod
+    def _resolved(table: str, flt_e: str, flt_c: str) -> str:
+        """SQL for the CTE `r` of the cells as of a head: one row per cell with `state` (value, nil, error), `v` (JSON
+        text), `err` and `entered`. An entered value wins over a calculated one; a cleared or formula cell is calculated."""
+        return (
+            f'e AS (SELECT item, key, value, source, cleared FROM (SELECT t.item, t.key, t.value, t.source, t.cleared, '
+            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
+            f'FROM "cell" t JOIN "{table}" k ON t."commit" = k.id WHERE {flt_e}) WHERE rn = 1), '
+            f'c AS (SELECT item, key, state, value, error FROM (SELECT t.item, t.key, t.state, t.value, t.error, '
+            f'row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
+            f'FROM "calc" t JOIN "{table}" k ON t."commit" = k.id WHERE {flt_c}) WHERE rn = 1), '
+            "j AS (SELECT coalesce(e.item, c.item) AS item, coalesce(e.key, c.key) AS key, "
+            "(e.item IS NOT NULL AND NOT e.cleared AND NOT coalesce(json_type(e.value) = 'OBJECT' "
+            "AND json_exists(e.value, '$.formula'), false)) AS entered, e.value AS ev, "
+            "c.state AS cs, c.value AS cv, c.error AS cerr FROM e FULL JOIN c ON e.item = c.item AND e.key = c.key), "
+            "r AS (SELECT item, key, entered, "
+            "CASE WHEN entered THEN (CASE WHEN ev IS NULL THEN 'nil' ELSE 'value' END) ELSE cs END AS state, "
+            "CASE WHEN entered THEN ev ELSE cv END AS v, CASE WHEN entered THEN NULL ELSE cerr END AS err FROM j)")
+
+    # == cells ==
+    @_reading
+    def read_cells(self, items: Iterable[str], where: Mapping[str, Iterable[str]] | None = None, as_of: str | None = None,
+                   limit: int | None = None, offset: int | None = None) -> list[dict[str, Any]]:
+        """The cells of `items` as of a head, entered and calculated, ordered by item (as listed) and labels:
+        `{item, coords, v}` plus `nil: True` for a nil cell and `err` for a cell whose formula failed."""
+        wanted = list(dict.fromkeys(items))
+        head = self._head(as_of)
+        if head is None:
+            return []
+        defn = self.definition(as_of)
+        flt, fp = self._filter(defn, wanted, where, "t")
+        if not wanted:
+            return []
+        sql = (f"WITH {self._resolved(head.table, flt, flt)} SELECT item, key, state, v, err FROM r "
+               "WHERE state IN ('value', 'nil', 'error') ORDER BY list_position(?::VARCHAR[], item), key")
+        params: list[Any] = [*fp, *fp, wanted]
+        if limit is not None or offset:
+            sql += " LIMIT ? OFFSET ?"
+            params += [limit if limit is not None else 2**62, offset or 0]
+        rows = self._run(lambda con: con.execute(sql, params).fetchall())
+        out = []
+        for item, key, state, v, err in rows:
+            dims = defn.items[item]["dims"]
+            out.append({"item": item, "coords": dict(zip(dims, json.loads(key), strict=True)), "v": _decode(v),
+                        **({"nil": True} if state == "nil" else {}), **({"err": err} if state == "error" else {})})
+        return out
+
+    @_reading
+    def aggregate(self, item: str, by: Sequence[str] = (), where: Mapping[str, Iterable[str]] | None = None,
+                  how: str = "sum", as_of: str | None = None) -> dict[str, Any]:
+        """One item's values as of a head, grouped by dimensions: `{item, how, by, groups, errors}`, each group
+        `{by: {dimension: label}, v, n, errors}`. `n` counts the cells that have a value; nil and missing cells are
+        skipped and cells whose formula failed are counted in `errors`, not in `v`. No cells, no groups."""
+        if how not in HOW:
+            raise QueryError(f"how must be one of {', '.join(HOW)}, not {how!r}")
+        head = self._head(as_of)
+        by = list(by)
+        out: dict[str, Any] = {"item": item, "how": how, "by": by, "groups": [], "errors": 0}
+        if head is None:
+            return out
+        defn = self.definition(as_of)
+        spec = defn.item(item)
+        for d in by:
+            if d not in spec["dims"]:
+                raise UnknownDimension(f"{item} has no dimension {d!r}; it has ({', '.join(spec['dims'])})")
+        if how != "count" and spec["dtype"] not in _NUMERIC:
+            raise QueryError(f"{item} holds {spec['dtype']} values: {how} needs numbers (count works on any)")
+        flt, fp = self._filter(defn, [item], where, "t")
+        groups = "".join(f", json_extract_string(key, ?) AS g{i}" for i, _ in enumerate(by))
+        gp = [f"$[{spec['dims'].index(d)}]" for d in by]
+        gnames = ", ".join(f"g{i}" for i in range(len(by)))
+        agg = {"sum": "sum(x)", "count": "count(*)", "min": "min(x)", "max": "max(x)", "avg": "avg(x)"}[how]
+        sql = (f"WITH {self._resolved(head.table, flt, flt)}, "
+               f"s AS (SELECT state, try_cast(v AS DOUBLE) AS x{groups} FROM r WHERE state IN ('value', 'error')) "
+               f"SELECT {agg} FILTER (WHERE state = 'value'), count(*) FILTER (WHERE state = 'value'), "
+               f"count(*) FILTER (WHERE state = 'error'){''.join(f', g{i}' for i in range(len(by)))} "
+               "FROM s" + (f" GROUP BY {gnames} ORDER BY {gnames}" if by else ""))
+        rows = self._run(lambda con: con.execute(sql, [*fp, *fp, *gp]).fetchall())
+        for row in rows:
+            v, n, errs, labels = row[0], row[1], row[2], row[3:]
+            if not n and not errs:
+                continue   # the one row a total makes of no cells
+            out["groups"].append({"by": dict(zip(by, labels, strict=True)), "v": v if n else None, "n": n, "errors": errs})
+            out["errors"] += errs
+        return out
+
+    @_reading
+    def cells(self, commit: str | None = None) -> list[dict[str, Any]]:
+        """The entered values as `to_jsonl` rows: the latest of each cell as of main, or those written by one commit
+        (a branch name, id or prefix). A cleared cell has no row."""
+        head = self._head(None if commit is None else commit)
+        if head is None:
+            return []
+        defn = self.definition(None if commit is None else commit)
+        if commit is None:
+            sql = (f'SELECT item, key, value, source FROM (SELECT t.*, row_number() OVER (PARTITION BY t.item, t.key '
+                   f'ORDER BY k.depth DESC) AS rn FROM "cell" t JOIN "{head.table}" k ON t."commit" = k.id) '
+                   "WHERE rn = 1 AND NOT cleared ORDER BY item, key")
+            params: list[Any] = []
+        else:
+            sql = ('SELECT item, key, value, source FROM "cell" WHERE "commit" = ? AND NOT cleared ORDER BY item, key')
+            params = [head.id]
+        out = []
+        for item, key, value, source in self._run(lambda con: con.execute(sql, params).fetchall()):
+            if item not in defn.items:
+                continue
+            v = _decode(value)
+            row = {"line_item": item, "coords": dict(zip(defn.items[item]["dims"], json.loads(key), strict=True)),
+                   "source": _decode(source)}
+            out.append(row | (v if isinstance(v, dict) else {"value": v}))
+        return out
+
+    @_reading
+    def commits(self, as_of: str | None = None) -> list[tuple[str, str]]:
+        """The commits behind a head (default: main), oldest first, as `(id, message)`."""
+        head = self._head(as_of)
+        if head is None:
+            return []
+        rows = self._run(lambda con: con.execute(
+            f'SELECT id, message FROM "{head.table}" ORDER BY depth').fetchall())
+        return [(i, m or "") for i, m in rows]
+
+    @_reading
+    def counts(self, as_of: str | None = None) -> tuple[Defn, int]:
+        """The definition and the number of entered cells as of a head."""
+        head = self._head(as_of)
+        if head is None:
+            return Defn({}, {}, {}), 0
+        n = self._run(lambda con: con.execute(
+            f'SELECT count(*) FROM (SELECT t.cleared, row_number() OVER (PARTITION BY t.item, t.key ORDER BY k.depth DESC) AS rn '
+            f'FROM "cell" t JOIN "{head.table}" k ON t."commit" = k.id) WHERE rn = 1 AND NOT cleared').fetchone()[0])
+        return self.definition(as_of), n
+
+    # == one cell ==
+    def _one(self, head: _Head, item: str, key: str) -> dict[str, Any]:
+        """The value of one cell as of a head, entered or calculated: `{v}` plus `nil` or `err`."""
+        flt = "(t.item = ? AND t.key = ?)"
+        sql = (f"WITH {self._resolved(head.table, flt, flt)} SELECT state, v, err FROM r "
+               "WHERE state IN ('value', 'nil', 'error')")
+        rows = self._run(lambda con: con.execute(sql, [item, key, item, key]).fetchall())
+        if not rows:
+            return {"v": None}
+        state, v, err = rows[0]
+        return {"v": _decode(v), **({"nil": True} if state == "nil" else {}), **({"err": err} if state == "error" else {})}
+
+    @_reading
+    def read_cell(self, item: str, coords: Mapping[str, str], as_of: str | None = None) -> dict[str, Any]:
+        """One cell with what is behind it. `history` is every version of the cell along the head's ancestry, oldest
+        first (`commit`, `message`, `value`, `nil`, `source`, `cleared`). A calculated cell has its `formula`, its value
+        and `reads`, the cells it reads with their values; an entered cell has its value and source."""
+        head = self._head(as_of)
+        if head is None:
+            raise UnknownRef(f"{self.name}: no commit yet")
+        defn = self.definition(as_of)
+        spec = defn.item(item)
+        if set(coords) != set(spec["dims"]):
+            raise ValueError(f"{item} takes coords for ({', '.join(spec['dims'])}), got ({', '.join(coords)})")
+        coords = {d: str(coords[d]) for d in spec["dims"]}
+        key = ckey(coords[d] for d in spec["dims"])
+        rows = self._run(lambda con: con.execute(
+            f'SELECT t."commit", k.message, t.value, t.source, t.cleared FROM "cell" t JOIN "{head.table}" k '
+            'ON t."commit" = k.id WHERE t.item = ? AND t.key = ? ORDER BY k.depth',
+            [item, key]).fetchall())
+        history = [{"commit": c, "message": m or "", "value": _decode(v), "nil": v is None and not cleared,
+                    "source": _decode(src), "cleared": bool(cleared)} for c, m, v, src, cleared in rows]
+        last = history[-1] if history and not history[-1]["cleared"] else None
+        own = last["value"] if last and isinstance(last["value"], dict) and "formula" in last["value"] else None
+        out: dict[str, Any] = {"item": item, "coords": coords, "history": history,
+                               "formula": _formula_text(own["formula"]) if own else _formula_text(spec.get("formula"))}
+        if own is not None or (last is None and spec.get("formula") is not None):   # by its own formula or the item's
+            now = self._one(head, item, key)
+            out |= {"kind": "calc", "v": now["v"], "err": now.get("err"), "reads": [],
+                    **({"nil": True} if now.get("nil") else {})}
+            model = defn.model()
+            with self._lock:
+                model.seed(replace=True)
+                if own is not None:
+                    model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
+                reads = model.cell_reads(item, **coords)
+                model.seed(replace=True)
+                sources = [(s, dict(zip(model.items[s].dims, labels, strict=True)), ckey(labels)) for s, labels in reads]
+            for s_item, s_coords, s_key in sources:
+                out["reads"].append({"item": s_item, "coords": s_coords, **self._one(head, s_item, s_key)})
+            return out
+        out |= {"kind": "entered", "v": last["value"] if last else None, **({"nil": True} if last and last["nil"] else {}),
+                "source": last["source"] if last else None}
+        return out
+
+    # == checks ==
+    @_reading
+    def check_failures(self, as_of: str | None = None) -> list[dict[str, Any]]:
+        """The failing runs of the checks as of a head: `{check_id, at, why, cells}`."""
+        head = self._head(as_of)
+        if head is None:
+            return []
+        defn = self.definition(as_of)
+        rows = self._run(lambda con: con.execute(
+            "SELECT check_id, run_key, why, cells FROM (SELECT t.check_id, t.run_key, t.why, t.cells, t.passed, "
+            "row_number() OVER (PARTITION BY t.check_id, t.run_key ORDER BY k.depth DESC) AS rn "
+            f'FROM check_run t JOIN "{head.table}" k ON t."commit" = k.id) WHERE rn = 1 AND NOT passed '
+            "ORDER BY check_id, run_key").fetchall())
+        return [{"check_id": c, "at": dict(json.loads(rk)), "why": why, "cells": _decode(cells)}
+                for c, rk, why, cells in rows if c in defn.checks]
+
+    @_reading
+    def check_history(self, check_id: str, as_of: str | None = None) -> list[dict[str, Any]]:
+        """Every recorded result of one check along a head's ancestry, oldest first:
+        `{commit, message, at, passed, why, cells}`."""
+        head = self._head(as_of)
+        if head is None:
+            return []
+        rows = self._run(lambda con: con.execute(
+            f'SELECT t."commit", k.message, t.run_key, t.passed, t.why, t.cells FROM check_run t JOIN "{head.table}" k '
+            'ON t."commit" = k.id WHERE t.check_id = ? ORDER BY k.depth, t.run_key',
+            [check_id]).fetchall())
+        if not rows and check_id not in self.definition(as_of).checks:
+            raise errors.UnknownItem(f"no check {check_id!r}")
+        return [{"commit": c, "message": m or "", "at": dict(json.loads(rk)), "passed": p, "why": why, "cells": _decode(cells)}
+                for c, m, rk, p, why, cells in rows]
