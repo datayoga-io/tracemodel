@@ -32,7 +32,6 @@ import itertools
 import json
 import tempfile
 import threading
-import warnings
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -46,7 +45,7 @@ from ..values import NIL
 from . import NotCalculated, Store, UnknownModel
 
 SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS model(name VARCHAR PRIMARY KEY, title VARCHAR, position INT, calc_commit INT)",
+    "CREATE TABLE IF NOT EXISTS model(name VARCHAR PRIMARY KEY, title VARCHAR, position INT, calc_commit INT, def_version INT)",
     "CREATE TABLE IF NOT EXISTS dimension(model VARCHAR, position INT, name VARCHAR, def VARIANT)",
     "CREATE TABLE IF NOT EXISTS item(model VARCHAR, position INT, name VARCHAR, def VARIANT)",
     "CREATE TABLE IF NOT EXISTS check_def(model VARCHAR, position INT, id VARCHAR, def VARIANT)",
@@ -57,7 +56,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS check_run(model VARCHAR, check_id VARCHAR, run_key VARCHAR, passed BOOLEAN, why VARCHAR, cells VARCHAR, commit_id INT)",
 )
 TABLES = {"model", "dimension", "item", "check_def", "cell", "commit_info", "calc", "edge", "check_run"}
-MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is not tracked
+MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is refused: an untracked cell would leave its readers wrong
 CHUNK = 20_000               # cells calculated together: what bounds a batch's memory
 FORMAT = "tracemodel/2"
 
@@ -82,6 +81,8 @@ class _Definition:
 
     model: tm.Model
     dims: dict[str, list[str]]
+    version: int = 0
+    formulas: dict[str, Any] = None   # cell formulas parsed once, by their stored text
 
 
 class DuckStore(Store):
@@ -110,10 +111,13 @@ class DuckStore(Store):
     # == the definition, without values ==
     def _definition(self, name: str) -> _Definition:
         """The model's definition as a `Model` with no values, kept for this connection. Raises `UnknownModel`."""
+        row = self.con.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()
+        if row is None:
+            raise UnknownModel(name)
         got = self._defs.get(name)
-        if got is None:
+        if got is None or got.version != row[0]:   # another connection may have replaced the model since
             data = self._definition_data(self.con, name)   # the writer's own connection: a cursor sees only what is committed
-            got = self._defs[name] = _Definition(tm.Model.from_dict(data), {i["name"]: list(i["dims"]) for i in data["items"]})
+            got = self._defs[name] = _Definition(tm.Model.from_dict(data), {i["name"]: list(i["dims"]) for i in data["items"]}, row[0], {})
         return got
 
     # == writing ==
@@ -133,14 +137,14 @@ class DuckStore(Store):
             c = self.con
             c.execute("BEGIN")
             try:
-                kept = c.execute("SELECT position FROM model WHERE name = ?", [name]).fetchall()   # a re-import keeps its place
+                kept = c.execute("SELECT position, def_version FROM model WHERE name = ?", [name]).fetchall()   # a re-import keeps its place
                 for t, col in (("dimension", "model"), ("item", "model"), ("check_def", "model"), ("cell", "model"),
                                ("commit_info", "model"), ("calc", "model"), ("edge", "model"), ("check_run", "model"),
                                ("model", "name")):
                     c.execute(f"DELETE FROM {t} WHERE {col} = ?", [name])
                 self._defs.pop(name, None)
                 position = kept[0][0] if kept else c.execute("SELECT coalesce(max(position), 0) + 1 FROM model").fetchone()[0]
-                c.execute("INSERT INTO model VALUES (?, ?, ?, NULL)", [name, title or name, position])
+                c.execute("INSERT INTO model VALUES (?, ?, ?, NULL, ?)", [name, title or name, position, (kept[0][1] or 0) + 1 if kept else 1])
                 for table, key, rows in (("dimension", "name", definition["dimensions"]), ("item", "name", definition["items"]),
                                          ("check_def", "id", definition["checks"])):
                     self._bulk(table, name, [{"position": i, "name": r[key], "def": r} for i, r in enumerate(rows)],
@@ -149,7 +153,8 @@ class DuckStore(Store):
                 n = self._cells(name, dims, values, commit=None)
                 latest = c.execute("SELECT coalesce(max(commit_id), 1) FROM cell WHERE model = ?", [name]).fetchone()[0]
                 said = list(commits or [])
-                for i in range(1, max(latest, len(said)) + 1):
+                latest = max(latest, len(said))
+                for i in range(1, latest + 1):
                     c.execute("INSERT INTO commit_info VALUES (?, ?, ?)", [name, i, said[i - 1] if i <= len(said) else ""])
                 self._load_calculated(name, latest)
                 c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [latest, name])
@@ -279,10 +284,11 @@ class DuckStore(Store):
                 for x in labels:
                     total *= len(x)
                 if total > MAX_CALC_CELLS:
-                    warnings.warn(f"{name}: {item} has more than {MAX_CALC_CELLS:,} cells to calculate; none are kept", stacklevel=4)
-                else:
-                    for combo in itertools.product(*labels):
-                        yield item, tuple(str(x) for x in combo)
+                    raise ValueError(f"{name}: {item} has {total:,} cells to calculate, over the limit of {MAX_CALC_CELLS:,} "
+                                     "(raise tracemodel.store.duck.MAX_CALC_CELLS): a cell that is not tracked would leave "
+                                     "the cells that read it wrong")
+                for combo in itertools.product(*labels):
+                    yield item, tuple(str(x) for x in combo)
             for k in by_item.get(item, ()):
                 yield item, tuple(json.loads(k))
 
@@ -300,6 +306,8 @@ class DuckStore(Store):
                 if not chunk:
                     continue
                 cell_results, _, reads, _ = self._compute(name, d, set(chunk), [], lambda k: not settled(k))
+                cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
+                _refuse_loops(cell_results, {(i, tuple(json.loads(x))) for i, xs in by_item.items() for x in xs})
                 for k in cell_results:
                     written.setdefault(k[0], set()).add(ckey(k[1]))
                 self._store_cells(name, commit, cell_results, reads, fresh=True, formula_changed=())
@@ -335,6 +343,7 @@ class DuckStore(Store):
                 continue
             cell_results, _, reads, _ = self._compute(name, d, chunk, [], lambda k: k in remaining)
             remaining.difference_update(cell_results)
+            _refuse_loops(cell_results, own_formula)
             # a cell whose own formula was written or replaced gets its edges rewritten; the others keep theirs
             self._store_cells(name, commit, cell_results, reads, fresh=False,
                               formula_changed=own_formula & set(cell_results))
@@ -401,7 +410,7 @@ class DuckStore(Store):
                 cell_results[k] = ("nil", None) if v is tm.NIL else ("value", _plain(v))
             except errors.MissingValue:
                 cell_results[k] = ("missing", None)
-            except errors.TraceModelError as e:
+            except Exception as e:   # noqa: BLE001 - a formula can fail any way Python can; that is the cell's error
                 cell_results[k] = ("error", f"{type(e).__name__}: {e}")
         run_results: dict[tuple[str, str], tuple[str, list[dict[str, Any]]] | None] = {}
         for cid, at in runs:
@@ -435,7 +444,12 @@ class DuckStore(Store):
                 if row is None:
                     kinds[k] = ("item",) if model.items[item].formula is not None else ("none",)
                 elif row[3]:
-                    f = tm.model._value_from_data(json.loads(row[1]))
+                    text = row[1]
+                    f = d.formulas.get(text)
+                    if f is None:
+                        if len(d.formulas) > 5000:
+                            d.formulas.clear()
+                        f = d.formulas[text] = tm.model._value_from_data(json.loads(text))
                     kinds[k] = ("formula", f)
                     model.seed(entered=[(item, coords, f)])
                 else:
@@ -672,20 +686,22 @@ class DuckStore(Store):
         own = last["value"] if last and isinstance(last["value"], dict) else None
         out: dict[str, Any] = {"item": item, "coords": coords, "history": history,
                                "formula": _formula_text(own["formula"]) if own else _formula_text(definition.get("formula"))}
-        calc = cur.execute("SELECT state, to_json(value), err FROM calc WHERE model = ? AND item = ? AND ckey = ? "
-                           "ORDER BY commit_id DESC LIMIT 1", [name, item, k]).fetchall()
-        if calc and calc[0][0] != "entered" and (own is not None or last is None or definition.get("formula") is not None):
-            state, value, err = calc[0]
+        if own is not None or (last is None and definition.get("formula") is not None):   # calculated: by its own formula or the item's
+            calc = cur.execute("SELECT state, to_json(value), err FROM calc WHERE model = ? AND item = ? AND ckey = ? "
+                               "ORDER BY commit_id DESC LIMIT 1", [name, item, k]).fetchall()
+            state, value, err = calc[0] if calc else ("missing", None, None)
             out |= {"kind": "calc", "v": json.loads(value) if value else None, "err": err, "reads": [],
                     **({"nil": True} if state == "nil" else {})}
-            model = self._definition(name).model
-            model.seed(replace=True)
-            if own is not None:
-                model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
-            for s_item, s_labels in model.cell_reads(item, **{x: str(coords[x]) for x in definition["dims"]}):
-                s_coords = dict(zip(model.items[s_item].dims, s_labels))
+            with self._lock:   # the definition model is shared with the writer
+                model = self._definition(name).model
+                model.seed(replace=True)
+                if own is not None:
+                    model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
+                reads = model.cell_reads(item, **{x: str(coords[x]) for x in definition["dims"]})
+                model.seed(replace=True)
+                sources = [(s_item, dict(zip(model.items[s_item].dims, s_labels)), s_labels) for s_item, s_labels in reads]
+            for s_item, s_coords, s_labels in sources:
                 out["reads"].append({"item": s_item, "coords": s_coords, **self._latest(cur, name, s_item, ckey(s_labels))})
-            model.seed(replace=True)
             return out
         out |= {"kind": "entered", "v": last["value"] if last else None, **({"nil": True} if last and last["nil"] else {}),
                 "source": last["source"] if last else None}
@@ -712,6 +728,15 @@ class DuckStore(Store):
                     "SELECT check_id, run_key, why, cells FROM ("
                     "SELECT *, row_number() OVER (PARTITION BY check_id, run_key ORDER BY commit_id DESC) AS r FROM check_run WHERE model = ?"
                     ") WHERE r = 1 AND NOT passed", [name]).fetchall()]
+
+
+def _refuse_loops(results: dict[Key, tuple[str, Any]], formula_cells: set[Key]) -> None:
+    """A cell formula that reads itself through other cells is a mistake in what was written: refuse the write, as
+    `set_value` refuses it in a model."""
+    for k in formula_cells:
+        state = results.get(k)
+        if state is not None and state[0] == "error" and "circular formula" in str(state[1]):
+            raise errors.DefinitionError(str(state[1]).split(": ", 1)[-1])
 
 
 def _plain(v: Any) -> Any:

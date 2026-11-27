@@ -167,12 +167,12 @@ def test_a_check_goes_from_passing_to_failing_and_back(store):
     assert store.check_failures("m") == []
 
 
-def test_an_item_over_the_size_cap_is_skipped_with_a_warning_and_the_rest_loads(store, monkeypatch):
+def test_an_item_over_the_size_cap_is_refused_rather_than_left_untracked(store, monkeypatch):
     from tracemodel.store import duck
     monkeypatch.setattr(duck, "MAX_CALC_CELLS", 1)
-    with pytest.warns(UserWarning, match="more than 1 cells"):
+    with pytest.raises(ValueError, match="over the limit"):
         store.import_model("m", model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
-    assert got(store, "a") == {("a", "Q1"): 2, ("a", "Q2"): 5}
+    assert store.models() == []                                       # and nothing of it was kept
 
 
 def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path, monkeypatch):
@@ -204,3 +204,86 @@ def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path
             sizes[companies] = (sum(seen), written)
     assert sizes[4] == sizes[40]
     assert edge_deletes == []      # a plain value write never scans the dependency graph to rewrite edges
+
+
+def test_a_second_connection_that_replaced_the_model_is_seen_by_the_first(tmp_path):
+    path = tmp_path / "v.duckdb"
+    with DuckStore(path, write=True) as a:
+        a.import_model("m", model(), [r("a", "Q1", 2)])
+        a.append("m", [r("a", "Q1", 3)])
+        b = DuckStore(path, write=True)
+        redefined = tm.Model()
+        redefined.add_dimension("t", ["Q1", "Q2"])
+        redefined.add_item("a", ("t",))
+        redefined.add_item("d", ("t",), formula='lambda x: x["a"] * 100')
+        b.import_model("m", redefined.to_dict(), [r("a", "Q1", 1)])
+        a.append("m", [r("a", "Q1", 3)])
+        assert [c["v"] for c in a.read_cells("m", ["d"])] == [300]
+        b.close()
+
+
+def test_more_commit_messages_than_commits_with_cells_still_reads(store):
+    store.import_model("m", model(), [r("a", "Q1", 2)], commits=["one", "two", "three"])
+    assert got(store, "a") == {("a", "Q1"): 2} and store.commits("m")[-1] == (3, "three")
+    store.append("m", [r("a", "Q1", 4)])
+    assert got(store, "d")[("d", "Q1")] == 8
+
+
+def test_a_loop_through_cell_formulas_is_refused(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("p", ("t",))
+    m.add_item("q", ("t",))
+    store.import_model("m", m.to_dict(), [r("p", "Q1", 1)])
+    store.append("m", [{"line_item": "p", "coords": {"t": "Q1"}, "formula": 'lambda x: x["q"]', "source": {}}])
+    with pytest.raises(tm.errors.DefinitionError, match="circular"):
+        store.append("m", [{"line_item": "q", "coords": {"t": "Q1"}, "formula": 'lambda x: x["p"]', "source": {}}])
+    assert store.repo("m") and store.commits("m") == [(1, ""), (2, "")]   # the file is still one the model loads
+
+
+def test_read_cell_of_a_formula_cell_with_no_value_says_calculated(loaded):
+    loaded.append("m", [r("a", "Q1", 0)])                             # b divides by zero: no value
+    cell = loaded.read_cell("m", "b", {"t": "Q1"})
+    assert cell["kind"] == "calc" and cell["v"] is None and cell["reads"][0]["item"] == "a"
+
+
+def test_any_error_in_a_formula_is_that_cells_error_not_the_writes(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: [1, 2][int(x["a"])]')
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
+    store.append("m", [r("a", "Q1", 5)])
+    (cell,) = [c for c in store.read_cells("m", ["b"])]
+    assert "IndexError" in cell["err"]
+
+
+def test_reading_a_cell_while_writing_does_not_disturb_the_write(loaded):
+    stop = threading.Event()
+
+    def read():
+        while not stop.is_set():
+            loaded.read_cell("m", "c", {"t": "Q2"})
+
+    t = threading.Thread(target=read)
+    t.start()
+    try:
+        for v in range(1, 40):
+            loaded.append("m", [r("a", "Q1", v)])
+    finally:
+        stop.set()
+        t.join()
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [78]
+
+
+def test_a_batch_writes_each_cell_once_even_when_an_input_errors(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("e", ("t",), formula='lambda x: [1][int(x["a"])]')     # IndexError for a = 5
+    m.add_item("z", ("t",), formula='lambda x: x["e"] + 1')
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 5), r("a", "Q2", 0)])
+    rows = store.con.execute("SELECT item, ckey, count(*) FROM calc WHERE model = 'm' GROUP BY ALL HAVING count(*) > 1").fetchall()
+    assert rows == []
+    assert store.con.execute("SELECT count(*) FROM (SELECT dst_item, dst_key, src_item, src_key, count(*) FROM edge WHERE model = 'm' "
+                             "GROUP BY ALL HAVING count(*) > 1)").fetchone()[0] == 0
