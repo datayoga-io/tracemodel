@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 import threading
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,7 @@ from ..errors import TraceModelError
 from ..lockfile import DEFAULT_TIMEOUT
 from ..ops import Op
 from ..repo import CommitInfo
-from . import Store, UnknownModel, commit, load
+from . import Store, UnknownModel, commit, compact, load
 from .index import Health, HealthReport, IndexProblem, check_health
 from .query import Query
 
@@ -160,12 +161,17 @@ class LogStore(Store):
         writer lock, and every formula cell and check is calculated in chunks, so memory is a chunk's however many rows
         there are. Refused, with nothing written, for a model that already has a definition (a bulk update of an existing
         model is not supported yet), a cell given twice, or a row or definition that does not apply. The message is
-        `message`, else "Load <name>". The load does not compact the tail it leaves (the next commit does)."""
+        `message`, else "Load <name>". The tail a load leaves is compacted into segments before this returns, so a reader
+        never holds it whole."""
         path = model_dir(self.root, name)
         if not (path / "log.ndjson").is_file():
             commit.create(path, self.timeout)
         writer = commit.Writer(path, self.timeout, self.retries, self._clock)
         info = load.load(path, name, definition, rows, (message or "").strip() or f"Load {name}", author=author, writer=writer)
+        try:   # the load is published; compaction is housekeeping
+            compact.maybe_compact(path, timeout=self.timeout)
+        except Exception as e:   # noqa: BLE001
+            warnings.warn(f"compaction after a load failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
         return info
 
     def commit(self, name: str, ops: Iterable[Op | Mapping[str, Any]], message: str, *, author: str, branch: str = "main",

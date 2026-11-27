@@ -189,6 +189,17 @@ def test_the_commit_message_is_the_message_else_the_last_of_commits_else_load_na
     assert [m for _, m in store.commits("c")] == ["said"]
 
 
+def test_the_tail_a_load_leaves_is_compacted_before_it_returns(tmp_path):
+    """A reader holds a tail in memory, so a load turns its tail into segments, whatever its size."""
+    _, d, rows = sample(tmp_path)
+    store = LogStore(tmp_path / "root")
+    store.load(NAME, d, rows, "Load", author="t")
+    manifest = ix.read_manifest(model_dir(tmp_path))
+    assert manifest.segments and len(manifest.tails) == 1       # the load's tail became segments; an empty tail is left
+    assert ix.check_health(model_dir(tmp_path)).state is Health.Current
+    assert len(store.read_cells(NAME, [i["name"] for i in d["items"]])) >= len(rows)
+
+
 def test_import_model_returns_the_number_of_cells(tmp_path):
     _, d, rows = sample(tmp_path)
     store = LogStore(tmp_path / "root")
