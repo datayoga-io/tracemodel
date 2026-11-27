@@ -1,0 +1,152 @@
+"""The write path of the DuckDB store: what a change does to calculated values, and what it must not do."""
+
+import threading
+from datetime import date
+
+import pytest
+
+duckdb = pytest.importorskip("duckdb")
+
+import tracemodel as tm
+from tracemodel.store import UnknownModel
+from tracemodel.store.duck import DuckStore
+
+
+@pytest.fixture
+def store(tmp_path):
+    with DuckStore(tmp_path / "w.duckdb", write=True) as s:
+        yield s
+
+
+def model():
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: 10 / x["a"]')   # missing when a is 0
+    m.add_item("c", ("t",), formula='lambda x: x["b"] + 1')
+    m.add_item("d", ("t",), formula='lambda x: x["a"] * 2')
+    return m.to_dict()
+
+
+def r(item, t, value, **extra):
+    return {"line_item": item, "coords": {"t": t}, "value": value, "source": {"d": "w"}, **extra}
+
+
+def got(store, *items):
+    return {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", items or ["a", "b", "c", "d"])}
+
+
+@pytest.fixture
+def loaded(store):
+    store.import_model("m", model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
+    return store
+
+
+def test_a_cell_that_becomes_missing_leaves_no_stale_value_and_its_dependents_follow(loaded):
+    assert got(loaded)[("c", "Q1")] == 6
+    loaded.append("m", [r("a", "Q1", 0)])
+    now = got(loaded)
+    assert ("b", "Q1") not in now and ("c", "Q1") not in now        # b divides by zero: missing, and so is c
+    assert now[("d", "Q1")] == 0 and now[("b", "Q2")] == 2
+    loaded.append("m", [r("a", "Q1", 5)])
+    assert got(loaded)[("c", "Q1")] == 3                              # and it comes back
+
+
+def test_an_appended_cell_formula_is_calculated_and_its_dependents_follow(loaded):
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {"d": "w"}}])
+    now = got(loaded)
+    assert now[("b", "Q1")] == 100 and now[("c", "Q1")] == 101
+    loaded.append("m", [r("a", "Q1", 1)])                              # a later change to a does not touch it
+    assert got(loaded)[("b", "Q1")] == 100
+
+
+def test_a_cell_formula_replaced_by_a_value_stops_being_calculated(loaded):
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {}}])
+    loaded.append("m", [r("b", "Q1", 7)])
+    cells = [c for c in loaded.read_cells("m", ["b"]) if c["coords"] == {"t": "Q1"}]
+    assert [c["v"] for c in cells] == [7]                             # one row, the entered one
+    loaded.append("m", [r("a", "Q1", 1)])
+    assert got(loaded)[("b", "Q1")] == 7 and got(loaded)[("c", "Q1")] == 8
+
+
+def test_an_entered_value_over_a_formula_is_listed_once(loaded):
+    loaded.append("m", [r("d", "Q1", 99)])
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [99]
+    loaded.append("m", [r("a", "Q1", 4)])
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [99]
+
+
+def test_two_rows_for_one_cell_in_a_write_take_the_last(loaded):
+    loaded.append("m", [r("a", "Q1", 4), r("a", "Q1", 9)])
+    assert got(loaded)[("a", "Q1")] == 9 and got(loaded)[("d", "Q1")] == 18
+
+
+def test_a_bad_row_leaves_the_file_as_it_was(loaded):
+    before = got(loaded)
+    with pytest.raises(tm.errors.TraceModelError):
+        loaded.append("m", [r("a", "Q1", 3), r("a", "Q9", 1)])
+    assert got(loaded) == before and loaded.commits("m") == [(1, "")]
+
+
+def test_a_write_to_an_unknown_model_is_refused(store):
+    with pytest.raises(UnknownModel):
+        store.append("nope", [r("a", "Q1", 1)])
+
+
+def test_names_with_dots_and_quotes_are_just_names(store):
+    m = tm.Model()
+    m.add_dimension("a.b", ["it's", "x y"])
+    m.add_item("n", ("a.b",))
+    m.add_item("twice", ("a.b",), formula='lambda x: x["n"] * 2')
+    store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {"a.b": "it's"}, "value": 3, "source": {}}])
+    store.append("m", [{"line_item": "n", "coords": {"a.b": "x y"}, "value": 4, "source": {}}])
+    cell = store.read_cell("m", "twice", {"a.b": "x y"})
+    assert cell["v"] == 8 and cell["reads"][0]["v"] == 4
+    assert store.read_cell("m", "n", {"a.b": "it's"})["history"][0]["value"] == 3
+
+
+def test_a_date_item_calculates_from_its_stored_text(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("start", ("t",), dtype=date)
+    m.add_item("end", ("t",), dtype=date, formula='lambda x: x["start"] + timedelta(days=30)')
+    store.import_model("m", m.to_dict(), [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-01-01", "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["end"])] == ["2026-01-31"]
+    store.append("m", [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-03-01", "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["end"])] == ["2026-03-31"]
+
+
+def test_two_stores_on_one_file_never_share_a_commit_number(tmp_path):
+    path = tmp_path / "shared.duckdb"
+    with DuckStore(path, write=True) as one:
+        one.import_model("m", model(), [r("a", "Q1", 2)])
+        two = DuckStore(path, write=True)
+        numbers, errors = [], []
+
+        def write(s, v):
+            try:
+                numbers.append(s.append("m", [r("a", "Q1", v)]))
+            except Exception as e:   # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=write, args=(s, v)) for s, v in ((one, 3), (two, 4), (one, 5), (two, 6))]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert not errors and sorted(numbers) == [2, 3, 4, 5]
+        two.close()
+
+
+def test_a_failed_load_keeps_the_model_it_would_have_replaced(store):
+    store.import_model("m", model(), [r("a", "Q1", 2)])
+    with pytest.raises(ValueError):
+        store.import_model("m", model(), [{"line_item": "a", "coords": {"nope": "Q1"}, "value": 1, "source": {}}])
+    assert got(store)[("a", "Q1")] == 2
+
+
+def test_a_write_does_not_load_the_model(loaded, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("a write replayed the model")
+    monkeypatch.setattr(DuckStore, "repo", boom)
+    monkeypatch.setattr(DuckStore, "cells", boom)
+    loaded.append("m", [r("a", "Q1", 3)])
+    assert got(loaded)[("c", "Q1")] == 10 / 3 + 1

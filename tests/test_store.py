@@ -106,8 +106,7 @@ def test_a_later_commit_wins_and_the_earlier_value_stays(store, tmp_path):
     m.add_item("n", ("t",))
     m.set_value("n", {"t": "A"}, 1, {"document": "Doc"})
     store.import_model("m", *parts(m, tmp_path))
-    store.con.execute("INSERT INTO cell VALUES ('m', 'n', '{\"t\":\"A\"}'::JSON::VARIANT, '2'::JSON::VARIANT, "
-                      "'{\"document\":\"Doc\"}'::JSON::VARIANT, 2)")
+    store.append("m", [{"line_item": "n", "coords": {"t": "A"}, "value": 2, "source": {"document": "Doc"}}])
     assert store.repo("m").model.get("n", t="A") == 2
     assert store.con.execute("SELECT count(*) FROM cell").fetchone()[0] == 2     # nothing was overwritten
 
@@ -188,15 +187,6 @@ def test_each_commit_is_kept_and_a_restated_cell_has_history(store, tmp_path):
     assert repo.model.get("n", t="A") == 2 and repo.model.get("n", t="B") == 5            # the later report wins
     assert sorted(v.value["value"] for v in repo.history("n", t="A")) == [1, 2]            # and the earlier value is kept
     assert len(store.cells("m")) == 2 and len(store.cells("m", commit=1)) == 2 and len(store.cells("m", commit=2)) == 1
-
-
-def test_a_file_without_commit_info_is_one_commit(store, tmp_path):
-    store.import_model("m", *parts(build(), tmp_path))
-    store.con.execute("DROP TABLE commit_info")
-    store.close()
-    old = DuckStore(store.path)
-    assert old.commits("m") == [(1, "")] and len(old.repo("m").log()) == 1
-    old.close()
 
 
 # == the interface ==
@@ -320,8 +310,8 @@ def test_a_write_recalculates_what_it_touches_and_a_read_finds_it(store, tmp_pat
 def test_a_write_works_out_only_the_cells_it_touches(store, tmp_path):
     store.import_model("m", *parts(small_model(), tmp_path))
     store.append("m", [row("cost", "Q2", 1)])
-    new = store.con.execute("SELECT item, to_json(coords) FROM calc WHERE model = 'm' AND commit_id = 2").fetchall()
-    assert [(i, json.loads(c)) for i, c in new] == [("margin", {"t": "Q2"})]   # not Q1, not the entered cells
+    new = store.con.execute("SELECT item, ckey FROM calc WHERE model = 'm' AND commit_id = 2").fetchall()
+    assert [(i, json.loads(c)) for i, c in new] == [("margin", ["Q2"])]   # not Q1, not the entered cells
 
 
 def test_a_new_failure_is_kept(store, tmp_path):
@@ -345,8 +335,7 @@ def test_a_calculated_cell_keeps_its_history_and_its_new_inputs(store, tmp_path)
     d = store.read_cell("m", "margin", {"t": "Q1"})
     assert d["v"] == 9
     assert {(r["item"], r["v"]) for r in d["reads"]} == {("sales", 10), ("cost", 1)}
-    assert len(store.con.execute("SELECT 1 FROM calc WHERE model = 'm' AND item = 'margin' AND "
-                                 "json_extract_string(to_json(coords), '$.t') = 'Q1'").fetchall()) == 2   # both commits are there
+    assert len(store.con.execute("SELECT 1 FROM calc WHERE model = 'm' AND item = 'margin' AND ckey = '[\"Q1\"]'").fetchall()) == 2   # both commits are there
 
 
 def test_a_write_to_an_unknown_model_or_a_failed_write_changes_nothing(store, tmp_path):

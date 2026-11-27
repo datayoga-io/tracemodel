@@ -32,11 +32,15 @@ from typing import Any, Self
 from .. import ops as tm_ops
 from ..repo import Repo
 
-__all__ = ["Store", "UnknownModel"]
+__all__ = ["NotCalculated", "Store", "UnknownModel"]
 
 
 class UnknownModel(KeyError):
     """No model of that name in the store."""
+
+
+class NotCalculated(RuntimeError):
+    """The model's calculated values are not current as of its latest commit, so a read would be wrong."""
 
 
 class Store(ABC):
