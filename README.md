@@ -10,6 +10,10 @@ tracemodel lets you build a financial model in Python in which every number has 
 a source you can open, and rules that check it. It also gives AI agents a fixed definition to fill: the agent
 writes values, and the model keeps them consistent and checks them.
 
+> **Alpha software.** tracemodel is still in alpha. The persistent storage formats (the definition and values files,
+> the commit log and the DuckDB store) are still changing and may not be backwards compatible between versions.
+> Pin the version you use, and expect to re-export or re-load stored models when you upgrade.
+
 ```bash
 pip install pytracemodel     # Python 3.12 or later; add "[excel]" for model.to_excel, "[duckdb]" for a store
 ```
