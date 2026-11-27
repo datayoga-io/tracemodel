@@ -150,3 +150,57 @@ def test_a_write_does_not_load_the_model(loaded, monkeypatch):
     monkeypatch.setattr(DuckStore, "cells", boom)
     loaded.append("m", [r("a", "Q1", 3)])
     assert got(loaded)[("c", "Q1")] == 10 / 3 + 1
+
+
+def test_a_check_goes_from_passing_to_failing_and_back(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: x["a"] * 2')
+    m.add_check("small", 'lambda x: x["b"] < 10', coords={"t": "Q1"})
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
+    assert store.check_failures("m") == []
+    store.append("m", [r("a", "Q1", 9)])
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "small" and failure["at"] == {"t": "Q1"} and "18" in failure["why"]
+    store.append("m", [r("a", "Q1", 2)])
+    assert store.check_failures("m") == []
+
+
+def test_an_item_over_the_size_cap_is_skipped_with_a_warning_and_the_rest_loads(store, monkeypatch):
+    from tracemodel.store import duck
+    monkeypatch.setattr(duck, "MAX_CALC_CELLS", 1)
+    with pytest.warns(UserWarning, match="more than 1 cells"):
+        store.import_model("m", model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
+    assert got(store, "a") == {("a", "Q1"): 2, ("a", "Q2"): 5}
+
+
+def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path, monkeypatch):
+    """The cells a one-cell write classifies and the calculated rows it adds do not grow with the model."""
+    seen, edge_deletes = [], []
+    original = DuckStore._classify
+    monkeypatch.setattr(DuckStore, "_drop_edges", lambda self, name, keys: edge_deletes.append(len(keys)))
+
+    def count(self, name, d, keys, kinds):
+        seen.append(len(keys))
+        return original(self, name, d, keys, kinds)
+
+    monkeypatch.setattr(DuckStore, "_classify", count)
+    sizes = {}
+    for companies in (4, 40):
+        m = tm.Model()
+        m.add_dimension("t", ["Q1", "Q2", "Q3"])
+        m.add_dimension("s", [f"c{i}" for i in range(companies)])
+        m.add_item("a", ("t", "s"))
+        m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
+        m.add_item("c", ("t", "s"), formula='lambda x: x["b"].lag("t") + 1')
+        rows = [{"line_item": "a", "coords": {"t": t, "s": f"c{i}"}, "value": 1, "source": {}}
+                for t in ("Q1", "Q2", "Q3") for i in range(companies)]
+        with DuckStore(tmp_path / f"{companies}.duckdb", write=True) as s:
+            s.import_model("m", m.to_dict(), rows)
+            seen.clear()
+            s.append("m", [{"line_item": "a", "coords": {"t": "Q1", "s": "c0"}, "value": 5, "source": {}}])
+            written = s.con.execute("SELECT count(*) FROM calc WHERE model = 'm' AND commit_id = 2").fetchone()[0]
+            sizes[companies] = (sum(seen), written)
+    assert sizes[4] == sizes[40]
+    assert edge_deletes == []      # a plain value write never scans the dependency graph to rewrite edges

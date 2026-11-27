@@ -179,7 +179,7 @@ class DuckStore(Store):
                 changed = list(entered)
                 had_formula = self._formula_cells(name, changed)
                 self._cells(name, d.dims, entered.values(), commit=commit)
-                self._recalculate(name, d, commit, changed, had_formula)
+                self._recalculate(name, d, commit, changed, had_formula | {k for k, row in entered.items() if "formula" in row})
                 c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
                 c.execute("COMMIT")
             except BaseException:
@@ -312,8 +312,9 @@ class DuckStore(Store):
                 _, run_results, _, run_reads = self._compute(name, d, set(), runs[i:i + CHUNK], lambda k: False)
                 self._store_runs(name, commit, run_results, run_reads, fresh=True)
 
-    def _recalculate(self, name: str, d: _Definition, commit: int, changed: list[Key], had_formula: set[Key]) -> None:
-        """Recalculate what a write of the `changed` cells reaches, and the check runs that read any of it."""
+    def _recalculate(self, name: str, d: _Definition, commit: int, changed: list[Key], own_formula: set[Key]) -> None:
+        """Recalculate what a write of the `changed` cells reaches, and the check runs that read any of it.
+        `own_formula` are the changed cells that had a formula of their own or have one now: only their edges change."""
         c = self.con
         c.execute("CREATE OR REPLACE TEMP TABLE _changed(item VARCHAR, ckey VARCHAR)")
         c.execute("INSERT INTO _changed SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[])",
@@ -327,7 +328,6 @@ class DuckStore(Store):
             "SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d ON e.src_item = d.item AND e.src_key = d.ckey "
             "WHERE e.model = ? AND e.dst_kind = 'check'", [name]).fetchall()]
         remaining = set(dirty)
-        changed_set = set(changed)
         todo = sorted(dirty)
         for i in range(0, len(todo), CHUNK):
             chunk = {k for k in todo[i:i + CHUNK] if k in remaining}
@@ -337,7 +337,7 @@ class DuckStore(Store):
             remaining.difference_update(cell_results)
             # a cell whose own formula was written or replaced gets its edges rewritten; the others keep theirs
             self._store_cells(name, commit, cell_results, reads, fresh=False,
-                              formula_changed=(changed_set | had_formula) & set(cell_results))
+                              formula_changed=own_formula & set(cell_results))
         for i in range(0, len(runs), CHUNK):
             _, run_results, _, run_reads = self._compute(name, d, set(), runs[i:i + CHUNK], lambda k: k in remaining)
             self._store_runs(name, commit, run_results, run_reads, fresh=False)

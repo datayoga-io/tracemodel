@@ -2,12 +2,16 @@
 
 ## Unreleased
 
-- **Read a stored model without loading it:** `DuckStore.read_cells(name, items)`, `read_cell(name, item, coords)` and
-  `check_failures(name)` answer from the file. Calculated values and failing checks are worked out when the model is
-  written, and kept, so reading a page costs the page and not the model, and no formula runs at read time.
-  `import_model` works out all of them; `DuckStore.append(name, rows, message)` adds a commit and recalculates only
-  the cells that read the changed ones, storing their new values with that commit (a calculated cell keeps its
-  history). `store.repo(name)` still loads the whole model, as does the writer.
+- **Writes recalculate only what they reach; reads never calculate:** `DuckStore.append(name, rows, message)` adds a
+  commit the way a spreadsheet edit works. It finds the cells that read the changed ones through a stored dependency
+  graph, calculates only those from the stored values of what they read, and stores the new values and the affected
+  checks under the new commit, in one transaction. Nothing is replayed and the model is not loaded, so a one-cell
+  change on a 73,000-cell model takes about 15 ms (it took 7.7 s). `import_model` is the same write run as a batch:
+  it calculates in chunks and holds a bounded number of cells. `DuckStore.read_cells(name, items)`,
+  `read_cell(name, item, coords)` and `check_failures(name)` are queries over what was stored (a page of 40 items in
+  about 15 ms); a calculated cell keeps its values per commit, and a model whose calculated values are not current
+  raises `NotCalculated` rather than reading as empty. `Model.seed`, `cell_reads`, `check_reads` and `run_check` are
+  the small public hooks this uses. `store.repo(name)` still loads the whole model.
 
 - **Keep models in a store:** `tracemodel.store.Store` is the interface for where models are kept between runs: a
   backend lists its models and reads and writes their definition, cells and commits, and `store.repo(name)` gives the

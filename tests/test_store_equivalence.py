@@ -123,3 +123,17 @@ def test_a_lagging_marker_is_refused_not_read_as_empty(tmp_path):
             s.read_cells("m", ["f"])
         with pytest.raises(NotCalculated):
             s.check_failures("m")
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_small_chunks_change_nothing(tmp_path, monkeypatch, seed):
+    """A load and a write in many tiny chunks (lag chains and aggregates cross the chunk boundaries) agree with the model."""
+    from tracemodel.store import duck
+    monkeypatch.setattr(duck, "CHUNK", 5)
+    rng = random.Random(100 + seed)
+    with DuckStore(tmp_path / "a.duckdb", write=True) as live:
+        live.import_model("m", definition(), entered_rows(rng))
+        assert close(everything(live), from_the_model(live)), (seed, "load")
+        for step in range(4):
+            live.append("m", a_write(rng))
+            assert close(everything(live), from_the_model(live)), (seed, step)

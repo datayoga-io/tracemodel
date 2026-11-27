@@ -13,9 +13,9 @@ A backend says how its models are kept. It does four reads and one write:
 
 `Store` builds `repo()` and `import_run()` from those, so a backend does not repeat them.
 
-`repo()` loads the whole model into memory. A backend that can answer without that also fills in `read_cells`,
-`read_cell` and `check_failures`: the values it keeps are already worked out, so a page of a large model costs the
-page, not the model.
+`repo()` loads the whole model into memory. A backend that can answer without that also fills in `append`,
+`read_cells`, `read_cell` and `check_failures`: it calculates when a model is written, so a page of a large model
+costs the page, not the model, and a change costs what it reaches, not the model.
 
 The DuckDB backend is `tracemodel.store.duck.DuckStore` (install with `pytracemodel[duckdb]`). It is not imported
 here, so this module needs no extra package.
