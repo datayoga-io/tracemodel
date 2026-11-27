@@ -39,6 +39,7 @@ import re
 import shutil
 import tempfile
 from collections.abc import Callable, Collection, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -890,8 +891,10 @@ class IndexBuilder:
         else:
             self.cur = _Def(self._formulas)
         for c in reversed(chain):
-            for op in self.def_ops.get(c, ()):
-                self._definition_op(op, c)
+            if self.def_ops.get(c):
+                with self.cur.model.transaction():   # a commit's ops apply together, as in `_apply`
+                    for op in self.def_ops[c]:
+                        self._definition_op(op, c)
         self.cursor = parent
 
     def _definition_op(self, op: Op, commit: str) -> None:
@@ -928,6 +931,19 @@ class IndexBuilder:
         cells: dict[Key, dict[str, Any]] = {}
         def_rows: list[dict[str, Any]] = []
         def_ops: list[Op] = []
+        # the commit's definition ops apply together, as `Repo` replays them: a formula may read an item added after it
+        grouped = d.model.transaction() if any(c.op.kind not in ("value.set", "value.clear") for c in changes) else nullcontext()
+        with grouped:
+            self._apply_changes(c, changes, changed, had_formula, cells, def_rows, def_ops)
+        if def_ops:
+            self.def_ops[c.id] = def_ops
+        self.rows.extend(def_rows)
+        self.rows.extend(cells.values())
+        self._calculate(c, changed, had_formula, def_ops)
+
+    def _apply_changes(self, c: Commit, changes: list[Change], changed: dict[Key, None], had_formula: dict[Key, bool],
+                       cells: dict[Key, dict[str, Any]], def_rows: list[dict[str, Any]], def_ops: list[Op]) -> None:
+        """Enter the commit's values as rows and apply its definition ops to the current definition."""
         for change in changes:
             op = change.op
             if op.kind in ("value.set", "value.clear"):
@@ -955,10 +971,10 @@ class IndexBuilder:
                 refused = self.cur.refused.get(op.key) if kind == "item" and op.new is not None else None
                 def_rows.append({"t": "definition", "kind": kind, "name": op.key, "definition": shown, "commit": c.id,
                                  "removed": op.new is None, "error": refused, "n": len(def_rows)})
-        if def_ops:
-            self.def_ops[c.id] = def_ops
-        self.rows.extend(def_rows)
-        self.rows.extend(cells.values())
+
+    def _calculate(self, c: Commit, changed: dict[Key, None], had_formula: dict[Key, bool], def_ops: list[Op]) -> None:
+        """Calculate what the commit's values and definition changes reach, and write the rows."""
+        d = self.cur
         own = {k for k in changed if had_formula[k] or self._formula_now(k)}
         cell_pass = any(op.kind not in ("check.set", "check.remove") for op in def_ops)
         todo = [k for k in changed if d.valid(k)]   # a cell entered and then dropped in this commit is not calculated

@@ -508,6 +508,9 @@ class Writer:
                     or (report.covered and ix._last_line_id(self.log_path, report.covered) != expect)):
                 ix.build_index(self.dir, timeout=self.timeout)   # not a log this index can be continued from
                 continue
+            from . import load  # a load that was appended and not published is derived again a chunk at a time
+            if load.repair(self):
+                continue
             log = LogFile(self.log_path, self.lock_path, self.timeout)
             records, end = log.read_from(report.covered)
             reader = ix.open_reader(self.dir)

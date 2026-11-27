@@ -423,6 +423,27 @@ class LogFile:
         with self.lock():
             self._append(records)
 
+    def append_file(self, source: str | Path, *, held: WriterLock, chunk: int = 1 << 20) -> int:
+        """Append the records already written as lines in the file `source` (a staged commit), `chunk` bytes at a time so
+        none of it is held in memory, then sync. The caller holds this log's lock (`held`) and has checked the log has
+        not moved since the records were named; refused, as `append` is, when the file changed since we last looked.
+        A crash part-way leaves changes with no commit after them, which the next reader drops. Returns the bytes added."""
+        if not held.held or held.path != self.lock_path:
+            raise LogError(f"append_file was given a lock that isn't held on {self.lock_path}")
+        size = self.path.stat().st_size if self.path.exists() else 0
+        if size != self._size:
+            raise LogError(f"{self.path} was written by someone else since it was opened; open the repo again")
+        added = 0
+        with open(self.path, "ab") as out, open(source, "rb") as src:
+            if not size:
+                added += out.write(_line({"kind": "header", "format": FORMAT}))
+            while piece := src.read(chunk):
+                added += out.write(piece)
+            out.flush()
+            os.fsync(out.fileno())
+        self._size = size + added
+        return added
+
     def _append(self, records: Iterable[Record]) -> None:
         size = self.path.stat().st_size if self.path.exists() else 0
         if size != self._size:

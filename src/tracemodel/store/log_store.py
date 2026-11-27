@@ -27,7 +27,7 @@ from ..errors import TraceModelError
 from ..lockfile import DEFAULT_TIMEOUT
 from ..ops import Op
 from ..repo import CommitInfo
-from . import Store, UnknownModel, commit
+from . import Store, UnknownModel, commit, load
 from .index import Health, HealthReport, IndexProblem, check_health
 from .query import Query
 
@@ -81,6 +81,7 @@ class LogStore(Store):
         with self._lock:
             q = self._queries.get(name)
             if q is None:
+                load.sweep(path)   # a load that died leaves its staging directory
                 q = self._queries[name] = Query(path, name)
             return q
 
@@ -88,6 +89,7 @@ class LogStore(Store):
         path = model_dir(self.root, name)
         if not (path / "log.ndjson").is_file():
             raise UnknownModel(name)
+        load.sweep(path)
         return path
 
     # == the Store surface ==
@@ -134,7 +136,11 @@ class LogStore(Store):
 
     def import_model(self, name: str, definition: dict[str, Any], values: Iterable[dict[str, Any]],
                      title: str | None = None, commits: list[str] | None = None) -> int:
-        raise NotImplementedError("LogStore cannot import a model yet: bulk load is plan unit U15")
+        """Load a model (`Model.to_dict()` data and `to_jsonl` rows) as one commit; see `load`. `title` is not kept (a model's
+        name is its title). Returns the number of cells. `commits` gives the commit's message (its last): a load is one commit."""
+        said = list(commits or [])
+        done = self.load(name, definition, values, said[-1] if said else None, author="store")
+        return done.cells
 
     def repo(self, name: str, author: str = "store", message: str | None = None) -> Any:
         raise NotImplementedError("LogStore has no repo() yet: a repo over the store arrives with plan unit U8")
@@ -143,6 +149,24 @@ class LogStore(Store):
     def create(self, name: str) -> None:
         """A new, empty model. Raises ModelNameError, or FileExistsError when there is one."""
         commit.create(model_dir(self.root, name), self.timeout)
+
+    def load(self, name: str, definition: dict[str, Any], rows: Iterable[Mapping[str, Any]], message: str | None = None, *,
+             author: str) -> load.LoadInfo:
+        """Load a model into an empty one (made if there is none of that name) as ONE commit, written as a stream.
+
+        `definition` is `Model.to_dict()` data and `rows` are `to_jsonl` rows (`line_item`, `coords`, `value` or `formula`,
+        `source`; a row's `commit` number is ignored). The definition goes first in the commit, then the values. The rows
+        are checked as `set_value` checks them, the commit is staged in files beside the model and then appended under the
+        writer lock, and every formula cell and check is calculated in chunks, so memory is a chunk's however many rows
+        there are. Refused, with nothing written, for a model that already has a definition (a bulk update of an existing
+        model is not supported yet), a cell given twice, or a row or definition that does not apply. The message is
+        `message`, else "Load <name>". The load does not compact the tail it leaves (the next commit does)."""
+        path = model_dir(self.root, name)
+        if not (path / "log.ndjson").is_file():
+            commit.create(path, self.timeout)
+        writer = commit.Writer(path, self.timeout, self.retries, self._clock)
+        info = load.load(path, name, definition, rows, (message or "").strip() or f"Load {name}", author=author, writer=writer)
+        return info
 
     def commit(self, name: str, ops: Iterable[Op | Mapping[str, Any]], message: str, *, author: str, branch: str = "main",
                base: str | None = None, info: dict[str, Any] | None = None) -> CommitInfo:

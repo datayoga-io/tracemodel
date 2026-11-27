@@ -311,12 +311,6 @@ def test_a_symlinked_model_directory_is_refused(tmp_path):
     assert store.models() == []   # a link is not a model
 
 
-def test_bulk_load_is_not_in_this_unit(tmp_path):
-    store, _ = build(tmp_path, [sales])
-    with pytest.raises(NotImplementedError, match="U15"):
-        store.import_model("m", {}, [])
-
-
 # == the index is not current ================================================
 def test_a_read_of_an_index_that_is_behind_gives_the_last_complete_state_and_says_so(tmp_path):
     store, repo = build(tmp_path, [sales])
