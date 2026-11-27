@@ -32,9 +32,7 @@ import itertools
 import json
 import tempfile
 import threading
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from datetime import date, datetime
+from collections.abc import Collection, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +40,7 @@ import tracemodel as tm
 
 from .. import dates, errors
 from ..values import NIL
-from . import NotCalculated, Store, UnknownModel
+from . import NotCalculated, Store, UnknownModel, calc
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS model(name VARCHAR PRIMARY KEY, title VARCHAR, position INT, calc_commit INT, def_version INT)",
@@ -57,10 +55,11 @@ SCHEMA = (
 )
 TABLES = {"model", "dimension", "item", "check_def", "cell", "commit_info", "calc", "edge", "check_run"}
 MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is refused: an untracked cell would leave its readers wrong
-CHUNK = 20_000               # cells calculated together: what bounds a batch's memory
+CHUNK = calc.CHUNK
 FORMAT = "tracemodel/2"
 
-Key = tuple[str, tuple[str, ...]]   # (item, labels in the item's dim order)
+Key = calc.Key
+ckey = calc.ckey
 
 _LOCKS: dict[str, threading.RLock] = {}
 
@@ -70,19 +69,7 @@ def _lock_for(path: Path) -> threading.RLock:
     return _LOCKS.setdefault(str(path.resolve()), threading.RLock())
 
 
-def ckey(labels: Iterable[str]) -> str:
-    """A cell's labels as the text stored in `ckey`."""
-    return json.dumps([str(x) for x in labels], separators=(",", ":"), ensure_ascii=False)
-
-
-@dataclass
-class _Definition:
-    """A model's definition with no values: what calculating a cell needs besides the values it reads."""
-
-    model: tm.Model
-    dims: dict[str, list[str]]
-    version: int = 0
-    formulas: dict[str, Any] = None   # cell formulas parsed once, by their stored text
+_Definition = calc.Definition
 
 
 class DuckStore(Store):
@@ -184,7 +171,9 @@ class DuckStore(Store):
                 changed = list(entered)
                 had_formula = self._formula_cells(name, changed)
                 self._cells(name, d.dims, entered.values(), commit=commit)
-                self._recalculate(name, d, commit, changed, had_formula | {k for k, row in entered.items() if "formula" in row})
+                for w in calc.recalculate(_DuckState(c, name, d), commit, changed,
+                                          had_formula | {k for k, row in entered.items() if "formula" in row}):
+                    self._apply(name, w)   # stored before the next chunk, which reads it
                 c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
                 c.execute("COMMIT")
             except BaseException:
@@ -262,6 +251,7 @@ class DuckStore(Store):
         order where that is known, but any order is correct: a chunk calculates what it reads and has not been
         calculated yet."""
         d = self._definition(name)
+        reader = _DuckState(self.con, name, d)
         model = d.model
         done: set[str] = set()
         written: dict[str, set[str]] = {}
@@ -305,183 +295,20 @@ class DuckStore(Store):
                 chunk = [k for k in batch if ckey(k[1]) not in seen]   # not already calculated as something's input
                 if not chunk:
                     continue
-                cell_results, _, reads, _ = self._compute(name, d, set(chunk), [], lambda k: not settled(k))
+                cell_results, _, reads, _ = calc.compute(reader, d, set(chunk), [], lambda k: not settled(k))
                 cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
-                _refuse_loops(cell_results, {(i, tuple(json.loads(x))) for i, xs in by_item.items() for x in xs})
+                calc.refuse_loops(cell_results, {(i, tuple(json.loads(x))) for i, xs in by_item.items() for x in xs})
                 for k in cell_results:
                     written.setdefault(k[0], set()).add(ckey(k[1]))
-                self._store_cells(name, commit, cell_results, reads, fresh=True, formula_changed=())
+                self._apply(name, calc.cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
             done.add(item)
             written.pop(item, None)
 
         for check in model.checks.values():
             runs = [(check.id, at) for at in check.runs()]
             for i in range(0, len(runs), CHUNK):
-                _, run_results, _, run_reads = self._compute(name, d, set(), runs[i:i + CHUNK], lambda k: False)
-                self._store_runs(name, commit, run_results, run_reads, fresh=True)
-
-    def _recalculate(self, name: str, d: _Definition, commit: int, changed: list[Key], own_formula: set[Key]) -> None:
-        """Recalculate what a write of the `changed` cells reaches, and the check runs that read any of it.
-        `own_formula` are the changed cells that had a formula of their own or have one now: only their edges change."""
-        c = self.con
-        c.execute("CREATE OR REPLACE TEMP TABLE _changed(item VARCHAR, ckey VARCHAR)")
-        c.execute("INSERT INTO _changed SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[])",
-                  [[k[0] for k in changed], [ckey(k[1]) for k in changed]])
-        c.execute("CREATE OR REPLACE TEMP TABLE _dirty AS WITH RECURSIVE d(item, ckey) AS ("
-                  "SELECT item, ckey FROM _changed UNION "
-                  "SELECT e.dst_item, e.dst_key FROM edge e JOIN d ON e.src_item = d.item AND e.src_key = d.ckey "
-                  "WHERE e.model = ? AND e.dst_kind = 'cell') SELECT item, ckey FROM d", [name])
-        dirty = {(i, tuple(json.loads(k))) for i, k in c.execute("SELECT item, ckey FROM _dirty").fetchall()}
-        runs = [(cid, dict(json.loads(rk))) for cid, rk in c.execute(
-            "SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d ON e.src_item = d.item AND e.src_key = d.ckey "
-            "WHERE e.model = ? AND e.dst_kind = 'check'", [name]).fetchall()]
-        remaining = set(dirty)
-        todo = sorted(dirty)
-        for i in range(0, len(todo), CHUNK):
-            chunk = {k for k in todo[i:i + CHUNK] if k in remaining}
-            if not chunk:
-                continue
-            cell_results, _, reads, _ = self._compute(name, d, chunk, [], lambda k: k in remaining)
-            remaining.difference_update(cell_results)
-            _refuse_loops(cell_results, own_formula)
-            # a cell whose own formula was written or replaced gets its edges rewritten; the others keep theirs
-            self._store_cells(name, commit, cell_results, reads, fresh=False,
-                              formula_changed=own_formula & set(cell_results))
-        for i in range(0, len(runs), CHUNK):
-            _, run_results, _, run_reads = self._compute(name, d, set(), runs[i:i + CHUNK], lambda k: k in remaining)
-            self._store_runs(name, commit, run_results, run_reads, fresh=False)
-
-    def _compute(self, name: str, d: _Definition, cells: set[Key], runs: list[tuple[str, dict[str, str]]],
-                 unsettled: Callable[[Key], bool]):
-        """Calculate `cells` and the check `runs`, each from the values it reads, loaded from the file.
-
-        What a cell reads comes from its formula's source, so it is known without values. An input is an entered
-        value (loaded), or a formula cell: if it is `unsettled` (not yet calculated this write) or errored it is
-        calculated too, else its stored value is loaded. Returns (results by cell, results by run, reads by cell,
-        reads by run); a cell result is (state, value or message), a run result is None when it passed, else
-        (why, cells)."""
-        model = d.model
-        model.seed(replace=True)
-        kinds: dict[Key, tuple] = {}
-        targets: set[Key] = set()
-        reads: dict[Key, list[Key]] = {}
-        seeded_calc: set[Key] = set()
-        pending_targets = set(cells)
-        run_reads: dict[tuple[str, str], list[Key]] = {}
-        pending_inputs: set[Key] = set()
-        for cid, at in runs:
-            rr = model.check_reads(cid, at)
-            run_reads[(cid, json.dumps(list(at.items())))] = rr
-            pending_inputs |= set(rr)
-        while pending_targets or pending_inputs:
-            unknown = (pending_targets | pending_inputs) - kinds.keys()
-            self._classify(name, d, unknown, kinds)
-            new_targets: set[Key] = set()
-            for k in pending_targets:
-                if kinds[k][0] in ("formula", "item") and k not in targets:
-                    new_targets.add(k)
-            need_calc: set[Key] = set()
-            for k in pending_inputs:
-                if kinds[k][0] in ("formula", "item") and k not in targets and k not in seeded_calc:
-                    if unsettled(k):
-                        new_targets.add(k)
-                    else:
-                        need_calc.add(k)
-            for k, state, value in self._calc_rows(name, d, need_calc):
-                if state == "error":
-                    new_targets.add(k)
-                else:
-                    model.seed(calculated=[(k[0], dict(zip(model.items[k[0]].dims, k[1])), value)])
-                    seeded_calc.add(k)
-            targets |= new_targets
-            pending_targets, pending_inputs = set(), set()
-            for k in new_targets:
-                r = model.cell_reads(k[0], **dict(zip(model.items[k[0]].dims, k[1])))
-                reads[k] = r
-                pending_inputs |= {x for x in r if x not in kinds}
-        cell_results: dict[Key, tuple[str, Any]] = {}
-        for k in cells | targets:
-            coords = dict(zip(model.items[k[0]].dims, k[1]))
-            if k not in targets:   # a changed cell that is entered: it has no calculated value
-                cell_results[k] = ("entered", None)
-                continue
-            try:
-                v = model.get(k[0], **coords)
-                cell_results[k] = ("nil", None) if v is tm.NIL else ("value", _plain(v))
-            except errors.MissingValue:
-                cell_results[k] = ("missing", None)
-            except Exception as e:   # noqa: BLE001 - a formula can fail any way Python can; that is the cell's error
-                cell_results[k] = ("error", f"{type(e).__name__}: {e}")
-        run_results: dict[tuple[str, str], tuple[str, list[dict[str, Any]]] | None] = {}
-        for cid, at in runs:
-            r = model.run_check(cid, at)
-            if r.passed:
-                run_results[(cid, json.dumps(list(at.items())))] = None
-            else:
-                direct = [x for x in r.cells if all(r.at.get(dd) == v for dd, v in x.coords.items())]
-                shown = r.missing or direct or r.cells[:1]
-                run_results[(cid, json.dumps(list(at.items())))] = (_why(r), [{"item": x.item, "coords": x.coords} for x in shown])
-        return cell_results, run_results, reads, run_reads
-
-    def _classify(self, name: str, d: _Definition, keys: set[Key], kinds: dict[Key, tuple]) -> None:
-        """What each cell is: ("entered", value), ("formula", the cell's own formula), ("item",) when the item's
-        formula calculates it, or ("none",). Entered values and cell formulas are put in the model."""
-        model = d.model
-        by_item: dict[str, list[Key]] = {}
-        for k in keys:
-            by_item.setdefault(k[0], []).append(k)
-        for item, ks in by_item.items():
-            dtype = model.items[item].dtype
-            rows = {r[0]: r for r in self.con.execute(
-                "SELECT ckey, to_json(value), value IS NULL, coalesce(json_type(to_json(value)) = 'OBJECT', false) FROM cell "
-                "WHERE model = ? AND item = ? AND ckey IN (SELECT unnest(?::VARCHAR[])) "
-                "QUALIFY row_number() OVER (PARTITION BY ckey ORDER BY commit_id DESC) = 1",
-                [name, item, [ckey(k[1]) for k in ks]]).fetchall()}
-            dims = model.items[item].dims
-            for k in ks:
-                row = rows.get(ckey(k[1]))
-                coords = dict(zip(dims, k[1]))
-                if row is None:
-                    kinds[k] = ("item",) if model.items[item].formula is not None else ("none",)
-                elif row[3]:
-                    text = row[1]
-                    f = d.formulas.get(text)
-                    if f is None:
-                        if len(d.formulas) > 5000:
-                            d.formulas.clear()
-                        f = d.formulas[text] = tm.model._value_from_data(json.loads(text))
-                    kinds[k] = ("formula", f)
-                    model.seed(entered=[(item, coords, f)])
-                else:
-                    v = NIL if row[2] else _decode(dtype, json.loads(row[1]), f"{item}{coords}")
-                    kinds[k] = ("entered", v)
-                    model.seed(entered=[(item, coords, v)])
-
-    def _calc_rows(self, name: str, d: _Definition, keys: set[Key]) -> list[tuple[Key, str, Any]]:
-        """The stored calculated value of each cell: (key, state, value ready to seed). No row is a missing cell."""
-        model = d.model
-        by_item: dict[str, list[Key]] = {}
-        for k in keys:
-            by_item.setdefault(k[0], []).append(k)
-        out = []
-        for item, ks in by_item.items():
-            dtype = model.items[item].dtype
-            rows = {r[0]: r for r in self.con.execute(
-                "SELECT ckey, state, to_json(value), value IS NULL FROM calc WHERE model = ? AND item = ? "
-                "AND ckey IN (SELECT unnest(?::VARCHAR[])) "
-                "QUALIFY row_number() OVER (PARTITION BY ckey ORDER BY commit_id DESC) = 1",
-                [name, item, [ckey(k[1]) for k in ks]]).fetchall()}
-            for k in ks:
-                row = rows.get(ckey(k[1]))
-                if row is None or row[1] in ("missing", "entered"):
-                    out.append((k, "missing", None))
-                elif row[1] == "error":
-                    out.append((k, "error", None))
-                elif row[1] == "nil":
-                    out.append((k, "nil", NIL))
-                else:
-                    out.append((k, "value", _decode(dtype, json.loads(row[2]), item)))
-        return out
+                _, run_results, _, run_reads = calc.compute(reader, d, set(), runs[i:i + CHUNK], lambda k: False)
+                self._apply(name, calc.run_writes(reader, commit, run_results, run_reads, fresh=True))
 
     def _formula_cells(self, name: str, keys: list[Key]) -> set[Key]:
         """Which of these cells hold a formula of their own now (before the write)."""
@@ -504,75 +331,18 @@ class DuckStore(Store):
                          [[k[0] for k in keys], [ckey(k[1]) for k in keys]])
         self.con.execute("DELETE FROM edge WHERE model = ? AND dst_kind = 'cell' AND (dst_item, dst_key) IN (SELECT item, ckey FROM _gone)", [name])
 
-    def _store_cells(self, name: str, commit: int, results: dict[Key, tuple[str, Any]], reads: dict[Key, list[Key]],
-                     fresh: bool, formula_changed: Iterable[Key]) -> None:
-        """Write calculated values (only those that changed) and the dependency edges of the cells with a formula of
-        their own that changed; a batch writes every edge, a change only those, because the others do not change."""
-        prior: dict[Key, tuple[str, Any]] = {}
-        if not fresh:
-            by_item: dict[str, list[Key]] = {}
-            for k in results:
-                by_item.setdefault(k[0], []).append(k)
-            for item, ks in by_item.items():
-                for kk, state, v, err in self.con.execute(
-                        "SELECT ckey, state, to_json(value), err FROM calc WHERE model = ? AND item = ? "
-                        "AND ckey IN (SELECT unnest(?::VARCHAR[])) "
-                        "QUALIFY row_number() OVER (PARTITION BY ckey ORDER BY commit_id DESC) = 1",
-                        [name, item, [ckey(k[1]) for k in ks]]).fetchall():
-                    prior[(item, tuple(json.loads(kk)))] = (state, err if state == "error" else (json.loads(v) if v else None))
-        rows = []
-        for k, (state, value) in results.items():
-            before = prior.get(k)
-            if state in ("missing", "entered"):
-                if before is None or before[0] in ("missing", "entered"):
-                    continue   # no calculated value, and none was kept
-            elif before is not None and before[0] == state and before[1] == value:
-                continue
-            rows.append({"item": k[0], "ckey": ckey(k[1]), "state": state, "value": value if state == "value" else None,
-                         "err": value if state == "error" else None, "commit_id": commit})
-        self._bulk("calc", name, rows, [("item", "VARCHAR"), ("ckey", "VARCHAR"), ("state", "VARCHAR"), ("value", "NILVARIANT"),
-                                       ("err", "VARCHAR"), ("commit_id", "INT")], order="item")
-        formula_changed = set(formula_changed)
-        written = [k for k in results if fresh or k in formula_changed]
-        if not fresh and formula_changed:
-            self._drop_edges(name, formula_changed)
-        edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "cell", "dst_item": k[0], "dst_key": ckey(k[1])}
-                 for k in written for s in reads.get(k, ())]
-        self._bulk("edge", name, edges, [("src_item", "VARCHAR"), ("src_key", "VARCHAR"), ("dst_kind", "VARCHAR"),
-                                        ("dst_item", "VARCHAR"), ("dst_key", "VARCHAR")], order="src_item")
-
-    def _store_runs(self, name: str, commit: int, results: dict[tuple[str, str], Any], reads: dict[tuple[str, str], list[Key]],
-                    fresh: bool) -> None:
-        """Write check results that changed, and (for a batch) the edges from the cells each run reads."""
-        prior: dict[tuple[str, str], tuple[bool, str, str]] = {}
-        if not fresh:
-            by_check: dict[str, list[str]] = {}
-            for cid, rk in results:
-                by_check.setdefault(cid, []).append(rk)
-            for cid, rks in by_check.items():
-                for rk, passed, why, cells in self.con.execute(
-                        "SELECT run_key, passed, why, cells FROM check_run WHERE model = ? AND check_id = ? "
-                        "AND run_key IN (SELECT unnest(?::VARCHAR[])) "
-                        "QUALIFY row_number() OVER (PARTITION BY run_key ORDER BY commit_id DESC) = 1", [name, cid, rks]).fetchall():
-                    prior[(cid, rk)] = (passed, why, cells)
-        rows = []
-        for (cid, rk), failure in results.items():
-            before = prior.get((cid, rk))
-            if failure is None:
-                if before is not None and not before[0]:
-                    rows.append({"check_id": cid, "run_key": rk, "passed": True, "why": None, "cells": None, "commit_id": commit})
-            else:
-                why, cells = failure
-                text = json.dumps(cells)
-                if before is None or before[0] or before[1] != why or before[2] != text:
-                    rows.append({"check_id": cid, "run_key": rk, "passed": False, "why": why, "cells": text, "commit_id": commit})
-        self._bulk("check_run", name, rows, [("check_id", "VARCHAR"), ("run_key", "VARCHAR"), ("passed", "BOOLEAN"),
-                                            ("why", "VARCHAR"), ("cells", "VARCHAR"), ("commit_id", "INT")])
-        if fresh:
-            edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "check", "dst_item": cid, "dst_key": rk}
-                     for (cid, rk), rr in reads.items() for s in rr]
-            self._bulk("edge", name, edges, [("src_item", "VARCHAR"), ("src_key", "VARCHAR"), ("dst_kind", "VARCHAR"),
-                                            ("dst_item", "VARCHAR"), ("dst_key", "VARCHAR")], order="src_item")
+    def _apply(self, name: str, w: calc.CellWrites | calc.RunWrites) -> None:
+        """Store what the calculation returned for a chunk."""
+        if isinstance(w, calc.CellWrites):
+            self._bulk("calc", name, w.rows, [("item", "VARCHAR"), ("ckey", "VARCHAR"), ("state", "VARCHAR"), ("value", "NILVARIANT"),
+                                             ("err", "VARCHAR"), ("commit_id", "INT")], order="item")
+            if w.drop_edges_to:
+                self._drop_edges(name, w.drop_edges_to)
+        else:
+            self._bulk("check_run", name, w.rows, [("check_id", "VARCHAR"), ("run_key", "VARCHAR"), ("passed", "BOOLEAN"),
+                                                  ("why", "VARCHAR"), ("cells", "VARCHAR"), ("commit_id", "INT")])
+        self._bulk("edge", name, w.edges, [("src_item", "VARCHAR"), ("src_key", "VARCHAR"), ("dst_kind", "VARCHAR"),
+                                          ("dst_item", "VARCHAR"), ("dst_key", "VARCHAR")], order="src_item")
 
     # == reading ==
     def models(self) -> list[dict[str, Any]]:
@@ -730,24 +500,70 @@ class DuckStore(Store):
                     ") WHERE r = 1 AND NOT passed", [name]).fetchall()]
 
 
-def _refuse_loops(results: dict[Key, tuple[str, Any]], formula_cells: set[Key]) -> None:
-    """A cell formula that reads itself through other cells is a mistake in what was written: refuse the write, as
-    `set_value` refuses it in a model."""
-    for k in formula_cells:
-        state = results.get(k)
-        if state is not None and state[0] == "error" and "circular formula" in str(state[1]):
-            raise errors.DefinitionError(str(state[1]).split(": ", 1)[-1])
+class _DuckState:
+    """The calculation's view of a model's stored state: queries over the tables of one connection."""
 
+    def __init__(self, con: Any, name: str, d: _Definition):
+        self.con, self.name, self.d = con, name, d
 
-def _plain(v: Any) -> Any:
-    return v.isoformat() if isinstance(v, (date, datetime)) else v
+    def definition(self) -> _Definition:
+        return self.d
 
+    def _by_item(self, keys: Iterable[Key]) -> dict[str, list[Key]]:
+        by_item: dict[str, list[Key]] = {}
+        for k in keys:
+            by_item.setdefault(k[0], []).append(k)
+        return by_item
 
-def _decode(dtype: type, v: Any, where: str) -> Any:
-    """A stored value as the model holds it: a date or datetime item's text becomes a date again."""
-    if v is not None and dtype in dates.TEMPORAL:
-        return dates.coerce(dtype, v, where)
-    return v
+    def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
+        out: dict[Key, Any] = {}
+        for item, ks in self._by_item(keys).items():
+            for kk, text, null, obj in self.con.execute(
+                    "SELECT ckey, to_json(value), value IS NULL, coalesce(json_type(to_json(value)) = 'OBJECT', false) FROM cell "
+                    "WHERE model = ? AND item = ? AND ckey IN (SELECT unnest(?::VARCHAR[])) "
+                    "QUALIFY row_number() OVER (PARTITION BY ckey ORDER BY commit_id DESC) = 1",
+                    [self.name, item, [ckey(k[1]) for k in ks]]).fetchall():
+                out[(item, tuple(json.loads(kk)))] = NIL if null and not obj else json.loads(text)
+        return out
+
+    def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
+        out: dict[Key, tuple[str, Any]] = {}
+        for item, ks in self._by_item(keys).items():
+            for kk, state, v, err in self.con.execute(
+                    "SELECT ckey, state, to_json(value), err FROM calc WHERE model = ? AND item = ? "
+                    "AND ckey IN (SELECT unnest(?::VARCHAR[])) "
+                    "QUALIFY row_number() OVER (PARTITION BY ckey ORDER BY commit_id DESC) = 1",
+                    [self.name, item, [ckey(k[1]) for k in ks]]).fetchall():
+                out[(item, tuple(json.loads(kk)))] = (state, err if state == "error" else (json.loads(v) if v else None))
+        return out
+
+    def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[calc.Run]]:
+        c = self.con
+        c.execute("CREATE OR REPLACE TEMP TABLE _changed(item VARCHAR, ckey VARCHAR)")
+        c.execute("INSERT INTO _changed SELECT unnest(?::VARCHAR[]), unnest(?::VARCHAR[])",
+                  [[k[0] for k in changed], [ckey(k[1]) for k in changed]])
+        c.execute("CREATE OR REPLACE TEMP TABLE _dirty AS WITH RECURSIVE d(item, ckey) AS ("
+                  "SELECT item, ckey FROM _changed UNION "
+                  "SELECT e.dst_item, e.dst_key FROM edge e JOIN d ON e.src_item = d.item AND e.src_key = d.ckey "
+                  "WHERE e.model = ? AND e.dst_kind = 'cell') SELECT item, ckey FROM d", [self.name])
+        dirty = {(i, tuple(json.loads(k))) for i, k in c.execute("SELECT item, ckey FROM _dirty").fetchall()}
+        runs = [(cid, dict(json.loads(rk))) for cid, rk in c.execute(
+            "SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d ON e.src_item = d.item AND e.src_key = d.ckey "
+            "WHERE e.model = ? AND e.dst_kind = 'check'", [self.name]).fetchall()]
+        return dirty, runs
+
+    def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
+        by_check: dict[str, list[str]] = {}
+        for cid, rk in keys:
+            by_check.setdefault(cid, []).append(rk)
+        out = {}
+        for cid, rks in by_check.items():
+            for rk, passed, why, cells in self.con.execute(
+                    "SELECT run_key, passed, why, cells FROM check_run WHERE model = ? AND check_id = ? "
+                    "AND run_key IN (SELECT unnest(?::VARCHAR[])) "
+                    "QUALIFY row_number() OVER (PARTITION BY run_key ORDER BY commit_id DESC) = 1", [self.name, cid, rks]).fetchall():
+                out[(cid, rk)] = (passed, why, cells)
+        return out
 
 
 def _formula_text(f: Any) -> str | None:
@@ -787,14 +603,3 @@ def _item_order(model: tm.Model) -> list[str]:
                 order.append(node)
                 stack.pop()
     return order
-
-
-def _why(r: Any) -> str:
-    """Why a failing check run fails, in a sentence."""
-    if r.error:
-        return r.error
-    if r.missing:
-        return "; ".join(f"{c.item} {', '.join(f'{d}={v}' for d, v in c.coords.items())} has no value" for c in r.missing)
-    if r.lhs is not None and r.rhs is not None:
-        return f"{r.lhs:g} against {r.rhs:g}" if isinstance(r.lhs, (int, float)) else f"{r.lhs} against {r.rhs}"
-    return "the rule does not hold"

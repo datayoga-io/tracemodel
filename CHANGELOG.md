@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **The store's recalculation moved to its own module:** the dirty-cell calculation that `DuckStore.append` and
+  `import_model` use now lives in `tracemodel.store.calc`, over a small state-reader interface, so another storage
+  backend can share it. One behavior changed: a cell formula that the guarded compiler refuses is stored as that
+  cell's error, and the cells that read it as errors, instead of aborting the whole write.
+
 - **Two processes can write one log:** appending to a repo's log now takes a lock, a file named `log.ndjson.lock`
   next to it, so writers in different processes (or threads) no longer interleave their records. Before, the size
   check and the append were two steps with nothing between them. A writer that cannot get the lock within ten

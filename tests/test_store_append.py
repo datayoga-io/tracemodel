@@ -178,14 +178,15 @@ def test_an_item_over_the_size_cap_is_refused_rather_than_left_untracked(store, 
 def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path, monkeypatch):
     """The cells a one-cell write classifies and the calculated rows it adds do not grow with the model."""
     seen, edge_deletes = [], []
-    original = DuckStore._classify
+    from tracemodel.store import calc
+    original = calc._classify
     monkeypatch.setattr(DuckStore, "_drop_edges", lambda self, name, keys: edge_deletes.append(len(keys)))
 
-    def count(self, name, d, keys, kinds):
+    def count(reader, d, keys, kinds):
         seen.append(len(keys))
-        return original(self, name, d, keys, kinds)
+        return original(reader, d, keys, kinds)
 
-    monkeypatch.setattr(DuckStore, "_classify", count)
+    monkeypatch.setattr(calc, "_classify", count)
     sizes = {}
     for companies in (4, 40):
         m = tm.Model()
