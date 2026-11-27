@@ -16,7 +16,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, NoReturn, Self
+from typing import Any, NoReturn, Protocol, Self
 
 from . import dates
 from .cellfn import Bound, Missing, run, run_check
@@ -169,6 +169,34 @@ class _Defer(BaseException):  # BaseException: a formula's own `except Exception
 _MAX_DEPTH = 40  # calculated cells nested in one calculation before it defers
 
 
+class ValueProvider(Protocol):
+    """Where a model that holds no values of its own asks for them (`Model.provider`; see the store's working model).
+
+    A model with a provider reads an entered value from it the first time it needs the cell, and the model's own entries
+    (what it was told since) win over it. `calculated` is the one place a stored calculated value comes in: the provider
+    returns it only for a cell whose stored dependency closure touches no cell the model has changed since (`touched`)
+    and only while the definition is as it was stored (`redefined`); otherwise None, and the model calculates the cell
+    from the inputs it asks for. Cells are `(item, labels)`, the labels in the item's dimension order."""
+
+    def entered_data(self, item: str, labels: tuple[str, ...]) -> dict[str, Any] | None:
+        """The value entered for a cell as plain data (the shape of an op's `new`), None when there is none."""
+
+    def entered_labels(self, item: str, formulas: bool = False) -> Iterable[tuple[str, ...]]:
+        """The labels of the cells of `item` with an entered value (only those entered with a formula when `formulas`)."""
+
+    def calculated(self, item: str, labels: tuple[str, ...]) -> Any:
+        """The stored calculated value (tm.NIL for nil), or None when there is none to trust."""
+
+    def touched(self, item: str, labels: tuple[str, ...]) -> None:
+        """The model changed this cell's entered value."""
+
+    def redefined(self) -> None:
+        """The model's definition changed: nothing stored can be trusted."""
+
+    def prime(self, keys: Sequence[tuple[str, tuple[str, ...]]]) -> None:
+        """A hint: these cells are about to be asked for."""
+
+
 class Model:
     def __init__(self) -> None:
         self.dimensions: dict[str, Dimension] = {}
@@ -197,6 +225,11 @@ class Model:
         self._journal: list[Op] | None = None  # the ops recorded, while recording (model.recording())
         self._quiet = 0  # > 0 while a verb runs another verb as its own detail (a check re-expanded)
         self._readonly: str | None = None  # why it can't change, e.g. "it is the model at commit 3fa2c1d0"
+        # A model that does not hold every value asks `provider` for the rest. None (the default) is a model that holds
+        # everything it has, and every line below that mentions it costs such a model one `is None` test at most.
+        self.provider: ValueProvider | None = None
+        self._cleared: set[tuple[str, tuple[str, ...]]] = set()  # stored cells cleared here: the provider still has them
+        self._stored_used: set[tuple[str, tuple[str, ...]]] = set()  # cells whose stored calculated value was used
 
     # == transactions =======================================================
     @_writes
@@ -262,6 +295,9 @@ class Model:
         self._dependents.clear()
         self._runs.clear()
         self._run_dependents.clear()
+        if self.provider is not None:  # nothing stored can be trusted any more
+            self.provider.redefined()
+            self._stored_used.clear()
 
     def _value_changed(self, key: tuple[str, tuple[str, ...]]) -> None:
         """A cell's entry changed: forget the cells and check runs that read it, and theirs."""
@@ -480,6 +516,7 @@ class Model:
             if orphans:
                 raise DefinitionError(f"can't remove {', '.join(gone)} from {name!r}: "
                                       f"{', '.join(orphans)} would lose a parent; remove them too")
+        self._load_entries([n for n, i in self.items.items() if i.ref == name or name in i.dims])
         pointed = sorted({f"{k[0]}{_fmt(e.coords)} = {e.value!r}" for k, e in self._entries.items()
                           if self.items[k[0]].ref == name and e.value in gone})
         if pointed:
@@ -632,6 +669,7 @@ class Model:
         """Remove an item, with its values. Refused, with nothing removed, while a formula or
         a check reads it."""
         self.item(name)
+        self._load_entries([name])
         with self._atomic():
             for key in [k for k in self._entries if k[0] == name]:
                 self.clear_value(name, self._entries[key].coords)
@@ -656,6 +694,7 @@ class Model:
                     starts: list[tuple[str, ...]] = list(
                         itertools.product(*(self.dimensions[d].coords for d in item.dims)))
                 else:
+                    self._load_entries([name], formulas=True)
                     starts = [k[1] for k, e in self._entries.items() if k[0] == name and _is_formula(e.value)]
                 if starts:
                     self._check_reads(name, starts)
@@ -679,6 +718,8 @@ class Model:
     def _formula_of(self, item: Item, labels: tuple[str, ...]) -> FormulaBase | None:
         """The formula that calculates a cell: its own (set_value), else the item's if not entered."""
         e = self._entries.get((item.name, labels))
+        if e is None and self.provider is not None:
+            e = self._entered((item.name, labels))
         if e is not None:
             return e.value if _is_formula(e.value) else None
         return self.items[item.name].formula  # by name: a self-reference holds the item as first declared
@@ -1019,7 +1060,7 @@ class Model:
             value = dates.coerce(item.dtype, value, f"{line_item}{_fmt(full)}")
         self._validate(item, value)
         source = plain_source(source)
-        previous = self._entries.get(key)
+        previous = self._entered(key)
         if previous is not None:
             self._entries[key] = Entry(line_item, full, value, source,
                                        [*previous.history, (previous.value, previous.source)],
@@ -1028,6 +1069,8 @@ class Model:
             self._entries[key] = Entry(line_item, full, value, source,
                                        overrides_formula=item.formula is not None)
         self._value_changed(key)
+        if self.provider is not None:
+            self._touch(key)
         if item.formula is not None or _is_formula(value) or (previous is not None and _is_formula(previous.value)):
             self._dependents_index = None  # which cells have formulas changed
         if _is_formula(value):
@@ -1050,11 +1093,14 @@ class Model:
         """Remove a cell's entered value, so it is not entered again (unlike tm.NIL, which says
         the source shows nothing). On a formula item the item's formula calculates it again."""
         key, full = self._key(line_item, coords)
-        previous = self._entries.get(key)
+        previous = self._entered(key)
         if previous is None:
             raise MissingValue(f"{line_item}{_fmt(full)} has no value to clear")
         del self._entries[key]
         self._value_changed(key)
+        if self.provider is not None:
+            self._cleared.add(key)
+            self._touch(key)
         if _is_formula(previous.value) or self.items[line_item].formula is not None:
             self._dependents_index = None
             self._acyclic.clear()  # this cell now reads what the item's formula reads
@@ -1126,11 +1172,12 @@ class Model:
     # == the state reader (see tracemodel.state): what ops.state and diff read ==
     def entered_data(self, item: str, labels: tuple[str, ...]) -> dict[str, Any] | None:
         """The value entered for a cell as plain data (an op's `new`), None when there is none."""
-        e = self._entries.get((item, labels))
+        e = self._entered((item, labels))
         return None if e is None else _value_data(e)
 
     def entered_keys(self) -> list[tuple[str, tuple[str, ...]]]:
         """Every cell with an entered value, as `(item, labels)`."""
+        self._load_entries(None)
         return list(self._entries)
 
     def calculated_labels(self, item: str) -> dict[tuple[tuple[str, str], ...], None]:
@@ -1152,7 +1199,7 @@ class Model:
         it = self.items.get(item)
         if it is None or tuple(d for d, _ in cell) != it.dims or any(label not in self.dimensions[d] for d, label in cell):
             return None
-        e = self._entries.get((item, tuple(label for _, label in cell)))
+        e = self._entered((item, tuple(label for _, label in cell)))
         if not ((e is None and it.formula is not None) or (e is not None and _is_formula(e.value))):
             return None
         try:
@@ -1434,6 +1481,53 @@ class Model:
     def _repr_pretty_(self, p, cycle) -> None:
         p.text(repr(self))
 
+    # == a model that holds only some of its values (see ValueProvider) =======
+    def _entered(self, key: tuple[str, tuple[str, ...]]) -> Entry | None:
+        """The entry of a cell: the model's own, else (a model with a provider) the stored one, kept from then on.
+        Every read of an entered value goes through here, so what a verb records as `old` is what is stored. (The
+        hottest reads look in `_entries` first and come here only for a cell it does not hold, and only with a
+        provider: a model without one does exactly what it did.)"""
+        e = self._entries.get(key)
+        if e is None and self.provider is not None and key not in self._cleared:
+            data = self.provider.entered_data(*key)
+            if data is not None:
+                item = self.items[key[0]]
+                full = dict(zip(item.dims, key[1]))
+                value = _value_from_data(data)
+                if item.dtype in dates.TEMPORAL and value is not NIL and not _is_formula(value):
+                    value = dates.coerce(item.dtype, value, f"{key[0]}{_fmt(full)}")
+                e = self._entries[key] = Entry(key[0], full, value, data.get("source") or {},
+                                               overrides_formula=item.formula is not None)
+        return e
+
+    def _stored(self, key: tuple[str, tuple[str, ...]]) -> Any:
+        """The stored calculated value of a cell the provider trusts, else None (and the cell is calculated)."""
+        value = self.provider.calculated(*key)  # type: ignore[union-attr]
+        if value is not None:
+            self._stored_used.add(key)
+        return value
+
+    def _touch(self, key: tuple[str, tuple[str, ...]]) -> None:
+        """A cell's entered value changed here: the provider must stop trusting what reads it, and what this model
+        calculated from stored values may have read it (the graph of those reads is not kept), so it is forgotten."""
+        self.provider.touched(*key)  # type: ignore[union-attr]
+        if self._stored_used:
+            self._cache.clear()
+            self._deps.clear()
+            self._dependents.clear()
+            self._runs.clear()
+            self._run_dependents.clear()
+            self._stored_used.clear()
+
+    def _load_entries(self, names: Iterable[str] | None, formulas: bool = False) -> None:
+        """Bring the stored entries of these items (all of them: None) into the model, for a verb that must find every
+        one. Nothing to do without a provider: the model holds them all."""
+        if self.provider is None:
+            return
+        for name in list(self.items) if names is None else names:
+            for labels in list(self.provider.entered_labels(name, formulas)):
+                self._entered((name, tuple(labels)))
+
     # == helpers ============================================================
     def _key(self, line_item: str, coords: Mapping[str, str]) -> tuple[tuple[str, tuple[str, ...]], dict[str, str]]:
         item = self.item(line_item)
@@ -1452,9 +1546,12 @@ class Model:
 
     def _entry(self, line_item: str, coords: Mapping[str, str]) -> Entry:
         key, full = self._key(line_item, coords)
-        if key not in self._entries:
+        e = self._entries.get(key)
+        if e is None and self.provider is not None:
+            e = self._entered(key)
+        if e is None:
             raise MissingValue(f"{line_item}{_fmt(full)} has no value")
-        return self._entries[key]
+        return e
 
     def _value(self, cell: Cell, at: Mapping[str, str]) -> float | _Nil | None:
         try:
@@ -1465,6 +1562,8 @@ class Model:
         if self._calculating:  # a formula reads this cell: a change to it recalculates that formula's cell
             self._dependents.setdefault((cell.item.name, labels), set()).add(self._calculating[-1])
         e = self._entries.get((cell.item.name, labels))
+        if e is None and self.provider is not None:
+            e = self._entered((cell.item.name, labels))
         if e is not None and not _is_formula(e.value):
             return e.value
         formula = self._formula_of(cell.item, labels)
@@ -1473,6 +1572,10 @@ class Model:
         key = (cell.item.name, labels)
         if key in self._cache:
             return self._cache[key]
+        if self.provider is not None:
+            stored = self._stored(key)
+            if stored is not None:
+                return stored
         if self._evaluating:
             return self._calculate(key, formula, full)
         self._warm(key)  # calculate what it reads first, so long lag chains don't recurse deeply
@@ -1527,6 +1630,8 @@ class Model:
             formula = self._formula_of(item, key[1])
             if formula is None:
                 continue
+            if key != root and self.provider is not None and self._stored(key) is not None:
+                continue  # stored, and nothing it reads has changed: no need to calculate what it reads
             full = dict(zip(item.dims, key[1]))
             template = self._template(formula, item) if isinstance(formula, Formula) else None
             if (template is None or template.branched or ready) and key != root:
@@ -1541,10 +1646,13 @@ class Model:
                 continue
             seen.add(key)
             stack.append((key, True))
+            first = len(stack)
             for c in template.cells:
                 for dep_key in _read_keys(c, full):
                     if dep_key not in self._cache and dep_key not in seen:
                         stack.append((dep_key, False))
+            if self.provider is not None and len(stack) > first:
+                self.provider.prime([s[0] for s in stack[first:]])
 
     def _is_nil(self, cell: Cell, at: Mapping[str, str]) -> bool:
         return self._value(cell, at) is NIL
@@ -1683,6 +1791,7 @@ class Transaction:
     def __init__(self, model: Model):
         self._model = model
         self._saved = (dict(model.dimensions), dict(model.items), dict(model.checks), dict(model._entries))
+        self._cleared = set(model._cleared) if model.provider is not None else None
         self._mark = None if model._journal is None else len(model._journal)  # ops recorded before it
         self._pending: list[tuple[str, list[tuple[str, ...]] | None]] = []
         self.open = True
@@ -1711,6 +1820,8 @@ class Transaction:
     def _restore(self) -> None:
         m = self._model
         m.dimensions, m.items, m.checks, m._entries = (dict(x) for x in self._saved)
+        if self._cleared is not None:
+            m._cleared = set(self._cleared)
         if self._mark is not None and m._journal is not None:
             del m._journal[self._mark:]  # its ops never happened
         m._tx = None

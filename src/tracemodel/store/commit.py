@@ -15,6 +15,13 @@ A commit (the plan's KTD5 and KTD6), in the order it happens:
 
 A crash between the log and the tail leaves the index behind; the next writer repairs it from the log before its own
 work, calculating outside the lock and taking it only to append the repaired blocks.
+
+A commit may also move other branches (`also`: a rebase moves the branch it lands as well as the one it lands on), and
+`Writer.write` appends any other group of records, a ref move (a branch made, dropped or fast-forwarded) or reviews,
+by the same protocol: under the lock it reads where the index stands (each branch's head and the last id of the log's
+chains), has the caller name the records from that, checks every ref move's `expected` against the heads as they are
+(`StaleRef`, nothing written), derives the rows, and appends the log first and the tail second. Such a group changes no
+cell, so there is nothing to calculate outside the lock and the whole of it happens inside.
 """
 
 from __future__ import annotations
@@ -52,7 +59,7 @@ from ..repo import CommitInfo, Conflict, Conflicted
 from ..values import NIL
 from . import compact
 from . import index as ix
-from .persisted import PersistedState
+from .persisted import PersistedState, Tips, read_tips
 
 DEFAULT_RETRIES = 5     # races between a writer's last read of the head and its lock that are retried on their own
 MAX_REPAIRS = 8         # turns spent repairing an index that keeps moving under us
@@ -185,6 +192,7 @@ class _Plan:
     rows: list[dict[str, Any]]
     targets: _Targets
     before: dict[str, Any]      # the targets' states at the head
+    also: tuple[tuple[str, str], ...] = ()   # other branches the commit moves, each from the commit it holds
 
 
 def _unwrap(e: ix.IndexBuildError) -> BaseException:
@@ -293,9 +301,11 @@ def _truncate_tail(path: Path, valid_seq: int) -> None:
     os.truncate(path, end)
 
 
-def _remap(rows: list[dict[str, Any]], old_commit: str, new_commit: Commit, new_ref: str, commits: int, refs: int) -> None:
-    """The ids and ordinals of a commit's rows after the log moved under it: its commit and ref ids, and how many
-    commits and ref moves came before."""
+def _remap(rows: list[dict[str, Any]], old_commit: str, new_commit: Commit, new_refs: list[str], commits: int,
+           refs: int) -> None:
+    """The ids and ordinals of a commit's rows after the log moved under it: its commit and ref ids (in order), and how
+    many commits and ref moves came before."""
+    moves = iter(new_refs)
     for row in rows:
         if row.get("commit") == old_commit:
             row["commit"] = new_commit.id
@@ -306,7 +316,7 @@ def _remap(rows: list[dict[str, Any]], old_commit: str, new_commit: Commit, new_
             row["id"], row["last"] = new_commit.id, new_commit.last
         elif t == "ref_move":
             row["ordinal"] += refs
-            row["id"], row["target"] = new_ref, new_commit.id
+            row["id"], row["target"] = next(moves), new_commit.id
 
 
 # == the writer ================================================================
@@ -320,7 +330,10 @@ class Writer:
 
     # -- commit ----------------------------------------------------------------
     def commit(self, ops: list[Op], message: str, *, author: str, branch: str = "main", base: str | None = None,
-               info: dict[str, Any] | None = None) -> CommitInfo:
+               info: dict[str, Any] | None = None, also: Iterable[tuple[str, str]] = ()) -> CommitInfo:
+        """`also` are other branches the commit moves to itself, each `(name, the commit it holds)`: refused with
+        `StaleRef` when one no longer holds it."""
+        also = tuple(also)
         if not isinstance(message, str) or not message.strip():
             raise DefinitionError("a commit needs a message: what changed and why")
         if not isinstance(author, str) or not author.strip():
@@ -332,7 +345,7 @@ class Writer:
         while True:
             try:
                 self._repair_if_behind()
-                plan = self._plan(ops, message, author, branch, base, info, at)
+                plan = self._plan(ops, message, author, branch, base, info, at, also)
                 _step("calculated")
                 commit = self._publish(plan, base)
             except _Again as again:
@@ -356,7 +369,7 @@ class Writer:
         return CommitInfo(commit.id, commit.parent, commit.author, commit.at, commit.message, tuple(ops))
 
     def _plan(self, ops: list[Op], message: str, author: str, branch: str, base: str | None,
-              info: dict[str, Any] | None, at: str) -> _Plan:
+              info: dict[str, Any] | None, at: str, also: tuple[tuple[str, str], ...] = ()) -> _Plan:
         reader = ix.open_reader(self.dir)
         try:
             report = reader.report
@@ -367,6 +380,9 @@ class Writer:
             head = p.heads.get(branch, ROOT)
             if head == ROOT and branch != "main":
                 raise LogError(f"no branch {branch!r}; branches: {', '.join(sorted(h for h in p.heads if p.heads[h])) or 'none'}")
+            for name, held in also:
+                if p.heads.get(name, ROOT) != held:
+                    raise StaleRef(name, held, p.heads.get(name, ROOT))
             _validate(p, head, ops)
             p.set_lineage(head)
             dims_of = {i["name"]: i["dims"] for i in p.definition()[0]["items"]}
@@ -387,11 +403,13 @@ class Writer:
                 records.append(make_change(previous, op))
                 previous = records[-1].id
             commit = make_commit(head, author, at, message.strip(), len(records), previous, info)
-            ref = make_ref(p.last["ref"], branch, head, commit.id, author, at, "commit")
-            records += [commit, ref]
+            refs = [make_ref(p.last["ref"], branch, head, commit.id, author, at, "commit")]
+            for name, held in also:
+                refs.append(make_ref(refs[-1].id, name, held, commit.id, author, at, f"rebased onto {branch}"))
+            records += [commit, *refs]
             (block,) = _derive(p, report, last_id, records, end, one_block=True)
             return _Plan(ops, author, at, message.strip(), info, branch, head, end, p.last["change"], p.last["ref"],
-                         records, block[0], targets, before)
+                         records, block[0], targets, before, also)
         finally:
             reader.close()
 
@@ -412,24 +430,95 @@ class Writer:
             rows = plan.rows
             if more:
                 records, rows = self._moved(plan, more, base)
-            offset = end + (len(_line({"kind": "header", "format": LOG_FORMAT})) if end == 0 else 0)
-            rows = [{**r, "log_off": offset} if r.get("t") == "commit" else r for r in rows]   # where its changes start now
-            offset += sum(len(_line(_data(r))) for r in records)
-            size = self.log_path.stat().st_size if self.log_path.exists() else 0
-            if size != end:   # a crash left a cut-short line or changes with no commit: no writer is mid-write, drop them
-                with open(self.log_path, "r+b") as f:
-                    f.truncate(end)
-            log._size = end
             commit = next(r for r in records if isinstance(r, Commit))
-            log.append(records, held=lock)
-            _step("log_appended")
-            tail = ix.index_dir(self.dir) / m.tails[-1]
-            valid = max(scan.valid_seq, m.last_seq)
-            _truncate_tail(tail, scan.valid_seq)
-            with ix.TailWriter(tail, valid) as writer:
-                writer.append_block(rows, offset, commit.id, records[-1].id)
-            _step("tail_appended")
+            self._append(lock, log, m, scan, end, records, rows, commit.id)
             return commit
+
+    def _append(self, lock: WriterLock, log: LogFile, m: ix.Manifest, scan: ix.TailScan, end: int, records: list[Record],
+                rows: list[dict[str, Any]], last_commit: str) -> None:
+        """With the lock held: the records to the log (fsync'd), then their block to the tail. `end` is where the log's
+        last whole record ends; `rows` are the derived rows, and a commit's say where its changes start."""
+        offset = end + (len(_line({"kind": "header", "format": LOG_FORMAT})) if end == 0 else 0)
+        rows = [{**r, "log_off": offset} if r.get("t") == "commit" else r for r in rows]   # where its changes start now
+        offset += sum(len(_line(_data(r))) for r in records)
+        size = self.log_path.stat().st_size if self.log_path.exists() else 0
+        if size != end:   # a crash left a cut-short line or changes with no commit: no writer is mid-write, drop them
+            with open(self.log_path, "r+b") as f:
+                f.truncate(end)
+        log._size = end
+        log.append(records, held=lock)
+        _step("log_appended")
+        tail = ix.index_dir(self.dir) / m.tails[-1]
+        valid = max(scan.valid_seq, m.last_seq)
+        _truncate_tail(tail, scan.valid_seq)
+        with ix.TailWriter(tail, valid) as writer:
+            writer.append_block(rows, offset, last_commit, records[-1].id)
+        _step("tail_appended")
+
+    # -- other records ----------------------------------------------------------
+    def write(self, build: Callable[[Tips], list[Record]]) -> list[Record]:
+        """Append the records `build(tips)` names, any group of ref moves and reviews, by the commit protocol.
+
+        `build` is called with the lock held and the index current, with where the index stands (`Tips`: each branch's
+        head, the counts, the last id of the change, ref and review chains), so every id is made from the log as it is
+        now. It may raise to refuse, and nothing is written. Each ref move's `expected` is then checked against the
+        heads as the records before it leave them (`StaleRef`): what `Repo._append` checks. Returns the records."""
+        repairs = 0
+        while True:
+            try:
+                self._repair_if_behind()
+                records = self._publish_records(build)
+            except _Again:
+                repairs += 1
+                if repairs > MAX_REPAIRS:
+                    raise ix.IndexBehind("the index kept falling behind the log while it was repaired") from None
+                continue
+            break
+        try:   # the records are written; compaction is housekeeping
+            compact.maybe_compact(self.dir, timeout=self.timeout)
+        except Exception as e:   # noqa: BLE001
+            import warnings
+            warnings.warn(f"compaction after a write failed: {type(e).__name__}: {e}", RuntimeWarning, stacklevel=2)
+        return records
+
+    def _publish_records(self, build: Callable[[Tips], list[Record]]) -> list[Record]:
+        with WriterLock(self.lock_path, self.timeout) as lock:
+            _step("locked")
+            log = LogFile(self.log_path, self.lock_path, self.timeout)
+            m = ix.read_manifest(self.dir)
+            _, tails = ix.manifest_paths(self.dir, m)
+            scan = ix.scan_tails(tails)
+            report = ix._health(self.dir, m, scan)
+            if report.state is ix.Health.Behind:
+                raise _Again("repair")
+            report.require_current()
+            _, end = log.read_from(report.covered)
+            reader = ix.open_reader(self.dir)
+            try:
+                tips = read_tips(reader.con)
+            finally:
+                reader.close()
+            records = build(tips)
+            heads = dict(tips.heads)
+            for r in records:
+                if isinstance(r, Ref):
+                    actual = heads.get(r.name, ROOT)
+                    if actual != r.expected:
+                        raise StaleRef(r.name, r.expected, actual)
+                    heads[r.name] = r.target
+            last_id = ix._last_line_id(self.log_path, report.covered) or ""
+            blocks: list[tuple[list[dict[str, Any]], int, str, str]] = []
+            b = ix.IndexBuilder(lambda rows, offset, last, lid: blocks.append((rows, offset, last, lid)))
+            b.block_commits = b.block_rows = 2 ** 62
+            b.resume(end, last_id, report.last_commit, tips.counts, tips.last, tips.heads)
+            try:
+                b.feed(records, end)
+                b.flush()
+            except ix.IndexBuildError as e:
+                raise _unwrap(e) from None
+            (block,) = blocks
+            self._append(lock, log, m, scan, end, records, block[0], report.last_commit)
+            return records
 
     def _moved(self, plan: _Plan, more: list[Record], base: str | None) -> tuple[list[Record], list[dict[str, Any]]]:
         """The log moved while the commit was calculated. Decide what that means for it; when it means nothing, the same
@@ -447,8 +536,13 @@ class Writer:
                 end = ids.index(r.last) + 1
                 ops_of[r.id], parent_of[r.id] = [c.op for c in pending[end - r.count:end]], r.parent
                 pending = pending[:end - r.count] + pending[end:]
-            elif isinstance(r, Ref) and r.name == branch:
-                head = r.target
+            elif isinstance(r, Ref):
+                if r.name == branch:
+                    head = r.target
+                else:
+                    for name, held in plan.also:
+                        if r.name == name:
+                            raise StaleRef(name, held, r.target)
         if head != plan.head:
             chain, c = [], head
             while c != plan.head:
@@ -472,10 +566,13 @@ class Writer:
             records.append(make_change(previous, op))
             previous = records[-1].id
         commit = make_commit(head, plan.author, plan.at, plan.message, len(records), previous, plan.info)
-        records += [commit, make_ref(last_ref, branch, head, commit.id, plan.author, plan.at, "commit")]
+        refs = [make_ref(last_ref, branch, head, commit.id, plan.author, plan.at, "commit")]
+        for name, held in plan.also:
+            refs.append(make_ref(refs[-1].id, name, held, commit.id, plan.author, plan.at, f"rebased onto {branch}"))
+        records += [commit, *refs]
         old = next(r for r in plan.records if isinstance(r, Commit))
         rows = [dict(row) for row in plan.rows]
-        _remap(rows, old.id, commit, records[-1].id, sum(isinstance(r, Commit) for r in more),
+        _remap(rows, old.id, commit, [r.id for r in refs], sum(isinstance(r, Commit) for r in more),
                sum(isinstance(r, Ref) for r in more))
         return records, rows
 

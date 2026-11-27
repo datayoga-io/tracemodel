@@ -15,8 +15,17 @@ costs its commit rows and not its ops.
 `at(commit)` is a `StoreView`, a read-only model of that commit. It implements the library's state reader
 (`tracemodel.state`), so `ops.state` and `diff.diff` run on it exactly as on a `Model`: one piece of logic for both.
 
-The writes of `Repo` (`commit`, `new_branch`, `checkout`, `drop_branch`, `rebase`, `review` and what follows it, `model`,
-`status`, `discard`) are not here: they are plan unit U9 and raise `NotImplementedError` saying so.
+The writes of `Repo` (`commit`, `new_branch`, `checkout`, `drop_branch`, `rebase`, `review`, `accept`, `reject`, `comment`,
+`approve`, `model`, `status`, `discard`) go through `commit.Writer`, the commit protocol of the store: a commit by
+`Writer.commit` (a rebase moves the branch it lands as well, `also`), a branch made, dropped or fast-forwarded and a
+review by `Writer.write`. All of it takes the writer lock of the model's directory, the file `Repo` locks too.
+
+`model` is the working model: the definition at the head of the checked-out branch, no values, and a `WorkingProvider`
+that asks the index for the entered value of a cell, and for its stored calculated value while nothing it reads has been
+changed here, the first time the model needs one (`Model.provider`). Its pending ops are journaled as `Repo.model`'s
+are, `commit` sends them through the writer with `base` the head the model was built from, and a branch that moved is a
+`StaleRef`, as in `Repo`. What the working model leaves out, and what `Repo`'s has: `table`, `cells`, `to_dict` of the
+values, `entry` tables and the like see only the cells the model has been asked for (read the head with `at` for those).
 """
 
 from __future__ import annotations
@@ -25,21 +34,33 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
+from .. import review as rv
 from ..diff import Diff, diff
 from ..errors import DefinitionError, MissingValue, TraceModelError
-from ..log import ROOT, Change, Commit, LogError, LogFile
+from ..log import ROOT, Change, Commit, LogError, LogFile, StaleRef, make_ref, make_review
 from ..model import _NOT_NUMBERS, Model, _fmt, _value_from_data
-from ..ops import Op, same, state
-from ..repo import MAIN, CommitInfo, Conflict, Version
+from ..ops import Op, apply, same, state
+from ..repo import (
+    MAIN,
+    Approved,
+    CommitInfo,
+    Conflict,
+    Conflicted,
+    Rebased,
+    Version,
+    _net,
+    _refuse_new_failures,
+)
 from ..state import Changed
 from ..values import NIL
+from . import commit as cm
 from .calc import _decode, ckey
 from .query import CommitRow, Query
 
 if TYPE_CHECKING:
     from .log_store import LogStore
 
-__all__ = ["LazyOps", "StoreRepo", "StoreView"]
+__all__ = ["LazyOps", "StoreRepo", "StoreView", "WorkingProvider"]
 
 _KEEP = 8   # views kept for reading
 _ASKED = 20_000   # cells asked of the index in one query
@@ -249,16 +270,80 @@ class StoreView:
         return f"<StoreView at {self.commit[:8]}>"
 
 
-class StoreRepo:
-    """The read half of `Repo`, over one model of a `LogStore`. See the module docstring."""
+class WorkingProvider:
+    """The values of a working model (`Model.provider`), read from the index as of one commit.
 
-    def __init__(self, store: LogStore, name: str, author: str, branch: str = MAIN):
+    An entered value is asked of the index the first time the model needs the cell (the cells asked together are
+    answered together: `prime`). A stored calculated value is trusted only while nothing it reads has changed in the
+    model: the cells the model changed (`touched`) are the pending set, and every cell the stored dependency edges say
+    reads one of them, directly or down the chain, is not trusted, so the model calculates it from its inputs, which it
+    asks this provider for in turn. A change to the definition (`redefined`) ends the trust in every stored value."""
+
+    def __init__(self, query: Query, commit: str):
+        self._q, self.commit = query, commit
+        self._view = StoreView(query, commit)
+        self._pending: set[tuple[str, tuple[str, ...]]] = set()   # cells the model changed
+        self._invalid: set[tuple[str, tuple[str, ...]]] = set()   # those and every cell that reads one, down the chain
+        self._redefined = False
+
+    def entered_data(self, item: str, labels: tuple[str, ...]) -> dict[str, Any] | None:
+        return self._view.entered_data(item, labels)
+
+    def entered_labels(self, item: str, formulas: bool = False) -> list[tuple[str, ...]]:
+        if item not in self._view.items:
+            return []
+        return self._q.entered_of(self.commit, item, formulas)
+
+    def calculated(self, item: str, labels: tuple[str, ...]) -> Any:
+        if self._redefined:
+            return None
+        key = (item, tuple(labels))
+        if self._pending:
+            self._close()
+            if key in self._invalid:
+                return None
+        it = self._view.items.get(item)
+        if it is None:
+            return None
+        return self._view.calculated_value(item, tuple(zip(it.dims, labels, strict=True)))
+
+    def touched(self, item: str, labels: tuple[str, ...]) -> None:
+        self._pending.add((item, tuple(labels)))
+
+    def redefined(self) -> None:
+        self._redefined = True
+
+    def prime(self, keys: Sequence[tuple[str, tuple[str, ...]]]) -> None:
+        self._view.prime([k for k in keys if k[0] in self._view.items])
+
+    def _close(self) -> None:
+        """Extend the cells not to be trusted to those that read what was touched since, from the stored edges."""
+        frontier = [k for k in self._pending if k not in self._invalid]
+        self._invalid.update(frontier)
+        while frontier:
+            reached = self._q.readers(self.commit, frontier)
+            frontier = [k for k in reached if k not in self._invalid]
+            self._invalid.update(frontier)
+
+
+class StoreRepo:
+    """`Repo` over one model of a `LogStore`: reads from the index, writes through the commit protocol. See the module
+    docstring."""
+
+    def __init__(self, store: LogStore, name: str, author: str, branch: str = MAIN, self_approve: bool = True):
         if not isinstance(author, str) or not author.strip():
             raise DefinitionError("a repo needs an author: who makes its commits, e.g. author='oren'")
         self._store, self.name, self.author, self._branch = store, name, author, branch
+        self.self_approve = self_approve   # this author's commits are accepted by them (a person); False for an agent
         self._query = store._q(name)   # the model must exist; nothing is read yet
         self._file = LogFile(store._dir(name) / "log.ndjson")
         self._views: OrderedDict[str, StoreView] = OrderedDict()
+        self._model: Model | None = None   # the checked-out branch's working model, with its pending ops
+        self._model_head = ROOT   # the commit it was built from
+
+    def as_author(self, author: str, *, self_approve: bool = True) -> StoreRepo:
+        """The same model, worked on by another author: e.g. a reviewer reading an agent's work. Both write to the same log."""
+        return type(self)(self._store, self.name, author, self._branch, self_approve)
 
     # == branches and heads ==
     @property
@@ -364,9 +449,13 @@ class StoreRepo:
 
     def diff(self, a: str, b: str | None = None, *, calculated: bool = False) -> Diff:
         """What differs from commit or branch `a` to `b`. With calculated=True, also the calculated cells that moved,
-        each naming the differing values and definitions it rests on. `b` is required for now: the working model is U9."""
+        each naming the differing values and definitions it rests on. Without `b`: to the head of the checked-out branch,
+        and only while nothing is pending (a diff against pending changes would read the whole working model)."""
         if b is None:
-            raise NotImplementedError("diff against the working model needs the store-backed working model: plan unit U9")
+            if self.status():
+                raise NotImplementedError("diff against the working model's pending changes is not supported by the "
+                                          "store-backed repo: commit or discard them, or name `b`")
+            return diff(self.at(a), self.at(self.head), calculated, title=f"{a} -> working model")
         return diff(self.at(a), self.at(b), calculated, title=f"{a} -> {b}")
 
     def at(self, commit: str) -> StoreView:
@@ -383,49 +472,310 @@ class StoreRepo:
             self._views.move_to_end(id)
         return view
 
-    # == what U9 adds ==
-    def _u9(self, what: str) -> NotImplementedError:
-        return NotImplementedError(f"StoreRepo.{what} is the write side of the store-backed repo: plan unit U9")
-
+    # == the working model ==
     @property
     def model(self) -> Model:
-        raise self._u9("model (the working model)")
+        """The checked-out branch's working model: its head, plus the changes not yet committed. It holds the
+        definition and what it has been asked for; every other value is read from the index when needed."""
+        if self._model is not None and self._model_head != self.head and not self._model._journal:
+            self._model = None   # the branch moved (another author committed to it): build it again
+        if self._model is None:
+            self._model, self._model_head = self._build(self.head), self.head
+            self._model._journal = []
+        return self._model
 
     def status(self) -> list[Op]:
-        raise self._u9("status")
-
-    def commit(self, message: str) -> CommitInfo:
-        raise self._u9("commit")
+        """The changes made to `model` and not yet committed."""
+        return list(self._model._journal) if self._model is not None and self._model._journal else []
 
     def discard(self) -> None:
-        raise self._u9("discard")
+        """Drop the changes not yet committed: the model is the branch's head again."""
+        self._model = None
 
+    def commit(self, message: str) -> CommitInfo:
+        """Write the pending changes to the log as one commit on the checked-out branch."""
+        if not isinstance(message, str) or not message.strip():
+            raise DefinitionError("a commit needs a message: what changed and why")
+        model = self._model
+        if model is not None and model._tx is not None:
+            raise DefinitionError("the model has an open transaction; commit or roll it back first")
+        ops = self.status()
+        if not ops:
+            raise LogError("nothing to commit")
+        if self._model_head != self.head:
+            raise StaleRef(self._branch, self._model_head, self.head)
+        try:
+            info = self._writer().commit(ops, message, author=self.author, branch=self._branch, base=self._model_head,
+                                         info={"approved": True} if self.self_approve else None)
+        except cm.CommitConflicted:   # the branch moved after the check above: a stale head, as `Repo.commit` says
+            raise StaleRef(self._branch, self._model_head, self.head) from None
+        model._journal.clear()   # type: ignore[union-attr]
+        self._model_head = info.id
+        if isinstance(model.provider, WorkingProvider):   # what it holds is now the head: read the new head from here on
+            model.provider = WorkingProvider(self._query, info.id)
+            model._cleared.clear()
+        return info
+
+    def _build(self, commit: str) -> Model:
+        """A model of the definition at `commit` that reads its values from the index (an empty model before any commit)."""
+        if commit == ROOT:
+            return Model()
+        model = Model.from_dict(self._query.definition(commit).to_dict())
+        model.provider = WorkingProvider(self._query, commit)
+        return model
+
+    def _writer(self) -> cm.Writer:
+        return cm.Writer(self._store._dir(self.name), self._store.timeout, self._store.retries, self._store._clock)
+
+    # == branches ==
     def new_branch(self, name: str, frm: str | None = None) -> str:
-        raise self._u9("new_branch")
+        """Make a branch at the head of `frm` (a branch, default the checked-out one, or a commit). Returns the commit
+        it points at."""
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise DefinitionError(f"a branch needs a name without surrounding spaces, got {name!r}")
+        if self.head_of(name) != ROOT:
+            raise LogError(f"branch {name!r} already exists")
+        target = self._commit_of(frm or self._branch)
+        if target == ROOT:
+            raise LogError(f"{frm or self._branch!r} has no commit to branch from; commit first")
+        at = self._store._clock()
+        self._writer().write(lambda tips: [make_ref(tips.last["ref"], name, ROOT, target, self.author, at, "branch")])
+        return target
 
     def checkout(self, name: str) -> None:
-        raise self._u9("checkout")
+        """Make `name` the branch `model` and `commit` work on. Refused while changes are pending."""
+        if self.head_of(name) == ROOT and name not in (self._branch, MAIN):
+            raise LogError(f"no branch {name!r}; branches: {', '.join(self.branches()) or 'none'}")
+        if self.status():
+            raise LogError("commit or discard the pending changes before checking out another branch")
+        self._branch, self._model = name, None
 
     def drop_branch(self, name: str) -> None:
-        raise self._u9("drop_branch")
+        """Delete a branch. Its commits stay in the log, reachable from no branch."""
+        if name == self._branch:
+            raise LogError(f"{name!r} is checked out; check out another branch first")
+        head = self.head_of(name)
+        if head == ROOT:
+            raise LogError(f"no branch {name!r}")
+        at = self._store._clock()
+        self._writer().write(lambda tips: [make_ref(tips.last["ref"], name, head, ROOT, self.author, at, "drop")])
 
-    def rebase(self, branch: str, onto: str = MAIN, **kwargs: Any) -> Any:
-        raise self._u9("rebase")
+    def rebase(self, branch: str, onto: str = MAIN, *, message: str | None = None, check: bool = False) -> Rebased:
+        """Land a branch's changes on `onto`, as one commit at the head of `onto`: see `Repo.rebase`. The branch's ops
+        since the branch point are applied, through the model's verbs, to the working model at the head of `onto`, so
+        they are checked against it as it stands; only those ops and the cells they touch are read."""
+        if self.status():
+            raise LogError("commit or discard the pending changes before rebasing")
+        if branch == onto:
+            raise LogError(f"can't rebase {branch!r} onto itself")
+        here, there = self.head_of(branch), self.head_of(onto)
+        if here == ROOT:
+            raise LogError(f"no branch {branch!r}")
+        point = self.branch_point(branch, onto)
+        ours = self._ops_after(here, point)
+        if point == there:   # onto hasn't moved since the branch was made: move it along
+            self._move(onto, there, here, f"fast-forward to {branch}")
+            self._model = None
+            return Rebased(branch, onto, point, here, None, tuple(ours))
+        conflicts = self.conflicts(branch, onto)
+        if conflicts:
+            raise Conflicted(branch, onto, conflicts)
+        trial = self._build(there)
+        before = trial.check() if check else None
+        carried = self._carry(trial, _net(ours), f"rebasing {branch!r} onto {onto!r}")
+        if check:
+            _refuse_new_failures(before, trial.check(), branch, onto)
+        if not carried:   # everything was already so: just point the branch at the target
+            self._move(branch, here, there, f"rebased onto {onto}, nothing to carry")
+            return Rebased(branch, onto, point, there, None, ())
+        info = self._writer().commit(carried, message or f"rebase {branch} onto {onto}", author=self.author, branch=onto,
+                                     base=there, also=[(branch, here)])
+        self._model = None
+        return Rebased(branch, onto, point, info.id, info, tuple(carried))
 
-    def review(self, branch: str, onto: str = MAIN) -> Any:
-        raise self._u9("review")
+    def _move(self, name: str, expected: str, target: str, note: str) -> None:
+        at = self._store._clock()
+        self._writer().write(lambda tips: [make_ref(tips.last["ref"], name, expected, target, self.author, at, note)])
 
-    def approve(self, branch: str, onto: str = MAIN, **kwargs: Any) -> Any:
-        raise self._u9("approve")
+    def _carry(self, trial: Model, ops: list[Op], what: str) -> list[Op]:
+        """Apply `ops` to `trial` (through the model's verbs, in one transaction) as far as they are not already so, and
+        return the ops it recorded."""
+        keys = []
+        for op in ops:
+            item = trial.items.get(op.key["item"]) if op.kind.startswith("value.") else None
+            if item is not None and all(isinstance(op.key["coords"].get(d), str) for d in item.dims):
+                keys.append((item.name, tuple(op.key["coords"][d] for d in item.dims)))
+        if trial.provider is not None:
+            trial.provider.prime(keys)
+        with trial.recording() as carried:
+            try:
+                with trial.transaction():
+                    for op in ops:
+                        if not same(state(trial, op), op.new):   # already so on the target
+                            apply(trial, op)
+            except TraceModelError as e:
+                raise LogError(f"{what}: {e}") from None
+        return list(carried)
 
-    def accept(self, branch: str, *scopes: str, **kwargs: Any) -> None:
-        raise self._u9("accept")
+    # == review ==
+    def review(self, branch: str, onto: str = MAIN) -> rv.Report:
+        """What `branch` changes since it left `onto`, object by object, with each decision; and the calculated cells it
+        moves, each naming the undecided changes it rests on."""
+        proposed = self._proposed(branch, onto)
+        point = self.branch_point(branch, onto)
+        base: Any = self.at(point) if point != ROOT else Model()
+        mine = self.at(branch)
+        decide = self._decider(branch, proposed)
+        items = []
+        entries = list(proposed.items())
+        for part in range(0, len(entries), _CHUNK):
+            chunk = entries[part:part + _CHUNK]
+            self._prime([base, mine], [op for _, (op, _, _) in chunk])
+            for target, (op, commit, author) in chunk:
+                before, after = state(base, op), state(mine, op)
+                if same(before, after):
+                    continue
+                decision, by, level, note, comments = decide(target, op.key, commit, author)
+                items.append(rv.Item(target, "added" if before is None else "removed" if after is None else "changed",
+                                     before, after, author, commit, decision, by, level, note, comments))
+        open_ = {i.target for i in items if i.decision is None}
+        calculated = [c for c in diff(base, mine, calculated=True).of("calc")]
+        calculated = [type(c)(c.target, c.change, c.before, c.after, tuple(t for t in c.because if t in open_))
+                      for c in calculated]
+        return rv.Report(branch, onto, items, calculated)
 
-    def reject(self, branch: str, *scopes: str, **kwargs: Any) -> None:
-        raise self._u9("reject")
+    def unreviewed(self, branch: str, onto: str = MAIN) -> list[str]:
+        """The objects `branch` changes that nobody has accepted or rejected."""
+        return [i.target for i in self.review(branch, onto).undecided()]
 
-    def comment(self, branch: str, scope: str, note: str, **kwargs: Any) -> None:
-        raise self._u9("comment")
+    def accept(self, branch: str, *scopes: str, note: str = "", by: str | None = None, onto: str = MAIN) -> None:
+        """Accept what `branch` changes in each scope (see tracemodel.review: cell, slice, item, commit, ALL). Refused
+        when a scope covers nothing the branch changed, or only changes the reviewer made themselves."""
+        self._rule(branch, scopes, "accept", note, by, onto)
+
+    def reject(self, branch: str, *scopes: str, note: str = "", by: str | None = None, onto: str = MAIN) -> None:
+        """Reject what `branch` changes in each scope; it stays on the branch and never lands."""
+        self._rule(branch, scopes, "reject", note, by, onto)
+
+    def comment(self, branch: str, scope: str, note: str, *, by: str | None = None, onto: str = MAIN) -> None:
+        """Say something about a change without deciding it."""
+        if not note.strip():
+            raise DefinitionError("a comment needs a note")
+        self._rule(branch, (scope,), "comment", note, by, onto)
+
+    def approve(self, branch: str, onto: str = MAIN, *, message: str | None = None, check: bool = True) -> Approved:
+        """Land what was accepted on `branch` onto `onto` as one commit; rejected and undecided changes stay on the
+        branch. Refused, with nothing written, when nothing is accepted, an accepted change needs a definition that isn't
+        (naming it), the two sides conflict on an accepted object, or (with check=True, the default) a check newly fails
+        on the result."""
+        if self.status():
+            raise LogError("commit or discard the pending changes before approving")
+        report = self.review(branch, onto)
+        accepted = {i.target for i in report.accepted()}
+        if not accepted:
+            raise LogError(f"nothing on {branch!r} is accepted yet; accept changes with repo.accept")
+        changed = {i.target for i in report.items}
+        proposed = self._proposed(branch, onto)
+        for i in report.accepted():
+            if i.kind == "value":
+                key = proposed[i.target][0].key
+                needs = [f"item:{key['item']}", *(f"dimension:{d}" for d in key["coords"])]
+                missing = [n for n in needs if n in changed and n not in accepted]
+                if missing:
+                    raise LogError(f"approving {branch!r}: {i.target} needs {', '.join(missing)}, which isn't "
+                                   f"accepted; accept it too, or reject {i.target}")
+        conflicts = [c for c in self.conflicts(branch, onto) if c.target in accepted]
+        if conflicts:
+            raise Conflicted(branch, onto, conflicts)
+        point, there = self.branch_point(branch, onto), self.head_of(onto)
+        ops = [op for op in self._ops_after(self.head_of(branch), point) if op.target in accepted]
+        trial = self._build(there)
+        before = trial.check() if check else None
+        carried = self._carry(trial, _net(ops), f"approving {branch!r}")
+        if check:
+            _refuse_new_failures(before, trial.check(), branch, onto)
+        left = tuple(i.target for i in report.items if i.target not in accepted)
+        if not carried:
+            return Approved(branch, onto, None, (), left)
+        by = {i.target: i.by for i in report.accepted()}
+        info = self._writer().commit(carried, message or f"approve {branch}: {len(accepted)} accepted",
+                                     author=self.author, branch=onto, base=there, info={"approves": branch, "by": by})
+        if self._branch == onto:
+            self._model = None
+        return Approved(branch, onto, info, tuple(sorted(accepted)), left)
+
+    def _ops_after(self, head: str, point: str) -> list[Op]:
+        """The ops of the commits after `point` up to `head`, in order: read one commit at a time from the log."""
+        depth = self._row(point).depth if point != ROOT else 0
+        out: list[Op] = []
+        for row in reversed(self._query.lineage(head, depth)):
+            out += self._ops(row)
+        return out
+
+    def _proposed(self, branch: str, onto: str) -> dict[str, tuple[Op, str, str]]:
+        """Each object the branch changed since the branch point: its last op, the commit it is in, and that commit's
+        author, in the order last changed."""
+        point = self.branch_point(branch, onto)
+        head = self.head_of(branch)
+        depth = self._row(point).depth if point != ROOT else 0
+        out: dict[str, tuple[Op, str, str]] = {}
+        for row in reversed(self._query.lineage(head, depth) if head != ROOT else []):
+            for op in self._ops(row):
+                out.pop(op.target, None)   # in the order last changed
+                out[op.target] = (op, row.id, row.author)
+        return out
+
+    def _decider(self, branch: str, proposed: dict[str, tuple[Op, str, str]]) -> Callable[..., Any]:
+        """`Repo._decide`: the narrowest ruling covering a change, the later at the same level; nobody's own."""
+        reviews = self._query.reviews(branch)
+        commits = {c for _, c, _ in proposed.values()}
+        contained = {h: self._query.contained(h, commits) for h in {r.head for r in reviews}} if commits else {}
+        rows = self._query.commit_rows(commits)
+
+        def decide(target: str, key: Any, commit: str, author: str) -> tuple[Any, ...]:
+            candidates: list[tuple[int, int, str, str, str]] = []   # level, position, action, actor, note
+            comments = []
+            if rows[commit].info.get("approved"):   # its author approves their own commits (before every review of it)
+                candidates.append((rv.LEVELS.index("commit"), 0, "accept", author, ""))
+            for r in reviews:
+                lv = rv.level(r.scope, target, key, commit)
+                if lv is None or commit not in contained[r.head]:   # not it, or made before this change: didn't see it
+                    continue
+                if r.action == "comment":
+                    comments.append(f"{r.actor}: {r.note}")
+                elif r.actor != author:   # nobody rules on their own change
+                    candidates.append((lv, r.ordinal, r.action, r.actor, r.note))
+            if not candidates:
+                return None, None, None, "", tuple(comments)
+            lv, _, action, by, note = min(candidates, key=lambda c: (c[0], -c[1]))   # narrowest, then latest
+            return ("accepted" if action == "accept" else "rejected"), by, rv.LEVELS[lv], note, tuple(comments)
+
+        return decide
+
+    def _rule(self, branch: str, scopes: tuple[str, ...], action: str, note: str, by: str | None, onto: str) -> None:
+        if not scopes:
+            raise DefinitionError(f"say what to {action}: a scope such as tm.review.cell(...) or tm.review.ALL")
+        by = by or self.author
+        head = self.head_of(branch)
+        if head == ROOT:
+            raise LogError(f"no branch {branch!r}")
+        proposed = self._proposed(branch, onto)
+        for scope in scopes:
+            covered = [(t, a) for t, (op, _, a) in proposed.items() if rv.level(scope, t, op.key, proposed[t][1]) is not None]
+            if not covered:
+                raise LogError(f"{scope!r} covers nothing {branch!r} changed")
+            if action != "comment" and all(a == by for _, a in covered):
+                raise LogError(f"{by!r} can't {action} {scope!r}: they made those changes; someone else reviews them")
+
+        def build(tips: Any) -> list[Any]:
+            records: list[Any] = []
+            previous = tips.last["review"]
+            for scope in scopes:
+                records.append(make_review(previous, branch, scope, action, by, self._store._clock(), head, note))
+                previous = records[-1].id
+            return records
+
+        self._writer().write(build)
 
     # == internals ==
     def _resolve(self, prefix: str) -> str:
@@ -491,5 +841,6 @@ class StoreRepo:
     def __repr__(self) -> str:
         head = self.head
         where = f" at {head[:8]}" if head else " (no commits)"
-        return f"<tracemodel.StoreRepo {self.name!r} on {self._branch!r}{where}>"
+        pending = f", {len(self.status())} changes pending" if self.status() else ""
+        return f"<tracemodel.StoreRepo {self.name!r} on {self._branch!r}{where}{pending}>"
 

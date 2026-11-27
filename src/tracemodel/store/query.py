@@ -73,6 +73,20 @@ class CommitRow(NamedTuple):
     log_off: int | None
 
 
+class ReviewRow(NamedTuple):
+    """One review: who ruled (`action`: accept, reject or comment) on what (`scope`) of a branch, at which head."""
+
+    id: str
+    ordinal: int
+    branch: str
+    scope: str
+    action: str
+    actor: str
+    at: str
+    head: str
+    note: str
+
+
 _COMMIT_COLUMNS = 'id, parent, depth, author, "at", message, "count", "last", info, log_off'
 
 
@@ -458,6 +472,57 @@ class Query:
         sql = (f"WITH {self._resolved(head, flt, flt)} SELECT key FROM r WHERE NOT entered "
                "AND state IN ('value', 'nil', 'error') ORDER BY key")
         return [tuple(json.loads(k)) for (k,) in self._run(lambda con: con.execute(sql, [item, item]).fetchall())]
+
+    @_reading
+    def entered_of(self, commit: str, item: str, formulas: bool = False) -> list[tuple[str, ...]]:
+        """The labels of the cells of one item with an entered value as of a commit, oldest entry first (the commit that
+        entered the cell, as it stands, since it was last cleared; then by label); with `formulas`, only those entered
+        with a formula of their own."""
+        head = self._head_at(commit)
+        extra = " AND json_type(v) = 'OBJECT' AND json_exists(v, '$.formula')" if formulas else ""
+        rows = self._run(lambda con: con.execute(
+            "SELECT key FROM (SELECT key, arg_max(cleared, ord) AS gone, arg_max(value, ord) AS v, "
+            "min(ord) FILTER (WHERE ord > lc) AS made FROM (SELECT t.key, t.value, t.cleared, t.ord, "
+            "max(CASE WHEN t.cleared THEN t.ord ELSE -1 END) OVER (PARTITION BY t.key) AS lc "
+            f'FROM "cell" t WHERE t.item = ? AND {head.within("t.ord")}) GROUP BY key) '
+            f"WHERE NOT gone{extra} ORDER BY made, key", [item]).fetchall())
+        return [tuple(json.loads(k)) for (k,) in rows]
+
+    @_reading
+    def readers(self, commit: str, keys: Iterable[tuple[str, tuple[str, ...]]]) -> set[tuple[str, tuple[str, ...]]]:
+        """The cells the dependency edges of a commit's ancestry say read one of `keys` directly (a superset is safe: an
+        edge is never dropped from the answer, only ever added)."""
+        want = list(dict.fromkeys((i, ckey(labels)) for i, labels in keys))
+        if not want:
+            return set()
+        head = self._head_at(commit)
+        pairs = "(SELECT unnest(?::VARCHAR[]) AS i, unnest(?::VARCHAR[]) AS k)"
+        rows = self._run(lambda con: con.execute(
+            "SELECT DISTINCT dst_item, dst_key FROM edge WHERE dst_kind = 'cell' AND (src_item, src_key) IN "
+            f"(SELECT i, k FROM {pairs}) AND {head.within('ord')}", [[w[0] for w in want], [w[1] for w in want]]).fetchall())
+        return {(i, tuple(json.loads(k))) for i, k in rows}
+
+    @_reading
+    def reviews(self, branch: str) -> list[ReviewRow]:
+        """The reviews of a branch, in the order they were written."""
+        rows = self._run(lambda con: con.execute(
+            'SELECT id, ordinal, branch, scope, action, actor, "at", head, note FROM review WHERE branch = ? '
+            "ORDER BY ordinal", [branch]).fetchall())
+        return [ReviewRow(*r[:8], r[8] or "") for r in rows]
+
+    @_reading
+    def contained(self, head: str, commits: Iterable[str]) -> set[str]:
+        """Which of `commits` are in the ancestry of `head` (itself included)."""
+        h = self._head_at(head)
+        self._commit_parents()
+        want = [c for c in dict.fromkeys(commits) if c in self._ordinals]
+        if h.table is None:
+            return {c for c in want if any(a <= self._ordinals[c] <= b for a, b in h.runs)}
+        got = self._run(lambda con: con.execute(
+            f'SELECT ord FROM "{h.table}" WHERE ord IN (SELECT unnest(?::BIGINT[]))',
+            [[self._ordinals[c] for c in want]]).fetchall())
+        have = {o for (o,) in got}
+        return {c for c in want if self._ordinals[c] in have}
 
     # == the definition ==
     @_reading

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Collection
-from typing import Any
+from typing import Any, NamedTuple
 
 import tracemodel as tm
 
@@ -43,6 +43,26 @@ def _cell_pair(k: calc.Key) -> tuple[str, str]:
     return k[0], calc.ckey(k[1])
 
 
+class Tips(NamedTuple):
+    """Where an index stands: each branch's head, how many commits, ref moves and reviews it holds, and the last id of
+    each of the log's three chains (changes, ref moves, reviews), which the next record of each is named from."""
+
+    heads: dict[str, str]
+    counts: dict[str, int]
+    last: dict[str, str]
+
+
+def read_tips(con: Any) -> Tips:
+    """`Tips` of the index `con` reads, in a few aggregate queries that read no commit's parent or any cell."""
+    heads = dict(con.execute("SELECT name, arg_max(target, ordinal) FROM ref_move GROUP BY name").fetchall())
+    one = con.execute(
+        'SELECT (SELECT count(*) FROM "commit"), (SELECT coalesce(max(ordinal), 0) FROM ref_move), '
+        '(SELECT coalesce(max(ordinal), 0) FROM review), (SELECT arg_max("last", ordinal) FROM "commit"), '
+        "(SELECT arg_max(id, ordinal) FROM ref_move), (SELECT arg_max(id, ordinal) FROM review)").fetchone()
+    return Tips(heads, {"commit": one[0], "ref": one[1], "review": one[2]},
+                {"change": one[3] or ROOT, "ref": one[4] or ROOT, "review": one[5] or ROOT})
+
+
 class PersistedState:
     """The commits, branch heads, counters and rows an open index holds. Not thread-safe: one writer call owns it."""
 
@@ -51,14 +71,8 @@ class PersistedState:
         rows = self.con.execute('SELECT id, parent, depth FROM "commit"').fetchall()
         self.parents: dict[str, str] = {i: p for i, p, _ in rows}
         self.depths: dict[str, int] = {i: d for i, _, d in rows}
-        self.heads: dict[str, str] = dict(self.con.execute(
-            "SELECT name, arg_max(target, ordinal) FROM ref_move GROUP BY name").fetchall())
-        one = self.con.execute(
-            'SELECT (SELECT count(*) FROM "commit"), (SELECT coalesce(max(ordinal), 0) FROM ref_move), '
-            '(SELECT coalesce(max(ordinal), 0) FROM review), (SELECT arg_max("last", ordinal) FROM "commit"), '
-            "(SELECT arg_max(id, ordinal) FROM ref_move), (SELECT arg_max(id, ordinal) FROM review)").fetchone()
-        self.counts = {"commit": one[0], "ref": one[1], "review": one[2]}
-        self.last = {"change": one[3] or ROOT, "ref": one[4] or ROOT, "review": one[5] or ROOT}
+        tips = read_tips(self.con)
+        self.heads, self.counts, self.last = tips.heads, tips.counts, tips.last
         self._top: str | None = None
         self.set_lineage(ROOT)
 

@@ -7,8 +7,14 @@
   what `Repo` gives, and opens by reading only the manifest. `ops.state` and `diff` now read their models through
   `tracemodel.state.StateReader`, a small read interface that `Model` and the store's view both implement, so there is
   one implementation of the logic. `Model` gains `entered_data`, `entered_keys`, `calculated_labels`,
-  `calculated_value` and `changed_cells` for it; nothing about how a model behaves changes. Writing through a
-  store-backed repo is not built yet.
+  `calculated_value` and `changed_cells` for it; `calculated_value` and `changed_cells` for it; nothing about how a model behaves changes.
+
+  A store-backed repo can also be written through: `StoreRepo.model` is a working model that reads the cells it is
+  asked for from the store (through a new `Model.provider` hook, which is `None` and changes nothing for an ordinary
+  model), and `commit`, `new_branch`, `checkout`, `drop_branch`, `rebase`, `review`, `accept`, `reject`, `comment`
+  and `approve` write the same records `Repo` writes: on random sequences of edits, branches, rebases and reviews the
+  log is byte-identical to a `Repo`'s. `check()` on the working model runs the checks instead of using their stored
+  results.
 
 - **The store's recalculation moved to its own module:** the dirty-cell calculation that `DuckStore.append` and
   `import_model` use now lives in `tracemodel.store.calc`, over a small state-reader interface, so another storage

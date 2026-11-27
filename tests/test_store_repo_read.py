@@ -171,9 +171,11 @@ def test_a_store_view_and_a_model_diff_as_two_models_do(tmp_path, seed):
         assert by_target(tm.diff(repo.at(a), store.at(b), True)) == by_target(want)
 
 
-def test_diff_against_the_working_model_waits_for_u9(tmp_path):
-    store, _ = make(tmp_path, 0)
-    with pytest.raises(NotImplementedError, match="U9"):
+def test_diff_against_the_working_model_is_the_head_while_nothing_is_pending(tmp_path):
+    store, repo = make(tmp_path, 0)
+    assert by_target(store.diff("alt", calculated=True)) == by_target(repo.diff("alt", repo.head, calculated=True))
+    store.model.set_value("x", {"t": "Q1", "s": "A"}, 123)
+    with pytest.raises(NotImplementedError, match="pending"):
         store.diff("main")
 
 
@@ -275,14 +277,8 @@ def test_a_repo_with_no_commit_has_no_branch_and_nothing_to_read(tmp_path):
         assert outcome(call, store) == outcome(call, empty)
 
 
-def test_the_write_side_is_u9(tmp_path):
-    store, _ = make(tmp_path, 0)
-    for call in (lambda: store.model, store.status, store.discard, lambda: store.commit("m"),
-                 lambda: store.new_branch("b"), lambda: store.checkout("alt"), lambda: store.drop_branch("alt"),
-                 lambda: store.rebase("alt"), lambda: store.review("alt"), lambda: store.approve("alt"),
-                 lambda: store.accept("alt", "*"), lambda: store.reject("alt", "*"), lambda: store.comment("alt", "*", "n")):
-        with pytest.raises(NotImplementedError, match="U9"):
-            call()
+def test_a_repo_needs_an_author(tmp_path):
+    make(tmp_path, 0)
     with pytest.raises(tm.DefinitionError):
         LogStore(tmp_path / "root").repo(NAME, author="")
 

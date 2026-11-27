@@ -9,7 +9,7 @@ The reads: `models`, `definition`, `cells`, `commits`, `read_cells`, `aggregate`
 record and its index block) answers with the last complete block, and `health(name)` says it is `Behind`; an aggregate
 or a cell read also carries `behind`. Pass `on_behind="raise"` to be told instead (`IndexBehind`).
 
-The writes: `commit` (and `append`, which turns value rows into ops) calculates outside the lock, appends under it, and
+The writes: `repo(...)` writes as `Repo` does (see `StoreRepo`); `commit` (and `append`, which turns value rows into ops) calculates outside the lock, appends under it, and
 repairs an index that fell behind first (see `commit.py`); `create` makes an empty model. `import_model` is bulk load.
 
 `as_of` on a read is a branch name, a commit id or a unique prefix of one; the default is the head of main.
@@ -144,11 +144,13 @@ class LogStore(Store):
         done = self.load(name, definition, values, said[-1] if said else None, author="store")
         return done.cells
 
-    def repo(self, name: str, author: str = "store", message: str | None = None, *, branch: str = "main") -> StoreRepo:  # type: ignore[override]
-        """The model as a `StoreRepo`: the read half of `Repo` (log, show, history, branches, conflicts, diff, at),
-        answered from the index. Opening reads nothing; no model or log is loaded. The writes are plan unit U9. `message`
-        is for `Store.repo` and unused. Raises `UnknownModel`."""
-        return StoreRepo(self, name, author, branch)
+    def repo(self, name: str, author: str = "store", message: str | None = None, *, branch: str = "main",
+             self_approve: bool = True) -> StoreRepo:  # type: ignore[override]
+        """The model as a `StoreRepo`, the API of `Repo` answered from the index and written through the commit protocol:
+        reads, `model` (a working model that does not load the model: see `StoreRepo`), `commit`, branches, `rebase`,
+        review and `approve`. Opening reads nothing; no model or log is loaded. `message` is for `Store.repo` and unused.
+        `self_approve=False` for an author whose changes someone else must accept (an agent). Raises `UnknownModel`."""
+        return StoreRepo(self, name, author, branch, self_approve)
 
     # == writing ==
     def create(self, name: str) -> None:
