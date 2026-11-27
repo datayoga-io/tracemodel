@@ -40,6 +40,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import tempfile
 from collections.abc import Callable, Collection, Iterable
@@ -126,6 +127,10 @@ class ManifestError(IndexProblem):
     """The manifest can't be read, is of another format, or names a file it must not."""
 
 
+class ManifestTooNew(ManifestError):
+    """The manifest was written by a newer tracemodel: upgrade tracemodel, do not rebuild over it."""
+
+
 class IndexBuildError(IndexProblem):
     """The log can't be turned into an index, e.g. an op that does not replay."""
 
@@ -188,7 +193,15 @@ class Manifest:
         if not isinstance(data, dict):
             raise ManifestError(f"{where}: not a manifest")
         if data.get("format") != FORMAT:
-            raise ManifestError(f"{where}: format {data.get('format')!r}, this version reads {FORMAT!r}")
+            found = data.get("format")
+            number = re.fullmatch(r"tracemodel-index/(\d+)", found) if isinstance(found, str) else None
+            if number and int(number.group(1)) > int(FORMAT.rsplit("/", 1)[1]):
+                raise ManifestTooNew(f"{where}: format {found!r} was written by a newer tracemodel; this version reads "
+                                     f"{FORMAT!r}: upgrade tracemodel (do not rebuild over it)")
+            raise ManifestError(f"{where}: format {found!r}, this version reads {FORMAT!r}")
+        if data.get("log_format") != LOG_FORMAT:
+            raise ManifestError(f"{where}: the index was made for {data.get('log_format')!r} logs, this version reads "
+                                f"{LOG_FORMAT!r} logs")
         try:
             m = cls(int(data["offset"]), str(data["last_commit"]), int(data["last_seq"]), list(data["segments"]),
                     list(data["tails"]), dict(data["branches"]), str(data["last_change"]), str(data["last_ref"]),
@@ -215,6 +228,12 @@ def index_dir(model_dir: str | Path) -> Path:
     return Path(model_dir) / INDEX_DIR
 
 
+def rebuild_command(model_dir: str | Path) -> str:
+    """The command that rebuilds this model's index from its log (the model directory is `<root>/<name>`)."""
+    p = Path(model_dir).absolute()
+    return f"python -m tracemodel.store rebuild {shlex.quote(str(p.parent))} {shlex.quote(p.name)}"
+
+
 def manifest_paths(model_dir: str | Path, m: Manifest) -> tuple[list[Path], list[Path]]:
     """The segment and tail files a manifest lists, as paths inside the index directory. Validates every name first
     and refuses a symbolic link."""
@@ -235,12 +254,18 @@ def read_manifest(model_dir: str | Path) -> Manifest:
     try:
         raw = path.read_bytes()
     except FileNotFoundError:
-        raise IndexNotBuilt(f"{Path(model_dir).name or model_dir} has no index: build it from the log") from None
+        raise IndexNotBuilt(f"{Path(model_dir).name or model_dir} has no index: build it from the log with "
+                            f"`{rebuild_command(model_dir)}`") from None
     try:
         data = json.loads(raw)
     except ValueError as e:
-        raise ManifestError(f"{path}: not JSON ({e})") from None
-    return Manifest.from_data(data, str(path))
+        raise ManifestError(f"{path}: not JSON ({e}): rebuild it with `{rebuild_command(model_dir)}`") from None
+    try:
+        return Manifest.from_data(data, str(path))
+    except ManifestTooNew:
+        raise
+    except ManifestError as e:
+        raise ManifestError(f"{e}: rebuild the index from the log with `{rebuild_command(model_dir)}`") from None
 
 
 def write_manifest(model_dir: str | Path, m: Manifest) -> None:
@@ -421,7 +446,8 @@ def _health(model_dir: Path, m: Manifest, scan: TailScan) -> HealthReport:
         marker = {"from_manifest": True}   # a baseline to check the log against, like a marker
     base = {"covered": covered, "last_commit": last, "valid_seq": valid_seq}
     if m.engine != ENGINE:
-        return HealthReport(Health.Stale, f"the index was made by engine {m.engine}, this is engine {ENGINE}: rebuild it", **base)
+        return HealthReport(Health.Stale, f"the index was made by engine {m.engine}, this is engine {ENGINE}: rebuild it "
+                                    f"with `{rebuild_command(model_dir)}`", **base)
     path = model_dir / "log.ndjson"
     size = path.stat().st_size if path.exists() else 0
     if size < covered:
@@ -1311,7 +1337,7 @@ def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, 
 
 __all__ = [
     "COLUMNS", "DEFAULT_CONFIG", "ENGINE", "FORMAT", "TABLES", "Health", "HealthReport", "IndexBehind", "IndexBuildError",
-    "IndexBuilder", "IndexNotBuilt", "IndexProblem", "IndexReader", "IndexStale", "Manifest", "ManifestError",
+    "IndexBuilder", "IndexNotBuilt", "IndexProblem", "IndexReader", "IndexStale", "Manifest", "ManifestError", "ManifestTooNew",
     "TailBlock", "TailScan", "TailWriter", "build_index", "check_health", "connect", "delete_unlisted", "index_dir", "load_tail_rows",
-    "manifest_paths", "open_reader", "prepare", "read_manifest", "scan_tails", "validate_names", "write_manifest",
+    "manifest_paths", "open_reader", "prepare", "read_manifest", "rebuild_command", "scan_tails", "validate_names", "write_manifest",
 ]

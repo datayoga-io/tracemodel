@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Check, rebuild and load a store from the command line:** `python -m tracemodel.store` has `health`, `verify`,
+  `rebuild`, `compact`, `convert` and `config`. `verify` checks the log's chain record by record, then builds a fresh
+  index of the same log and compares it with the stored one as of every branch head, reporting each cell that differs
+  with both values and an exit code of 1 (it uses DuckDB with a memory limit, so its memory does not grow with the
+  model). `rebuild` makes the index again from the log and swaps it in, so a failure leaves the old one; it is the cure
+  for an index made by an older engine, which reads and commits refuse with the exact command to run. `convert` loads
+  `Model.save` and `to_jsonl` files as one commit, streaming the values. The log is the record, so copying it is the
+  backup.
+
 - **A store-backed repo reads history without replaying it:** `LogStore.repo(name, author)` returns a `StoreRepo` that
   answers `log`, `show`, `history`, `branches`, `branch_point`, `conflicts`, `diff` and `at` from the index, equal to
   what `Repo` gives, and opens by reading only the manifest. `ops.state` and `diff` now read their models through
