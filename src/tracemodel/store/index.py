@@ -807,7 +807,7 @@ class IndexBuilder:
         self.rows.extend(cells.values())
         own = {k for k in changed if had_formula[k] or self._formula_now(k)}
         cell_pass = any(op.kind not in ("check.set", "check.remove") for op in def_ops)
-        todo = list(changed)
+        todo = [k for k in changed if d.valid(k)]   # a cell entered and then dropped in this commit is not calculated
         refused = self._refused_cells() if cell_pass else set()
         if cell_pass:
             live = self._live_formula_cells()
@@ -975,9 +975,11 @@ def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, 
                 more, end2 = log.read_from(end)
                 builder.feed(more, end)
                 builder.flush()
-                if builder.offset != end2:
+                if builder.last_id and builder.offset != end2:
                     raise IndexBuildError(f"the log ends at {end2} but its records add up to {builder.offset}")
-                manifest = Manifest(end2, builder.last_commit, tail.seq, [], [name],
+                # a log with no records (just its header) has no block and no marker to say where it ends: the
+                # index covers nothing, offset 0, and is Current while the log has no records past that
+                manifest = Manifest(end2 if builder.last_id else 0, builder.last_commit, tail.seq, [], [name],
                                     {k: v for k, v in builder.heads.items() if v != ROOT}, builder.last["change"],
                                     builder.last["ref"], builder.last["review"], builder.commit_count,
                                     {**DEFAULT_CONFIG, **(config or (old.config if old else {}))},
