@@ -20,7 +20,7 @@ repo.export("m.json", "m.values.jsonl")        # the head as tracemodel's files,
 
 | Call | Does |
 | --- | --- |
-| `tm.Repo.open(path, author, *, branch="main", strict=True, self_approve=True)` | Opens the repo in a directory, making it if needed. `strict=False` drops a last line a crash cut short instead of refusing to open. `self_approve=False` for an author whose changes someone else must accept, such as an agent (see Review). |
+| `tm.Repo.open(path, author, *, branch="main", strict=True, self_approve=True)` | Opens the repo in a directory, making it if needed. `strict=False` drops a last line a crash cut short, or changes a crash left with no commit after them, instead of refusing to open. `self_approve=False` for an author whose changes someone else must accept, such as an agent (see Review). |
 | `tm.Repo.memory(author)` | A repo kept in memory only, e.g. for tests. |
 | `repo.model` | The checked-out branch's model: its head, plus changes not yet committed. Changes made through it are recorded (see Recording changes) and stay pending until `commit`. |
 | `repo.commit(message)` | Writes the pending changes to the log as one commit. Refused with nothing pending, or while the model has an open transaction. |
@@ -135,8 +135,15 @@ With `calculated=True` it adds every calculated cell whose value differs (`calc:
 says which input moved it. `diff.of("calc")` picks one kind; `diff.table()` is a `Table`.
 
 **The log.** A repo keeps one file, `log.ndjson`: one record per line, each a checksum and its
-JSON. A change holds one op; a commit lists its changes and names the commit before it; a branch
-move says where a branch pointed and where it points now. Records are only appended, and each is
-named by a hash of its contents and of the record before it, so an edit to anything already
-written is caught when the log is read. A model is a cache of the log, built by replaying it.
+JSON. A change holds one op; a commit says how many changes it holds and which is the last of them,
+and names the commit before it; a branch move says where a branch pointed and where it points now.
+Records are only appended, and each is named by a hash of its contents and of the record before it,
+so an edit to anything already written is caught when the log is read. A change is named after the
+change before it, so the last change's name covers every change in its commit, and a commit is one
+small record however many changes it holds. A model is a cache of the log, built by replaying it.
 A second writer on the same directory is refused at commit, and told to open the repo again.
+
+The first line declares the format, `tracemodel-log/2`. A log written by an earlier version is not
+read, and the error names both formats. A crash in the middle of a commit leaves changes with no
+commit after them: reading refuses the log (`TornLog`) unless you open it with `strict=False`, which
+drops them and returns the repo to its last whole commit.

@@ -9,16 +9,20 @@ anything already written changes every name after it.
 Four kinds of record:
 
 - `Change`: one op (`tracemodel.ops.Op`).
-- `Commit`: the changes it lists, the commit it follows (`parent`), who and when and why. A
-  change belongs to the commit that lists it; history is a line of commits, each naming one
-  parent, never two.
+- `Commit`: how many changes it holds (`count`) and the last of them (`last`), the commit it
+  follows (`parent`), who and when and why. A commit's changes are written together, just
+  before it, and each is named after the one before, so the last one's name commits to all of
+  them and the commit holds the `count` changes that end there. A commit is one small record
+  however many changes it holds. History is a line of commits, each naming one parent, never
+  two.
 - `Ref`: a branch moved, from the commit it was believed to point at (`expected`) to another
   (`target`). A branch's position is its latest move; ROOT ("") means no commit.
 - `Review`: a person's ruling on changes proposed on a branch (`tracemodel.review`).
 
 On disk the log is one file of lines, each a crc32 of its JSON payload, a space, the payload.
-The first line declares the format. A line with no newline is a write a crash cut short: reading
-reports it (`TornLog`) unless told to drop it (`strict=False`).
+The first line declares the format. A line with no newline is a write a crash cut short, and so
+are changes with no commit after them: reading reports either (`TornLog`) unless told to drop it
+(`strict=False`).
 """
 
 from __future__ import annotations
@@ -36,7 +40,7 @@ from .errors import TraceModelError
 from .ops import Op, canonical
 
 ROOT = ""  # the commit before the first, and where a deleted branch points
-FORMAT = "tracemodel-log/1"
+FORMAT = "tracemodel-log/2"
 _DIGEST = 32  # hex characters of a sha256: 128 bits
 
 
@@ -45,12 +49,16 @@ class LogError(TraceModelError):
 
 
 class TornLog(LogError):
-    """The log file ends mid-record, as a crash leaves it."""
+    """The log file ends mid-record or mid-commit, as a crash leaves it."""
 
-    def __init__(self, path: str, recovered: int):
-        super().__init__(f"{path}: the last line is cut short after {recovered} records; "
-                         "open with strict=False to drop it")
-        self.path, self.recovered = path, recovered
+    def __init__(self, path: str, recovered: int, inside_commit: bool = False):
+        if inside_commit:
+            super().__init__(f"{path}: the log ends inside a commit, after {recovered} records; "
+                             "open with strict=False to drop the changes it never finished")
+        else:
+            super().__init__(f"{path}: the last line is cut short after {recovered} records; "
+                             "open with strict=False to drop it")
+        self.path, self.recovered, self.inside_commit = path, recovered, inside_commit
 
 
 class StaleRef(LogError):
@@ -87,13 +95,14 @@ class Commit:
     author: str
     at: str
     message: str
-    changes: tuple[str, ...]
+    count: int  # how many changes it holds: the `count` changes that end at `last`
+    last: str  # the id of the last of them
     info: dict[str, Any] = field(default_factory=dict)  # e.g. {"approved": True}, {"approves": "proposal/x"}
     kind: str = "commit"
 
     def payload(self) -> dict[str, Any]:
         data = {"parent": self.parent, "author": self.author, "at": self.at, "message": self.message,
-                "changes": list(self.changes)}
+                "count": self.count, "last": self.last}
         return data | ({"info": self.info} if self.info else {})
 
 
@@ -147,7 +156,10 @@ class Log:
         self._pos: dict[str, int] = {}
         self._changes: dict[str, Change] = {}
         self._commits: dict[str, Commit] = {}
-        self._commit_of: dict[str, str] = {}  # change -> the commit that lists it
+        self._commit_of: dict[str, str] = {}  # change -> the commit that holds it
+        self._order: list[str] = []  # the changes, in the order they were appended
+        self._index: dict[str, int] = {}  # change -> its place in `_order`
+        self._span: dict[str, tuple[int, int]] = {}  # commit -> the slice of `_order` it holds
         self._children: dict[str, list[str]] = {}
         self._moves: dict[str, list[Ref]] = {}  # branch -> its moves, oldest first: the reflog
         self._last: dict[str, str] = {"change": ROOT, "ref": ROOT, "review": ROOT}  # chain heads, per kind
@@ -163,21 +175,23 @@ class Log:
         if record.id != expected:
             raise LogError(f"record {record.id[:8]} doesn't match its contents (expected {expected[:8]}): "
                            "the log was changed after it was written")
+        span = (0, 0)
         if isinstance(record, Commit):
-            missing = [c for c in record.changes if c not in self._changes or c in self._commit_of]
-            if missing:
-                raise LogError(f"commit {record.id[:8]} lists changes that aren't open: {missing[0][:8]}")
+            span = self._span_of(record)
             if record.parent != ROOT and record.parent not in self._commits:
                 raise LogError(f"commit {record.id[:8]} follows an unknown commit {record.parent[:8]}")
         self._pos[record.id] = len(self.records)
         self.records.append(record)
         if isinstance(record, Change):
             self._changes[record.id] = record
+            self._index[record.id] = len(self._order)
+            self._order.append(record.id)
             self._last["change"] = record.id
         elif isinstance(record, Commit):
             self._commits[record.id] = record
             self._children.setdefault(record.parent, []).append(record.id)
-            for c in record.changes:
+            self._span[record.id] = span
+            for c in self._order[span[0]:span[1]]:
                 self._commit_of[c] = record.id
         elif isinstance(record, Review):
             self._reviews.setdefault(record.branch, []).append(record)
@@ -185,6 +199,17 @@ class Log:
         else:
             self._moves.setdefault(record.name, []).append(record)
             self._last["ref"] = record.id
+
+    def _span_of(self, commit: Commit) -> tuple[int, int]:
+        """The slice of the change order a commit holds: the `count` changes that end at `last`.
+        Refused when `last` isn't a change, there aren't `count` changes up to it, or one is
+        already held by another commit."""
+        end = self._index.get(commit.last)
+        start = None if end is None else end + 1 - commit.count
+        if commit.count < 1 or end is None or start < 0 or any(c in self._commit_of for c in self._order[start:end + 1]):
+            raise LogError(f"commit {commit.id[:8]} names {commit.count} changes ending at {commit.last[:8]}, "
+                           "which aren't open")
+        return start, end + 1
 
     def last(self, kind: str) -> str:
         """The id of the last change or ref appended: what the next one is named after."""
@@ -198,7 +223,8 @@ class Log:
             raise LogError(f"no commit {id!r}") from None
 
     def changes_in(self, commit: str) -> list[Change]:
-        return [self._changes[c] for c in self._commits[commit].changes]
+        start, end = self._span[commit]
+        return [self._changes[c] for c in self._order[start:end]]
 
     def head(self, branch: str) -> str:
         """Where a branch points: its latest move, or ROOT if it has none."""
@@ -260,7 +286,7 @@ def _record(data: dict[str, Any]) -> Record:
         return Change(data["id"], Op.from_data(data["op"]))
     if kind == "commit":
         return Commit(data["id"], data["parent"], data["author"], data["at"], data["message"],
-                      tuple(data["changes"]), dict(data.get("info") or {}))
+                      data["count"], data["last"], dict(data.get("info") or {}))
     if kind == "review":
         return Review(data["id"], data["branch"], data["scope"], data["action"], data["actor"], data["at"],
                       data["head"], data.get("note", ""))
@@ -277,32 +303,52 @@ class LogFile:
         self.path = Path(path)
         self._size = 0  # the file's size when we last read or wrote it
 
-    def read(self, strict: bool = True) -> list[Record]:
-        """Every record. A last line cut short raises TornLog, or with strict=False is dropped
-        (and cut from the file, so the next write starts on a clean line)."""
+    def read(self, strict: bool = True, *, truncate: bool = True) -> list[Record]:
+        """Every record. A last line cut short, or changes with no commit after them (a crash in the
+        middle of a commit), raise TornLog, or with strict=False are dropped and, unless
+        truncate=False, cut from the file so the next write starts on a clean line. Cutting the
+        file is the writer's recovery step: a reader that doesn't hold the writer's lock passes
+        truncate=False, because what looks unfinished may be a commit being written."""
         if not self.path.exists():
             self._size = 0
             return []
         raw = self.path.read_bytes()
         lines = raw.splitlines(keepends=True)
         records: list[Record] = []
-        good = 0
+        good = 0  # bytes read whole
+        settled, settled_n = 0, 0  # bytes and records up to the last one that isn't a change: nothing after is a commit's
+        torn = False
         for i, line in enumerate(lines):
             data = _parse(line)
             if data is None:
                 if i == len(lines) - 1 and not line.endswith(b"\n"):
-                    if strict:
-                        raise TornLog(str(self.path), len(records))
-                    with open(self.path, "r+b") as f:
-                        f.truncate(good)
+                    torn = True
                     break
                 raise LogError(f"{self.path}: line {i + 1} is damaged (its checksum doesn't match)")
             if i == 0:
-                if data.get("kind") != "header" or data.get("format") != FORMAT:
-                    raise LogError(f"{self.path}: not a {FORMAT} log (header {data!r})")
-            else:
-                records.append(_record(data))
+                found = data.get("format")
+                if data.get("kind") != "header" or not str(found).startswith("tracemodel-log/"):
+                    raise LogError(f"{self.path}: not a tracemodel log (header {data!r})")
+                if found != FORMAT:
+                    raise LogError(f"{self.path}: this is a {found} log and this version reads {FORMAT}; "
+                                   "logs in earlier formats are not read")
+                good += len(line)
+                settled = good
+                continue
+            record = _record(data)
+            records.append(record)
             good += len(line)
+            if not isinstance(record, Change):
+                settled, settled_n = good, len(records)
+        unfinished = len(records) > settled_n
+        if torn or unfinished:
+            if strict:
+                raise TornLog(str(self.path), settled_n if unfinished else len(records), inside_commit=unfinished)
+            if truncate:
+                with open(self.path, "r+b") as f:
+                    f.truncate(settled)
+            del records[settled_n:]
+            good = settled
         self._size = good
         return records
 
@@ -339,12 +385,13 @@ def make_change(previous: str, op: Op) -> Change:
     return Change(chain_id(previous, {"op": op.to_data()}), op)
 
 
-def make_commit(parent: str, author: str, at: str, message: str, changes: tuple[str, ...],
+def make_commit(parent: str, author: str, at: str, message: str, count: int, last: str,
                 info: dict[str, Any] | None = None) -> Commit:
-    payload = {"parent": parent, "author": author, "at": at, "message": message, "changes": list(changes)}
+    """A commit that holds the `count` changes ending at the change `last`."""
+    payload = {"parent": parent, "author": author, "at": at, "message": message, "count": count, "last": last}
     if info:
         payload["info"] = info
-    return Commit(chain_id(parent, payload), parent, author, at, message, changes, dict(info or {}))
+    return Commit(chain_id(parent, payload), parent, author, at, message, count, last, dict(info or {}))
 
 
 def make_review(previous: str, branch: str, scope: str, action: str, actor: str, at: str, head: str,

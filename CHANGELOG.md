@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Log format 2: a commit is one small record.** A commit no longer lists the id of every change it holds. It
+  records how many it holds and the id of the last one. Changes are written together and each is named after the one
+  before, so the last id still covers all of them and tampering with any change is still caught. A commit of 200,000
+  changes is a record under 1 KB (it was about 7 MB) and is no longer held whole in memory. The header is now
+  `tracemodel-log/2`, and a log written by an earlier version is refused with a message naming both formats; there is
+  no migration, because storage formats are still changing (see the note in the README). Changes with no commit after
+  them, which is what a crash in the middle of a commit leaves, are now reported by `TornLog` and dropped by
+  `Repo.open(..., strict=False)`, as a cut-short last line already was. `LogFile.read(truncate=False)` reads without
+  cutting the file, for a reader that does not hold the writer's lock.
+
 - **Writes recalculate only what they reach; reads never calculate:** `DuckStore.append(name, rows, message)` adds a
   commit the way a spreadsheet edit works. It finds the cells that read the changed ones through a stored dependency
   graph, calculates only those from the stored values of what they read, and stores the new values and the affected

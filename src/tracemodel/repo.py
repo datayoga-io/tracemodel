@@ -595,7 +595,7 @@ class Repo:
             changes.append(make_change(previous, op))
             previous = changes[-1].id
         parent = self._log.head(branch)
-        commit = make_commit(parent, self.author, at, message.strip(), tuple(c.id for c in changes), info)
+        commit = make_commit(parent, self.author, at, message.strip(), len(changes), changes[-1].id, info)
         refs = [make_ref(self._log.last("ref"), branch, parent, commit.id, self.author, at, "commit")]
         for name, held in also:
             refs.append(make_ref(refs[-1].id, name, held, commit.id, self.author, at, f"rebased onto {branch}"))
