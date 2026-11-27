@@ -1,0 +1,960 @@
+"""A model's derived index: rows made from its log, kept beside it as a tail, and read through in-memory DuckDB.
+
+The log is the record; this is derived from it and can always be rebuilt (see docs/decisions/0001). The index
+lives in `<model dir>/index/`:
+
+    manifest.json              replaced atomically: versions, the log offset covered, the files, heads, config
+    segments/seg-NNNNNN.parquet   sealed rows (written by compaction, not here)
+    tail-NNNNNN.ndjson         rows appended since, in blocks that each end with a marker line
+
+Every row says what it is in `t` and carries the commit that wrote it. The tables:
+
+    commit      id, ordinal, parent, depth, author, at, message, count, last, info (approval info)
+    ref_move    id, ordinal, name, expected, target, author, at, note
+    review      id, ordinal, branch, scope, action, actor, at, head, note
+    definition  kind (dimension, item, check), name, definition, commit, removed, error, n (order in the commit)
+    cell        item, key, value, source, commit, cleared       (entered values; a formula cell's value is {"formula": ...})
+    calc        item, key, state, value, error, commit          (calculated values; state as in `calc.StateReader`)
+    edge        src_item, src_key, dst_kind, dst_item, dst_key, commit
+                (what the destination reads; a row with no source says the destination reads nothing now)
+    check_run   check_id, run_key, passed, why, cells, commit
+
+`key` is the JSON list of a cell's labels in its item's dimension order. All rows are append-only; a read as of a
+head takes, for each cell, the latest row among the commits in that head's ancestry (see the plan, KTD3).
+
+A tail block is its row lines, then one marker line: `{"t": "marker", "b": seq, "offset": the log offset the block
+covers, "last": the last commit, "last_id": the last log record, "n": rows, "sha": sha256 of the row lines}`. A reader
+takes the blocks that have a marker whose checksum holds, in order from the first, and stops at the first that does not.
+A block with no marker (a crash while writing it) or a damaged one is absent, and the index is then `Behind`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import math
+import os
+import re
+from collections.abc import Callable, Collection, Iterable
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Self
+
+import tracemodel as tm
+
+from .. import errors, ops
+from ..errors import TraceModelError
+from ..lockfile import DEFAULT_TIMEOUT
+from ..log import FORMAT as LOG_FORMAT
+from ..log import ROOT, Change, Commit, LogError, LogFile, Ref, Review, _data, _line, _parse, chain_id
+from ..ops import Op
+from ..values import NIL
+from . import calc
+
+FORMAT = "tracemodel-index/1"   # the manifest and tail layout
+ENGINE = 1                      # the calculation: when this changes, stored calculated values are stale
+DEFAULT_CONFIG = {"compact_after_commits": 500, "compact_after_bytes": 32 * 1024 * 1024, "merge_after_segments": 8}
+BLOCK_COMMITS = 100             # a block of a build ends after this many commits...
+BLOCK_ROWS = 50_000             # ...or this many rows
+MAX_CALC_CELLS = 5_000_000      # an item with more cells than this is refused, as in the old store
+
+INDEX_DIR, SEGMENTS_DIR, MANIFEST = "index", "segments", "manifest.json"
+_SEGMENT = re.compile(r"seg-\d{6}\.parquet\Z")
+_TAIL = re.compile(r"tail-\d{6}\.ndjson\Z")
+
+# The columns of every table. A name has one type everywhere, so a segment can be one file of all the tables.
+TABLES: dict[str, tuple[str, ...]] = {
+    "commit": ("id", "ordinal", "parent", "depth", "author", "at", "message", "count", "last", "info"),
+    "ref_move": ("id", "ordinal", "name", "expected", "target", "author", "at", "note"),
+    "review": ("id", "ordinal", "branch", "scope", "action", "actor", "at", "head", "note"),
+    "definition": ("kind", "name", "definition", "commit", "removed", "error", "n"),
+    "cell": ("item", "key", "value", "source", "commit", "cleared"),
+    "calc": ("item", "key", "state", "value", "error", "commit"),
+    "edge": ("src_item", "src_key", "dst_kind", "dst_item", "dst_key", "commit"),
+    "check_run": ("check_id", "run_key", "passed", "why", "cells", "commit"),
+}
+COLUMN_TYPES: dict[str, str] = {
+    "b": "BIGINT", "ordinal": "BIGINT", "depth": "BIGINT", "count": "BIGINT", "n": "BIGINT",
+    "info": "JSON", "definition": "JSON", "value": "JSON", "source": "JSON", "cells": "JSON",
+    "removed": "BOOLEAN", "cleared": "BOOLEAN", "passed": "BOOLEAN",
+}
+COLUMNS: tuple[str, ...] = tuple(dict.fromkeys(c for cols in TABLES.values() for c in cols))
+
+
+def column_type(column: str) -> str:
+    return COLUMN_TYPES.get(column, "VARCHAR")
+
+
+# == problems ==================================================================
+class IndexProblem(TraceModelError):
+    """The index can't be used as it is."""
+
+
+class IndexNotBuilt(IndexProblem):
+    """The model has no index: it has not been built, or it was deleted."""
+
+
+class IndexBehind(IndexProblem):
+    """The log has records the index does not cover."""
+
+
+class IndexStale(IndexProblem):
+    """The index was made by another version of the calculation: its calculated values may be wrong."""
+
+
+class ManifestError(IndexProblem):
+    """The manifest can't be read, is of another format, or names a file it must not."""
+
+
+class IndexBuildError(IndexProblem):
+    """The log can't be turned into an index, e.g. an op that does not replay."""
+
+
+class Health(Enum):
+    NotIndexed = "NotIndexed"   # no manifest
+    Behind = "Behind"           # the log is past the newest valid marker
+    Stale = "Stale"             # the engine version differs
+    Current = "Current"
+
+
+@dataclass(frozen=True)
+class HealthReport:
+    state: Health
+    reason: str = ""
+    covered: int = 0            # the log offset the newest valid marker covers
+    last_commit: str = ""
+    valid_seq: int = 0          # the newest block that holds
+
+    def require_current(self) -> None:
+        """Raise the problem this report is, unless the index is current."""
+        if self.state is Health.NotIndexed:
+            raise IndexNotBuilt(self.reason)
+        if self.state is Health.Behind:
+            raise IndexBehind(self.reason)
+        if self.state is Health.Stale:
+            raise IndexStale(self.reason)
+
+
+# == the manifest ==============================================================
+@dataclass
+class Manifest:
+    """What the index is made of, and where it stands. `segments` and `tails` are bare file names."""
+
+    offset: int = 0                 # the log offset the index covered when this was written
+    last_commit: str = ""
+    last_seq: int = 0               # the newest tail block when this was written
+    segments: list[str] = field(default_factory=list)
+    tails: list[str] = field(default_factory=list)
+    branches: dict[str, str] = field(default_factory=dict)
+    last_change: str = ROOT         # the chain heads of the log (what the next record is named after)
+    last_ref: str = ROOT
+    last_review: str = ROOT
+    commits: int = 0
+    config: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_CONFIG))
+    format: str = FORMAT
+    engine: int = field(default_factory=lambda: ENGINE)
+    log_format: str = LOG_FORMAT
+
+    def to_data(self) -> dict[str, Any]:
+        return {"format": self.format, "engine": self.engine, "log_format": self.log_format, "offset": self.offset,
+                "last_commit": self.last_commit, "last_seq": self.last_seq, "segments": self.segments,
+                "tails": self.tails, "branches": self.branches, "last_change": self.last_change,
+                "last_ref": self.last_ref, "last_review": self.last_review, "commits": self.commits,
+                "config": self.config}
+
+    @classmethod
+    def from_data(cls, data: Any, where: str = "manifest") -> Manifest:
+        if not isinstance(data, dict):
+            raise ManifestError(f"{where}: not a manifest")
+        if data.get("format") != FORMAT:
+            raise ManifestError(f"{where}: format {data.get('format')!r}, this version reads {FORMAT!r}")
+        try:
+            m = cls(int(data["offset"]), str(data["last_commit"]), int(data["last_seq"]), list(data["segments"]),
+                    list(data["tails"]), dict(data["branches"]), str(data["last_change"]), str(data["last_ref"]),
+                    str(data["last_review"]), int(data["commits"]), dict(data["config"]),
+                    engine=int(data["engine"]), log_format=str(data["log_format"]))
+        except (KeyError, TypeError, ValueError) as e:
+            raise ManifestError(f"{where}: damaged ({type(e).__name__}: {e})") from None
+        validate_names(m)
+        return m
+
+
+def validate_names(m: Manifest) -> None:
+    """Every file the manifest names must be a bare name of the right shape. Raises ManifestError, before any file
+    is opened or deleted, for a separator, `..`, an absolute path, a URL, or anything else."""
+    for kind, names, pattern in (("segment", m.segments, _SEGMENT), ("tail", m.tails, _TAIL)):
+        for name in names:
+            if not isinstance(name, str) or not pattern.match(name):
+                raise ManifestError(f"the manifest names a {kind} file {name!r}: "
+                                    f"only bare names like {'seg-000001.parquet' if kind == 'segment' else 'tail-000001.ndjson'} "
+                                    "are allowed")
+
+
+def index_dir(model_dir: str | Path) -> Path:
+    return Path(model_dir) / INDEX_DIR
+
+
+def manifest_paths(model_dir: str | Path, m: Manifest) -> tuple[list[Path], list[Path]]:
+    """The segment and tail files a manifest lists, as paths inside the index directory. Validates every name first
+    and refuses a symbolic link."""
+    validate_names(m)
+    idx = index_dir(model_dir)
+    segments = [idx / SEGMENTS_DIR / n for n in m.segments]
+    tails = [idx / n for n in m.tails]
+    for p in (*segments, *tails):
+        if p.is_symlink():
+            raise ManifestError(f"{p.name} is a symbolic link; index files must be plain files")
+    return segments, tails
+
+
+def read_manifest(model_dir: str | Path) -> Manifest:
+    """The manifest as it stands. Raises IndexNotBuilt when there is none and ManifestError when it is not usable.
+    It is replaced as a whole, so this is the old one or the new one, never part of either."""
+    path = index_dir(model_dir) / MANIFEST
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        raise IndexNotBuilt(f"{Path(model_dir).name or model_dir} has no index: build it from the log") from None
+    try:
+        data = json.loads(raw)
+    except ValueError as e:
+        raise ManifestError(f"{path}: not JSON ({e})") from None
+    return Manifest.from_data(data, str(path))
+
+
+def write_manifest(model_dir: str | Path, m: Manifest) -> None:
+    """Write the manifest to a temporary file in the index directory, sync it and replace the manifest with it."""
+    validate_names(m)
+    idx = index_dir(model_dir)
+    final, tmp = idx / MANIFEST, idx / f"{MANIFEST}.{os.getpid()}.tmp"
+    data = json.dumps(m.to_data(), indent=1).encode()
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, final)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def prepare(model_dir: str | Path) -> Path:
+    """The model's index directory, made (owner only) if it is missing."""
+    idx = index_dir(model_dir)
+    for d in (idx, idx / SEGMENTS_DIR):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        d.chmod(0o700)
+    return idx
+
+
+def delete_unlisted(model_dir: str | Path, m: Manifest) -> list[str]:
+    """Remove files in the index directory that look like index files but are not in the manifest (leftovers of a
+    rebuild or a crash). A listed file is never removed; nothing else is touched. Returns the names removed."""
+    validate_names(m)
+    idx = index_dir(model_dir)
+    removed = []
+    for folder, pattern, listed in ((idx, _TAIL, set(m.tails)), (idx / SEGMENTS_DIR, _SEGMENT, set(m.segments))):
+        if not folder.is_dir():
+            continue
+        for p in folder.iterdir():
+            unlisted = (pattern.match(p.name) and p.name not in listed) or p.name.endswith(".tmp")
+            if unlisted and (p.is_file() or p.is_symlink()):
+                p.unlink(missing_ok=True)
+                removed.append(p.name)
+    return removed
+
+
+# == the tail ==================================================================
+def _encode(row: dict[str, Any]) -> bytes:
+    return json.dumps(row, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode() + b"\n"
+
+
+class TailWriter:
+    """Appends blocks to a tail file: the rows, then a marker with the log offset, the last commit and a checksum.
+
+    The file is created owner-only. It is not synced: the log is the record and the tail can be rebuilt from it."""
+
+    def __init__(self, path: str | Path, seq: int = 0):
+        self.path, self.seq = Path(path), seq   # `seq` is the newest block written so far
+        self.fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+
+    def append_block(self, rows: Iterable[dict[str, Any]], offset: int, last_commit: str, last_id: str) -> int:
+        """Write one block and its marker in one write; returns the block's number."""
+        seq = self.seq + 1
+        lines = [_encode({"b": seq, **row}) for row in rows]
+        body = b"".join(lines)
+        marker = {"t": "marker", "b": seq, "offset": offset, "last": last_commit, "last_id": last_id,
+                  "n": len(lines), "sha": hashlib.sha256(body).hexdigest()}
+        data = body + _encode(marker)
+        view = memoryview(data)
+        while view:
+            view = view[os.write(self.fd, view):]
+        self.seq = seq
+        return seq
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+@dataclass
+class TailScan:
+    """What the tail files hold that can be trusted."""
+
+    valid_seq: int = 0                          # the newest block that holds (0: none)
+    marker: dict[str, Any] | None = None        # its marker
+    blocks: int = 0
+    damaged: str = ""                           # why the scan stopped before the end of a file, if it did
+
+
+def scan_tails(paths: Iterable[Path]) -> TailScan:
+    """Walk the tail files in order and find the blocks that hold: each ends with a marker whose count and checksum
+    match its rows and whose number follows the one before. The scan stops at the first that does not. Rows after the
+    last marker (a block being written, or cut short) are not blocks."""
+    scan = TailScan()
+    for path in paths:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            scan.damaged = f"{path.name} is missing"
+            return scan
+        block: list[bytes] = []
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break   # a cut-short line: the block it belongs to has no marker
+            if not line.startswith(b'{"t":"marker"'):
+                block.append(line)
+                continue
+            try:
+                marker = json.loads(line)
+            except ValueError:
+                scan.damaged = f"{path.name}: a marker is not JSON"
+                return scan
+            body = b"".join(block)
+            if (marker.get("n") != len(block) or marker.get("sha") != hashlib.sha256(body).hexdigest()
+                    or (scan.valid_seq and marker.get("b") != scan.valid_seq + 1)):
+                scan.damaged = f"{path.name}: block {marker.get('b')} does not match its marker"
+                return scan
+            scan.valid_seq, scan.marker, scan.blocks = marker["b"], marker, scan.blocks + 1
+            block = []
+    return scan
+
+
+# == health ====================================================================
+def _last_line_id(path: Path, offset: int) -> str | None:
+    """The id of the log record whose line ends at `offset`, None for the header or when it can't be read."""
+    if offset <= 0:
+        return None
+    with open(path, "rb") as f:
+        size = 65536
+        while True:
+            start = max(0, offset - size)
+            f.seek(start)
+            piece = f.read(offset - start)
+            cut = piece[:-1].rfind(b"\n")   # the line's own newline is the last byte
+            if cut >= 0 or start == 0:
+                break
+            size *= 4
+    data = _parse(piece[cut + 1:])
+    return None if data is None else data.get("id")
+
+
+def _health(model_dir: Path, m: Manifest, scan: TailScan) -> HealthReport:
+    """Where the index stands against the log, from its manifest and the tail scan."""
+    marker = scan.marker
+    covered, last, last_id = (marker["offset"], marker["last"], marker["last_id"]) if marker else (0, "", None)
+    base = {"covered": covered, "last_commit": last, "valid_seq": scan.valid_seq}
+    if m.engine != ENGINE:
+        return HealthReport(Health.Stale, f"the index was made by engine {m.engine}, this is engine {ENGINE}: rebuild it", **base)
+    path = model_dir / "log.ndjson"
+    size = path.stat().st_size if path.exists() else 0
+    if size < covered:
+        return HealthReport(Health.Behind, f"the log is shorter ({size} bytes) than the index covers ({covered})", **base)
+    if marker and _last_line_id(path, covered) != last_id:
+        return HealthReport(Health.Behind, "the log does not match the index where it says it ends", **base)
+    if scan.damaged:
+        return HealthReport(Health.Behind, scan.damaged, **base)
+    more, _ = LogFile(path, model_dir / "lock").read_from(covered)
+    if more:
+        return HealthReport(Health.Behind, f"the log has {len(more)} records past the index (offset {covered})", **base)
+    if m.offset > covered:
+        return HealthReport(Health.Behind, "the tail holds less than the manifest says it covers", **base)
+    return HealthReport(Health.Current, "", **base)
+
+
+def check_health(model_dir: str | Path) -> HealthReport:
+    """NotIndexed when there is no manifest, Stale when the engine differs, Behind when the log is past the newest
+    block that holds, else Current. Reads the manifest, the tail and the end of the log; takes no lock."""
+    model_dir = Path(model_dir)
+    try:
+        m = read_manifest(model_dir)
+    except IndexNotBuilt as e:
+        return HealthReport(Health.NotIndexed, str(e))
+    _, tails = manifest_paths(model_dir, m)
+    return _health(model_dir, m, scan_tails(tails))
+
+
+# == reading ===================================================================
+class IndexReader:
+    """An in-memory DuckDB connection over the model's segments and tails, as the manifest lists them.
+
+    Views `commit`, `ref_move`, `review`, `definition`, `cell`, `calc`, `edge` and `check_run` (quote `commit`: it is
+    an SQL word). Tail rows come only from blocks that hold. External access and extension autoloading are off, so
+    the connection reads only the index directory; no database file is made. Pass values to queries as parameters."""
+
+    def __init__(self, con: Any, manifest: Manifest, report: HealthReport):
+        self.con, self.manifest, self.report = con, manifest, report
+
+    def close(self) -> None:
+        self.con.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _column_list(columns: Iterable[str]) -> str:
+    return ", ".join(f'"{c}"' for c in columns)   # identifiers fixed in this module, never from a caller
+
+
+def open_reader(model_dir: str | Path) -> IndexReader:
+    """Open the index for reading, whether or not it is current (`reader.report` says). Every manifest entry is
+    checked before any file is opened. Raises IndexNotBuilt, or ManifestError for a manifest that is not usable."""
+    import duckdb
+
+    model_dir = Path(model_dir)
+    m = read_manifest(model_dir)
+    segments, tails = manifest_paths(model_dir, m)
+    scan = scan_tails(tails)
+    report = _health(model_dir, m, scan)
+    idx = index_dir(model_dir).resolve()
+    con = duckdb.connect(":memory:", config={"autoinstall_known_extensions": False, "autoload_known_extensions": False})
+    try:
+        con.execute("SET allowed_directories = ?", [[str(idx)]])
+        con.execute("SET enable_external_access = false")
+        have = [str(p.resolve()) for p in tails if p.exists()]
+        spec = ", ".join(f"'{c}': '{column_type(c)}'" for c in ("b", "t", *COLUMNS))
+        if have:   # ignore_errors: a line cut short by a crash is not JSON, and is in no block that holds
+            con.execute(f"CREATE TABLE tail_rows AS SELECT {_column_list(('t', *COLUMNS))} FROM read_json(?, "
+                        f"format = 'newline_delimited', ignore_errors = true, columns = {{{spec}}}) "
+                        "WHERE t <> 'marker' AND b <= ?", [have, scan.valid_seq])
+        else:
+            con.execute("CREATE TABLE tail_rows(" + ", ".join(f'"{c}" {column_type(c)}' for c in ("t", *COLUMNS)) + ")")
+        if segments:
+            con.read_parquet([str(p.resolve()) for p in segments], union_by_name=True).create_view("segment_rows")
+            con.execute(f"CREATE VIEW rows_all AS SELECT {_column_list(('t', *COLUMNS))} FROM segment_rows "
+                        f"UNION ALL SELECT {_column_list(('t', *COLUMNS))} FROM tail_rows")
+        else:
+            con.execute("CREATE VIEW rows_all AS SELECT * FROM tail_rows")
+        for table, cols in TABLES.items():   # table names and columns are fixed in this module
+            con.execute(f'CREATE VIEW "{table}" AS SELECT {_column_list(cols)} FROM rows_all WHERE t = \'{table}\'')
+        con.execute("SET lock_configuration = true")
+    except BaseException:
+        con.close()
+        raise
+    return IndexReader(con, m, report)
+
+
+# == the builder ===============================================================
+Key = calc.Key
+_CLEARED = object()
+_DEFINITION_KIND = {"dimension": "dimension", "coords": "dimension", "item": "item", "check": "check"}
+
+
+class _Versioned:
+    """Values by key, each written under a commit. The latest one in a lineage is the one asked for."""
+
+    def __init__(self) -> None:
+        self.d: dict[Any, list[tuple[str, Any]]] = {}
+
+    def put(self, key: Any, commit: str, value: Any) -> None:
+        self.d.setdefault(key, []).append((commit, value))
+
+    def latest(self, key: Any, lineage: set[str]) -> Any:
+        """The newest value written in `lineage` (a set of commits), None when there is none. Commits are added in
+        the log's order, so a later entry is from a later commit of the same line."""
+        for commit, value in reversed(self.d.get(key, ())):
+            if commit in lineage:
+                return value
+        return None
+
+    def keys(self) -> Collection[Any]:
+        return self.d.keys()
+
+
+class _Def:
+    """The definition at a commit, as a model with no values, and what is known about it."""
+
+    def __init__(self, formulas: dict[str, Any]):
+        self.model = tm.Model()
+        self.refused: dict[str, str] = {}   # item -> why the guard refused its formula
+        self.cd = calc.Definition(self.model, {}, 0, formulas)
+        self._coords: dict[str, set[str]] | None = None
+        self._runs: set[tuple[str, str]] | None = None
+
+    def changed(self) -> None:
+        self._coords = self._runs = None
+
+    def valid(self, key: Key) -> bool:
+        """The cell is one the definition has: its item exists and each label is a coordinate."""
+        item = self.model.items.get(key[0])
+        if item is None or len(item.dims) != len(key[1]):
+            return False
+        if self._coords is None:
+            self._coords = {n: set(d.coords) for n, d in self.model.dimensions.items()}
+        return all(label in self._coords[d] for d, label in zip(item.dims, key[1], strict=True))
+
+    def run_keys(self) -> set[tuple[str, str]]:
+        if self._runs is None:
+            self._runs = {(c.id, json.dumps(list(at.items()))) for c in self.model.checks.values() for at in c.runs()}
+        return self._runs
+
+
+def _finite(v: Any) -> bool:
+    return not (isinstance(v, float) and (math.isnan(v) or v in (float("inf"), float("-inf"))))
+
+
+class _State:
+    """The calculation's view of the state built so far: `calc.StateReader` over versioned maps, as of the lineage
+    of the commit being worked on."""
+
+    def __init__(self, b: IndexBuilder):
+        self.b = b
+
+    def definition(self) -> calc.Definition:
+        return self.b.cur.cd
+
+    def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
+        out: dict[Key, Any] = {}
+        for k in keys:
+            got = self.b.entered.latest(k, self.b.lineage)
+            if got is None or got is _CLEARED:
+                continue
+            out[k] = NIL if got[1] is None and got[0] == "v" else got[1]
+        return out
+
+    def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
+        return {k: got for k in keys if (got := self.b.calc.latest(k, self.b.lineage)) is not None}
+
+    def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[calc.Run]]:
+        seen: set[Key] = set()
+        todo = list(changed)
+        while todo:
+            k = todo.pop()
+            if k not in seen:
+                seen.add(k)
+                todo.extend(d for d in self.b.readers.get(k, ()) if d not in seen)
+        cur = self.b.cur
+        wanted = set(changed)
+        dirty = {k for k in seen if k in wanted or cur.valid(k)}
+        valid_runs = cur.run_keys()
+        runs = {r for k in seen for r in self.b.run_readers.get(k, ()) if r in valid_runs}
+        return dirty, [(cid, dict(json.loads(rk))) for cid, rk in sorted(runs)]
+
+    def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
+        out = {}
+        for k in keys:
+            got = self.b.runs.latest(k, self.b.lineage)
+            if got is not None:
+                out[k] = got
+        return out
+
+
+class IndexBuilder:
+    """Turns log records, in order, into blocks of derived rows. Feed it the records; it calls `sink(rows, offset,
+    last_commit, last_id)` for each block, at a record boundary.
+
+    It checks every record's id against the chain as it goes (as `Log.add` does) and keeps what it needs of the state:
+    the entered and calculated values by commit (so a commit on any branch is calculated against its own parent's
+    state), the commits' parents, and the definition ops of each commit (to rebuild a definition when the log moves
+    to another branch). Calculation is `calc.recalculate` over `_State`."""
+
+    def __init__(self, sink: Callable[[list[dict[str, Any]], int, str, str], None]):
+        self.sink = sink
+        self.rows: list[dict[str, Any]] = []
+        self.offset = 0
+        self.last_id = ""
+        self.last_commit = ""
+        self.commit_count = 0
+        self.ordinal = 0
+        self.ref_ordinal = 0
+        self.review_ordinal = 0
+        self.last = {"change": ROOT, "ref": ROOT, "review": ROOT}
+        self.heads: dict[str, str] = {}
+        self.pending: list[Change] = []
+        self._block_commits = 0
+        # the commits
+        self.parent: dict[str, str] = {}
+        self.depth: dict[str, int] = {ROOT: 0}
+        self.def_ops: dict[str, list[Op]] = {}
+        # the lineage the state is positioned at
+        self.cursor = ROOT
+        self.lineage: set[str] = set()
+        self._formulas: dict[str, Any] = {}
+        self.cur = _Def(self._formulas)
+        # versioned state
+        self.entered = _Versioned()     # key -> ("v", value) | ("f", {"formula": ...}) | _CLEARED
+        self.calc = _Versioned()        # key -> (state, value or error text)
+        self.runs = _Versioned()        # (check id, run key) -> (passed, why, cells text)
+        self.readers: dict[Key, set[Key]] = {}                   # source -> cells that ever read it (a superset is safe)
+        self.run_readers: dict[Key, set[tuple[str, str]]] = {}
+        self.state = _State(self)
+
+    # -- records ---------------------------------------------------------------
+    def feed(self, records: Iterable[Any], start: int) -> None:
+        """Process `records`, which begin at log offset `start`."""
+        records = list(records)
+        self.offset = start + (len(_line({"kind": "header", "format": LOG_FORMAT})) if start == 0 and records else 0)
+        for r in records:
+            self.offset += len(_line(_data(r)))
+            self.last_id = r.id
+            if isinstance(r, Change):
+                self._chain(r, self.last["change"])
+                self.last["change"] = r.id
+                self.pending.append(r)
+            elif isinstance(r, Commit):
+                self._chain(r, r.parent)
+                self._commit(r)
+            elif isinstance(r, Ref):
+                self._chain(r, self.last["ref"])
+                self.last["ref"] = r.id
+                self.ref_ordinal += 1
+                self.heads[r.name] = r.target
+                self.rows.append({"t": "ref_move", "id": r.id, "ordinal": self.ref_ordinal, "name": r.name,
+                                  "expected": r.expected, "target": r.target, "author": r.author, "at": r.at, "note": r.note})
+            elif isinstance(r, Review):
+                self._chain(r, self.last["review"])
+                self.last["review"] = r.id
+                self.review_ordinal += 1
+                self.rows.append({"t": "review", "id": r.id, "ordinal": self.review_ordinal, "branch": r.branch,
+                                  "scope": r.scope, "action": r.action, "actor": r.actor, "at": r.at, "head": r.head,
+                                  "note": r.note})
+            if not self.pending and (self._block_commits >= BLOCK_COMMITS or len(self.rows) >= BLOCK_ROWS):
+                self.flush()
+
+    def flush(self) -> None:
+        """Write what has been made so far as one block, if there is any."""
+        if self.pending:
+            raise IndexBuildError("a block can't end inside a commit")
+        if self.rows or self._block_commits:
+            self.sink(self.rows, self.offset, self.last_commit, self.last_id)
+            self.rows, self._block_commits = [], 0
+
+    @staticmethod
+    def _chain(record: Any, previous: str) -> None:
+        expected = chain_id(previous, record.payload())
+        if record.id != expected:
+            raise LogError(f"record {record.id[:8]} doesn't match its contents (expected {expected[:8]}): "
+                           "the log was changed after it was written")
+
+    # -- a commit ----------------------------------------------------------------
+    def _commit(self, c: Commit) -> None:
+        if c.parent != ROOT and c.parent not in self.parent:
+            raise LogError(f"commit {c.id[:8]} follows an unknown commit {c.parent[:8]}")
+        ids = [ch.id for ch in self.pending]
+        if c.last not in ids or ids.index(c.last) + 1 < c.count:
+            raise LogError(f"commit {c.id[:8]} names {c.count} changes ending at {c.last[:8]}, which aren't open")
+        end = ids.index(c.last) + 1
+        changes, self.pending = self.pending[end - c.count:end], self.pending[:end - c.count] + self.pending[end:]
+        self.commit_count += 1
+        self._block_commits += 1
+        self.parent[c.id] = c.parent
+        self.depth[c.id] = self.depth[c.parent] + 1
+        self.rows.append({"t": "commit", "id": c.id, "ordinal": self.commit_count, "parent": c.parent,
+                          "depth": self.depth[c.id], "author": c.author, "at": c.at, "message": c.message,
+                          "count": c.count, "last": c.last, "info": c.info or None})
+        self._position(c.parent)
+        self.lineage.add(c.id)
+        try:
+            self._apply(c, changes)
+        except (TraceModelError, ValueError, KeyError) as e:
+            if isinstance(e, IndexBuildError | LogError):
+                raise
+            raise IndexBuildError(f"commit {c.id[:8]} can't be calculated: {type(e).__name__}: {e}") from e
+        self.cursor = c.id
+        self.last_commit = c.id
+
+    def _position(self, parent: str) -> None:
+        """Make the lineage and the definition those of `parent`: nothing to do when it is the last commit made; on
+        another branch, walk its ancestry and replay the definition ops along it."""
+        if parent == self.cursor:
+            return
+        chain, c = [], parent
+        while c != ROOT:
+            chain.append(c)
+            c = self.parent[c]
+        self.lineage = set(chain)
+        self.cur = _Def(self._formulas)
+        for c in reversed(chain):
+            for op in self.def_ops.get(c, ()):
+                self._definition_op(op, c)
+        self.cursor = parent
+
+    def _definition_op(self, op: Op, commit: str) -> None:
+        """Apply a definition op to the current definition. An item formula the guard refuses is left off the item and
+        the reason is kept: that item's cells are then errors, with the guard's message (see `_refused_errors`)."""
+        d = self.cur
+        if op.kind in ("item.add", "item.update") and op.new.get("formula") is not None:
+            try:
+                ops._item_formula(op.new)
+            except errors.TraceModelError as e:
+                d.refused[op.key] = f"{type(e).__name__}: {e}"
+                op = Op(op.kind, op.key, op.old, {k: v for k, v in op.new.items() if k not in ("formula", "env")})
+            else:
+                d.refused.pop(op.key, None)
+        elif op.kind == "item.remove" or (op.kind == "item.update" and op.new.get("formula") is None):
+            d.refused.pop(op.key, None)
+        try:
+            ops.apply(d.model, op)
+        except errors.TraceModelError as e:
+            raise IndexBuildError(f"commit {commit[:8]}: {op!r} does not replay: {e}") from e
+        d.changed()
+
+    def _key(self, op: Op) -> Key:
+        item = self.cur.model.items[op.key["item"]]
+        return item.name, tuple(str(op.key["coords"][x]) for x in item.dims)
+
+    def _apply(self, c: Commit, changes: list[Change]) -> None:
+        d = self.cur
+        d.model.seed(replace=True)   # what the last calculation seeded is not part of the definition
+        changed: dict[Key, None] = {}
+        had_formula: dict[Key, bool] = {}
+        cells: dict[Key, dict[str, Any]] = {}
+        def_rows: list[dict[str, Any]] = []
+        def_ops: list[Op] = []
+        for change in changes:
+            op = change.op
+            if op.kind in ("value.set", "value.clear"):
+                key = self._key(op)
+                if key not in had_formula:
+                    before = self.entered.latest(key, self.lineage)
+                    had_formula[key] = before is not None and before is not _CLEARED and before[0] == "f"
+                if op.kind == "value.clear":
+                    self.entered.put(key, c.id, _CLEARED)
+                    row = {"value": None, "source": None, "cleared": True}
+                elif "formula" in op.new:
+                    value = {k: v for k, v in op.new.items() if k != "source"}
+                    self.entered.put(key, c.id, ("f", value))
+                    row = {"value": value, "source": op.new.get("source"), "cleared": False}
+                else:
+                    self.entered.put(key, c.id, ("v", op.new["value"]))
+                    row = {"value": op.new["value"], "source": op.new.get("source"), "cleared": False}
+                changed[key] = None
+                cells[key] = {"t": "cell", "item": key[0], "key": calc.ckey(key[1]), **row, "commit": c.id}
+            else:
+                self._definition_op(op, c.id)
+                def_ops.append(op)
+                kind = _DEFINITION_KIND[op.kind.split(".")[0]]
+                shown = op.new if op.new is not None else op.old
+                refused = self.cur.refused.get(op.key) if kind == "item" and op.new is not None else None
+                def_rows.append({"t": "definition", "kind": kind, "name": op.key, "definition": shown, "commit": c.id,
+                                 "removed": op.new is None, "error": refused, "n": len(def_rows)})
+        if def_ops:
+            self.def_ops[c.id] = def_ops
+        self.rows.extend(def_rows)
+        self.rows.extend(cells.values())
+        own = {k for k in changed if had_formula[k] or self._formula_now(k)}
+        cell_pass = any(op.kind not in ("check.set", "check.remove") for op in def_ops)
+        todo = list(changed)
+        refused = self._refused_cells() if cell_pass else set()
+        if cell_pass:
+            live = self._live_formula_cells()
+            self._vanish(live | refused, c.id)
+            todo = list(dict.fromkeys([*todo, *sorted(live)]))
+            own |= live
+        try:
+            if todo:
+                for w in calc.recalculate(self.state, c.id, todo, own):
+                    self._store(w, c.id)
+            self._refused_errors(refused | {k for k in changed if k[0] in d.refused}, c.id)
+            if def_ops:
+                self._check_pass(c.id)
+        except errors.DefinitionError as e:
+            raise IndexBuildError(f"commit {c.id[:8]}: {e}") from e
+
+    def _formula_now(self, k: Key) -> bool:
+        got = self.entered.latest(k, self.lineage)
+        return got is not None and got is not _CLEARED and got[0] == "f"
+
+    # -- what is calculated ------------------------------------------------------------
+    def _live_formula_cells(self) -> set[Key]:
+        """Every cell the definition and the entered values say a formula calculates."""
+        d = self.cur
+        out: set[Key] = set()
+        for name, item in d.model.items.items():
+            if item.formula is None:
+                continue
+            labels = [d.model.dimensions[x].coords for x in item.dims]
+            total = 1
+            for x in labels:
+                total *= len(x)
+            if total > MAX_CALC_CELLS:
+                raise IndexBuildError(f"{name} has {total:,} cells to calculate, over the limit of {MAX_CALC_CELLS:,}")
+            out.update((name, tuple(str(x) for x in combo)) for combo in itertools.product(*labels))
+        for k in self.entered.d:
+            got = self.entered.latest(k, self.lineage)
+            if got is not None and got is not _CLEARED and got[0] == "f" and d.valid(k):
+                out.add(k)
+        return out
+
+    def _refused_cells(self) -> set[Key]:
+        """The cells of items whose formula the guard refused."""
+        d = self.cur
+        out: set[Key] = set()
+        for name in d.refused:
+            item = d.model.items.get(name)
+            if item is not None:
+                out.update((name, tuple(str(x) for x in combo))
+                           for combo in itertools.product(*(d.model.dimensions[x].coords for x in item.dims)))
+        return out
+
+    def _refused_errors(self, keys: Iterable[Key], commit: str) -> None:
+        """A cell of an item whose formula was refused is an error, unless a value was entered over it."""
+        for k in sorted(keys):
+            why = self.cur.refused.get(k[0])
+            got = self.entered.latest(k, self.lineage)
+            if why is None or (got is not None and got is not _CLEARED):
+                continue
+            if self.calc.latest(k, self.lineage) != ("error", why):
+                self.calc.put(k, commit, ("error", why))
+                self.rows.append({"t": "calc", "item": k[0], "key": calc.ckey(k[1]), "state": "error", "value": None,
+                                  "error": why, "commit": commit})
+
+    def _vanish(self, live: set[Key], commit: str) -> None:
+        """A calculated cell the definition no longer has (its item or coordinate was removed) gets a missing row."""
+        for k in list(self.calc.keys()):
+            got = self.calc.latest(k, self.lineage)
+            if got is not None and got[0] not in ("missing", "entered") and k not in live:
+                self.calc.put(k, commit, ("missing", None))
+                self.rows.append({"t": "calc", "item": k[0], "key": calc.ckey(k[1]), "state": "missing", "value": None,
+                                  "error": None, "commit": commit})
+                self.rows.append(self._edge_none("cell", k[0], calc.ckey(k[1]), commit))
+
+    @staticmethod
+    def _edge_none(kind: str, item: str, key: str, commit: str) -> dict[str, Any]:
+        return {"t": "edge", "src_item": None, "src_key": None, "dst_kind": kind, "dst_item": item, "dst_key": key,
+                "commit": commit}
+
+    def _store(self, w: calc.CellWrites | calc.RunWrites, commit: str) -> None:
+        """Keep what the calculation returned for a chunk: as rows, and in the state the next chunk reads."""
+        if isinstance(w, calc.CellWrites):
+            for r in w.rows:
+                k = (r["item"], tuple(json.loads(r["ckey"])))
+                state, value, err = r["state"], r["value"], r["err"]
+                if state == "value" and not _finite(value):
+                    state, value, err = "error", None, f"non-finite number {value}"
+                self.calc.put(k, commit, (state, err if state == "error" else value))
+                self.rows.append({"t": "calc", "item": k[0], "key": r["ckey"], "state": state, "value": value,
+                                  "error": err, "commit": commit})
+            has = set()
+            for e in w.edges:
+                dst = (e["dst_item"], tuple(json.loads(e["dst_key"])))
+                has.add(dst)
+                self.readers.setdefault((e["src_item"], tuple(json.loads(e["src_key"]))), set()).add(dst)
+                self.rows.append({"t": "edge", **e, "commit": commit})
+            self.rows.extend(self._edge_none("cell", k[0], calc.ckey(k[1]), commit) for k in sorted(w.drop_edges_to - has))
+        else:
+            for r in w.rows:
+                self._run_row(r, commit)
+            self._run_edges(w.edges, commit)
+
+    def _run_row(self, r: dict[str, Any], commit: str) -> None:
+        cells = json.loads(r["cells"]) if r["cells"] else None
+        self.runs.put((r["check_id"], r["run_key"]), commit, (r["passed"], r["why"], r["cells"]))
+        self.rows.append({"t": "check_run", "check_id": r["check_id"], "run_key": r["run_key"], "passed": r["passed"],
+                          "why": r["why"], "cells": cells, "commit": commit})
+
+    def _run_edges(self, edges: list[dict[str, Any]], commit: str) -> None:
+        for e in edges:
+            self.run_readers.setdefault((e["src_item"], tuple(json.loads(e["src_key"]))), set()).add(
+                (e["dst_item"], e["dst_key"]))
+            self.rows.append({"t": "edge", **e, "commit": commit})
+
+    def _check_pass(self, commit: str) -> None:
+        """After a definition change: run every check, so a new, changed or removed check has its runs and their
+        edges, and a run that no longer exists stops failing."""
+        d = self.cur
+        runs = [(c.id, at) for c in d.model.checks.values() for at in c.runs()]
+        for i in range(0, len(runs), calc.CHUNK):
+            _, results, _, reads = calc.compute(self.state, d.cd, set(), runs[i:i + calc.CHUNK], lambda k: False)
+            for r in calc.run_writes(self.state, commit, results, reads, fresh=False).rows:
+                self._run_row(r, commit)
+            edges = calc.run_writes(self.state, commit, results, reads, fresh=True).edges
+            self._run_edges(edges, commit)
+            fed = {(e["dst_item"], e["dst_key"]) for e in edges}
+            self.rows.extend(self._edge_none("check", cid, rk, commit) for cid, rk in sorted(set(results) - fed))
+        current = d.run_keys()
+        for k in list(self.runs.keys()):
+            got = self.runs.latest(k, self.lineage)
+            if got is not None and not got[0] and k not in current:
+                self._run_row({"check_id": k[0], "run_key": k[1], "passed": True, "why": None, "cells": None}, commit)
+
+
+# == building ==================================================================
+def _next_tail(idx: Path, listed: Iterable[str]) -> int:
+    numbers = [int(n[5:11]) for n in (*listed, *(p.name for p in idx.iterdir())) if _TAIL.match(n)]
+    return max(numbers, default=0) + 1
+
+
+def build_index(model_dir: str | Path, *, config: dict[str, int] | None = None, timeout: float = DEFAULT_TIMEOUT) -> Manifest:
+    """Build the model's index from its log, replacing the one that is there.
+
+    The log is read and calculated without the lock, written as a new tail that no manifest lists yet. Then the writer
+    lock (`<model dir>/lock`) is taken to read whatever was appended meanwhile, write the manifest and remove what the
+    new manifest does not list. Raises LogError for a log that does not verify and IndexBuildError for one that does
+    not replay."""
+    model_dir = Path(model_dir)
+    idx = prepare(model_dir)
+    try:
+        old = read_manifest(model_dir)
+    except (IndexNotBuilt, ManifestError):
+        old = None   # no index, or one that can't be trusted to say what it lists: only index-shaped files are removed
+    number = _next_tail(idx, old.tails if old else ())
+    name = f"tail-{number:06d}.ndjson"
+    (idx / name).unlink(missing_ok=True)
+    log = LogFile(model_dir / "log.ndjson", model_dir / "lock", timeout)
+    published = False
+    try:
+        with TailWriter(idx / name) as tail:
+            builder = IndexBuilder(lambda rows, offset, last, last_id: tail.append_block(rows, offset, last, last_id))
+            records, end = log.read_from(0)
+            builder.feed(records, 0)
+            with log.lock():   # what a writer appended while we calculated is calculated now, then the index is published
+                more, end2 = log.read_from(end)
+                builder.feed(more, end)
+                builder.flush()
+                if builder.offset != end2:
+                    raise IndexBuildError(f"the log ends at {end2} but its records add up to {builder.offset}")
+                manifest = Manifest(end2, builder.last_commit, tail.seq, [], [name],
+                                    {k: v for k, v in builder.heads.items() if v != ROOT}, builder.last["change"],
+                                    builder.last["ref"], builder.last["review"], builder.commit_count,
+                                    {**DEFAULT_CONFIG, **(config or (old.config if old else {}))})
+                write_manifest(model_dir, manifest)
+                published = True
+                delete_unlisted(model_dir, manifest)
+    except BaseException:
+        if not published:
+            (idx / name).unlink(missing_ok=True)   # no manifest lists it, so nothing reads it
+        raise
+    return manifest
+
+
+__all__ = [
+    "COLUMNS", "DEFAULT_CONFIG", "ENGINE", "FORMAT", "TABLES", "Health", "HealthReport", "IndexBehind", "IndexBuildError",
+    "IndexBuilder", "IndexNotBuilt", "IndexProblem", "IndexReader", "IndexStale", "Manifest", "ManifestError",
+    "TailScan", "TailWriter", "build_index", "check_health", "delete_unlisted", "index_dir",
+    "manifest_paths", "open_reader", "prepare", "read_manifest", "scan_tails", "validate_names", "write_manifest",
+]
