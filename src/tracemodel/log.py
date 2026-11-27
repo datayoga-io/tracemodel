@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import TraceModelError
+from .lockfile import DEFAULT_TIMEOUT, WriterLock
 from .ops import Op, canonical
 
 ROOT = ""  # the commit before the first, and where a deleted branch points
@@ -296,27 +297,47 @@ def _record(data: dict[str, Any]) -> Record:
     raise LogError(f"unknown record kind {kind!r}: written by a newer tracemodel?")
 
 
-class LogFile:
-    """The log's file: records appended as lines, read back with every line checked."""
+@dataclass
+class _Scan:
+    """What a pass over a log file's lines found."""
 
-    def __init__(self, path: str | Path):
+    records: list[Record]  # every record read whole, including changes with no commit after them
+    good: int  # bytes read whole
+    settled: int  # bytes up to the last record that isn't a change: nothing after it is a commit's
+    settled_n: int  # records up to that point
+    torn: bool  # the last line was cut short
+
+    @property
+    def unfinished(self) -> bool:
+        """Changes with no commit after them: a crash, or a writer partway through a commit."""
+        return len(self.records) > self.settled_n
+
+    @property
+    def tail(self) -> bool:
+        return self.torn or self.unfinished
+
+
+class LogFile:
+    """The log's file: records appended as lines, read back with every line checked.
+
+    Appending takes the writer lock (`lockfile.WriterLock`, a file next to the log) so two processes
+    can't interleave their writes.
+    """
+
+    def __init__(self, path: str | Path, lock_path: str | Path | None = None, timeout: float = DEFAULT_TIMEOUT):
         self.path = Path(path)
+        self.lock_path = Path(lock_path) if lock_path is not None else self.path.with_name(self.path.name + ".lock")
+        self.timeout = timeout
         self._size = 0  # the file's size when we last read or wrote it
 
-    def read(self, strict: bool = True, *, truncate: bool = True) -> list[Record]:
-        """Every record. A last line cut short, or changes with no commit after them (a crash in the
-        middle of a commit), raise TornLog, or with strict=False are dropped and, unless
-        truncate=False, cut from the file so the next write starts on a clean line. Cutting the
-        file is the writer's recovery step: a reader that doesn't hold the writer's lock passes
-        truncate=False, because what looks unfinished may be a commit being written."""
-        if not self.path.exists():
-            self._size = 0
-            return []
-        raw = self.path.read_bytes()
+    def lock(self) -> WriterLock:
+        """This log's writer lock, not yet taken: `with file.lock():` holds it for the block."""
+        return WriterLock(self.lock_path, self.timeout)
+
+    def _scan(self, raw: bytes, header: bool) -> _Scan:
         lines = raw.splitlines(keepends=True)
         records: list[Record] = []
-        good = 0  # bytes read whole
-        settled, settled_n = 0, 0  # bytes and records up to the last one that isn't a change: nothing after is a commit's
+        good = settled = settled_n = 0
         torn = False
         for i, line in enumerate(lines):
             data = _parse(line)
@@ -325,36 +346,77 @@ class LogFile:
                     torn = True
                     break
                 raise LogError(f"{self.path}: line {i + 1} is damaged (its checksum doesn't match)")
-            if i == 0:
+            good += len(line)
+            if header and i == 0:
                 found = data.get("format")
                 if data.get("kind") != "header" or not str(found).startswith("tracemodel-log/"):
                     raise LogError(f"{self.path}: not a tracemodel log (header {data!r})")
                 if found != FORMAT:
                     raise LogError(f"{self.path}: this is a {found} log and this version reads {FORMAT}; "
                                    "logs in earlier formats are not read")
-                good += len(line)
                 settled = good
                 continue
             record = _record(data)
             records.append(record)
-            good += len(line)
             if not isinstance(record, Change):
                 settled, settled_n = good, len(records)
-        unfinished = len(records) > settled_n
-        if torn or unfinished:
-            if strict:
-                raise TornLog(str(self.path), settled_n if unfinished else len(records), inside_commit=unfinished)
-            if truncate:
-                with open(self.path, "r+b") as f:
-                    f.truncate(settled)
-            del records[settled_n:]
-            good = settled
-        self._size = good
-        return records
+        return _Scan(records, good, settled, settled_n, torn)
 
-    def append(self, records: Iterable[Record]) -> None:
-        """Write records at the end and sync. Refused when the file changed since we last read
-        or wrote it: another writer got there first, and writing past it could lose its commit."""
+    def _scan_file(self) -> _Scan:
+        return self._scan(self.path.read_bytes(), header=True) if self.path.exists() else _Scan([], 0, 0, 0, False)
+
+    def read(self, strict: bool = True, *, truncate: bool = True) -> list[Record]:
+        """Every record. A last line cut short, or changes with no commit after them (a crash in the
+        middle of a commit), raise TornLog, or with strict=False are dropped and, unless
+        truncate=False, cut from the file so the next write starts on a clean line.
+
+        Cutting the file is the writer's recovery step, and it is done only while holding the writer
+        lock, after looking again: what looked unfinished may have been a commit being written and
+        finished since. A reader that must not wait for the lock or touch the file passes
+        truncate=False."""
+        scan = self._scan_file()
+        if scan.tail:
+            if strict:
+                raise TornLog(str(self.path), scan.settled_n if scan.unfinished else len(scan.records),
+                              inside_commit=scan.unfinished)
+            if truncate:
+                with self.lock():
+                    scan = self._scan_file()
+                    if scan.tail:
+                        with open(self.path, "r+b") as f:
+                            f.truncate(scan.settled)
+        self._size = scan.settled if scan.tail else scan.good
+        return scan.records[:scan.settled_n]
+
+    def read_from(self, offset: int) -> tuple[list[Record], int]:
+        """The records written whole after byte `offset`, and the offset they end at, for a process
+        that read the log earlier and wants only what was added since. A cut-short last line, and
+        changes with no commit after them yet, are left for the next call. Nothing is cut from the
+        file and the size this object remembers is not changed."""
+        if not self.path.exists():
+            return [], offset
+        with open(self.path, "rb") as f:
+            f.seek(offset)
+            raw = f.read()
+        scan = self._scan(raw, header=offset == 0)
+        return scan.records[:scan.settled_n], offset + scan.settled
+
+    def append(self, records: Iterable[Record], *, held: WriterLock | None = None) -> None:
+        """Write records at the end and sync, under the writer lock. Refused when the file changed
+        since we last read or wrote it: another writer got there first, and writing past it could
+        lose its commit.
+
+        A caller that already holds this log's lock passes it as `held`, so the write does not wait
+        on a lock its own caller holds."""
+        if held is not None:
+            if not held.held or held.path != self.lock_path:
+                raise LogError(f"append was given a lock that isn't held on {self.lock_path}")
+            self._append(records)
+            return
+        with self.lock():
+            self._append(records)
+
+    def _append(self, records: Iterable[Record]) -> None:
         size = self.path.stat().st_size if self.path.exists() else 0
         if size != self._size:
             raise LogError(f"{self.path} was written by someone else since it was opened; open the repo again")

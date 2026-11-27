@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Two processes can write one log:** appending to a repo's log now takes a lock, a file named `log.ndjson.lock`
+  next to it, so writers in different processes (or threads) no longer interleave their records. Before, the size
+  check and the append were two steps with nothing between them. A writer that cannot get the lock within ten
+  seconds raises `tm.StoreBusy`; a lock held by a process that dies is released by the system. `LogFile.read_from(offset)`
+  returns only the records added after a byte offset, leaving a half-written last line, or changes whose commit is
+  not written yet, for the next call. Cutting a crashed commit off the end of the log (`Repo.open(..., strict=False)`)
+  now happens only while holding the lock, after looking again, so a reader can never cut a commit that is still being
+  written. Locking uses `flock`, so it is POSIX-only for now.
+
 - **Log format 2: a commit is one small record.** A commit no longer lists the id of every change it holds. It
   records how many it holds and the id of the last one. Changes are written together and each is named after the one
   before, so the last id still covers all of them and tampering with any change is still caught. A commit of 200,000
