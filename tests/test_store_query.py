@@ -104,7 +104,8 @@ def test_aggregates_skip_nil_and_missing_and_report_errors(tmp_path):
     assert root["errors"] == 3
     # an empty filter is an empty result
     assert store.aggregate("m", "units", ["t"], where={"t": ["nope"]})["groups"] == []
-    assert store.aggregate("m", "units", [], where={"s": []}) == {"item": "units", "how": "sum", "by": [], "groups": [], "errors": 0}
+    assert store.aggregate("m", "units", [], where={"s": []}) == {"item": "units", "how": "sum", "by": [], "groups": [], "errors": 0,
+                                                                                  "behind": False}
     # two dimensions, and a filter
     two = store.aggregate("m", "units", ["t", "s"], where={"t": ["Q1"]})
     assert [(g["by"], g["v"]) for g in two["groups"]] == [({"t": "Q1", "s": "A"}, 10.0), ({"t": "Q1", "s": "B"}, 20.0)]
@@ -310,23 +311,32 @@ def test_a_symlinked_model_directory_is_refused(tmp_path):
     assert store.models() == []   # a link is not a model
 
 
-def test_writes_are_not_in_this_unit(tmp_path):
+def test_bulk_load_is_not_in_this_unit(tmp_path):
     store, _ = build(tmp_path, [sales])
-    with pytest.raises(NotImplementedError, match="U7"):
-        store.append("m", [])
-    with pytest.raises(NotImplementedError, match="U7"):
+    with pytest.raises(NotImplementedError, match="U15"):
         store.import_model("m", {}, [])
 
 
 # == the index is not current ================================================
-def test_a_read_of_an_index_that_is_not_current_raises_the_health_problem(tmp_path):
+def test_a_read_of_an_index_that_is_behind_gives_the_last_complete_state_and_says_so(tmp_path):
     store, repo = build(tmp_path, [sales])
     first = store.read_cells("m", ["units"])
     repo.model.set_value("price", {"t": "Q1"}, 5.0)
     repo.commit("past the index")   # the log is ahead of the index
-    with pytest.raises(ix.IndexBehind, match="past the index"):
-        store.read_cells("m", ["units"])
+    assert store.health("m").state is ix.Health.Behind
+    assert store.read_cells("m", ["units"]) == first   # the previous commit's values, no error
+    assert store.aggregate("m", "units", ["t"])["behind"] is True
+    assert store.read_cell("m", "price", {"t": "Q1"})["behind"] is True
+    assert store.models()[0]["health"].startswith("Behind")
+    with pytest.raises(ix.IndexBehind, match="past the index"):   # a caller can still be strict
+        store.read_cells("m", ["units"], on_behind="raise")
+    with pytest.raises(ix.IndexBehind):
+        store.aggregate("m", "units", on_behind="raise")
+    with pytest.raises(QueryError, match="on_behind"):
+        store.read_cells("m", ["units"], on_behind="wait")
     ix.build_index(tmp_path / "root" / "m")
+    assert store.health("m").state is ix.Health.Current
+    assert store.aggregate("m", "units", ["t"])["behind"] is False
     assert store.read_cells("m", ["units"]) == first
     assert store.read_cell("m", "price", {"t": "Q1"})["v"] == 5.0   # the new commit is seen
     (tmp_path / "root" / "m" / "index" / "manifest.json").unlink()

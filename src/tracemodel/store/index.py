@@ -40,7 +40,7 @@ from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Protocol, Self
 
 import tracemodel as tm
 
@@ -514,24 +514,59 @@ _DEFINITION_KIND = {"dimension": "dimension", "coords": "dimension", "item": "it
 
 
 class _Versioned:
-    """Values by key, each written under a commit. The latest one in a lineage is the one asked for."""
+    """Values by key, each written under a commit. The latest one in a lineage is the one asked for.
 
-    def __init__(self) -> None:
+    A writer resumes from an index that is already on disk: `fetch(keys)` then answers, for keys this object holds no
+    value for, the latest persisted value in the persisted lineage (the builder's own commits are always newer)."""
+
+    def __init__(self, fetch: Callable[[list[Any]], dict[Any, Any]] | None = None) -> None:
         self.d: dict[Any, list[tuple[str, Any]]] = {}
+        self.fetch = fetch
+        self._cache: dict[Any, Any] = {}   # persisted answers for the current persisted lineage
 
     def put(self, key: Any, commit: str, value: Any) -> None:
         self.d.setdefault(key, []).append((commit, value))
 
-    def latest(self, key: Any, lineage: set[str]) -> Any:
-        """The newest value written in `lineage` (a set of commits), None when there is none. Commits are added in
-        the log's order, so a later entry is from a later commit of the same line."""
+    def reset(self) -> None:
+        """The persisted lineage changed: what was fetched for the old one no longer holds."""
+        self._cache.clear()
+
+    def _memory(self, key: Any, lineage: set[str]) -> Any:
         for commit, value in reversed(self.d.get(key, ())):
             if commit in lineage:
                 return value
         return None
 
-    def keys(self) -> Collection[Any]:
-        return self.d.keys()
+    def latest(self, key: Any, lineage: set[str]) -> Any:
+        """The newest value written in `lineage` (a set of commits), None when there is none. Commits are added in
+        the log's order, so a later entry is from a later commit of the same line."""
+        got = self._memory(key, lineage)
+        if got is None and self.fetch is not None:
+            got = self._persisted([key]).get(key)
+        return got
+
+    def latest_many(self, keys: Iterable[Any], lineage: set[str]) -> dict[Any, Any]:
+        """`latest` for each key that has a value, with the persisted ones fetched together."""
+        out: dict[Any, Any] = {}
+        miss: list[Any] = []
+        for k in dict.fromkeys(keys):
+            got = self._memory(k, lineage)
+            if got is None:
+                miss.append(k)
+            else:
+                out[k] = got
+        if miss and self.fetch is not None:
+            out.update(self._persisted(miss))
+        return out
+
+    def _persisted(self, keys: list[Any]) -> dict[Any, Any]:
+        miss = [k for k in keys if k not in self._cache]
+        for i in range(0, len(miss), calc.CHUNK):
+            part = miss[i:i + calc.CHUNK]
+            got = self.fetch(part)   # type: ignore[misc]
+            for k in part:
+                self._cache[k] = got.get(k)
+        return {k: self._cache[k] for k in keys if self._cache[k] is not None}
 
 
 class _Def:
@@ -543,6 +578,15 @@ class _Def:
         self.cd = calc.Definition(self.model, {}, 0, formulas)
         self._coords: dict[str, set[str]] | None = None
         self._runs: set[tuple[str, str]] | None = None
+
+    @classmethod
+    def build(cls, formulas: dict[str, Any], data: dict[str, Any], refused: dict[str, str]) -> _Def:
+        """The definition `data` (`Model.to_dict()` shape) as a `_Def`, with the items whose formula the guard refused."""
+        d = cls(formulas)
+        d.model = tm.Model.from_dict(data)
+        d.refused = dict(refused)
+        d.cd = calc.Definition(d.model, {}, 0, formulas)
+        return d
 
     def changed(self) -> None:
         self._coords = self._runs = None
@@ -578,51 +622,76 @@ class _State:
 
     def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
         out: dict[Key, Any] = {}
-        for k in keys:
-            got = self.b.entered.latest(k, self.b.lineage)
-            if got is None or got is _CLEARED:
-                continue
-            out[k] = NIL if got[1] is None and got[0] == "v" else got[1]
+        for k, got in self.b.entered.latest_many(keys, self.b.lineage).items():
+            if got is not _CLEARED:
+                out[k] = NIL if got[1] is None and got[0] == "v" else got[1]
         return out
 
     def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
-        return {k: got for k in keys if (got := self.b.calc.latest(k, self.b.lineage)) is not None}
+        return self.b.calc.latest_many(keys, self.b.lineage)
 
     def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[calc.Run]]:
         seen: set[Key] = set()
         todo = list(changed)
+        base = self.b.base
         while todo:
-            k = todo.pop()
-            if k not in seen:
-                seen.add(k)
-                todo.extend(d for d in self.b.readers.get(k, ()) if d not in seen)
+            level = [k for k in dict.fromkeys(todo) if k not in seen]
+            seen.update(level)
+            reached: set[Key] = set()
+            for k in level:
+                reached.update(self.b.readers.get(k, ()))
+            if base is not None and level:
+                reached |= base.readers(level)
+            todo = [d for d in reached if d not in seen]
         cur = self.b.cur
         wanted = set(changed)
         dirty = {k for k in seen if k in wanted or cur.valid(k)}
         valid_runs = cur.run_keys()
         runs = {r for k in seen for r in self.b.run_readers.get(k, ()) if r in valid_runs}
+        if base is not None and seen:
+            runs |= {r for r in base.run_readers(list(seen)) if r in valid_runs}
         return dirty, [(cid, dict(json.loads(rk))) for cid, rk in sorted(runs)]
 
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
-        out = {}
-        for k in keys:
-            got = self.b.runs.latest(k, self.b.lineage)
-            if got is not None:
-                out[k] = got
-        return out
+        return self.b.runs.latest_many(keys, self.b.lineage)
+
+
+class Persisted(Protocol):
+    """What a builder that resumes from an index on disk asks of it (see `store.persisted.PersistedState`). Every
+    answer is as of the persisted lineage most recently given to `set_lineage`, in the forms `_Versioned` holds."""
+
+    parents: dict[str, str]
+    depths: dict[str, int]
+
+    def set_lineage(self, top: str) -> None: ...
+    def definition(self) -> tuple[dict[str, Any], dict[str, str]]: ...
+    def entered(self, keys: list[Key]) -> dict[Key, Any]: ...
+    def calc(self, keys: list[Key]) -> dict[Key, tuple[str, Any]]: ...
+    def runs(self, keys: list[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]: ...
+    def formula_keys(self) -> list[Key]: ...
+    def calc_candidates(self, items: Collection[str]) -> list[Key]: ...
+    def failing_runs(self) -> list[tuple[str, str]]: ...
+    def readers(self, keys: Collection[Key]) -> set[Key]: ...
+    def run_readers(self, keys: Collection[Key]) -> set[tuple[str, str]]: ...
 
 
 class IndexBuilder:
     """Turns log records, in order, into blocks of derived rows. Feed it the records; it calls `sink(rows, offset,
     last_commit, last_id)` for each block, at a record boundary.
 
+    A builder given `base` (a `Persisted`) resumes from an index on disk instead of an empty one: what it has not
+    written itself it asks `base`, so a writer's memory is its commit's, not the model's. Its counters, chain heads and
+    commits come from `base` through `resume`. The derivation is this one class either way, so a commit written by a
+    writer and a log built from scratch cannot differ.
+
     It checks every record's id against the chain as it goes (as `Log.add` does) and keeps what it needs of the state:
     the entered and calculated values by commit (so a commit on any branch is calculated against its own parent's
     state), the commits' parents, and the definition ops of each commit (to rebuild a definition when the log moves
     to another branch). Calculation is `calc.recalculate` over `_State`."""
 
-    def __init__(self, sink: Callable[[list[dict[str, Any]], int, str, str], None]):
-        self.sink = sink
+    def __init__(self, sink: Callable[[list[dict[str, Any]], int, str, str], None], base: Persisted | None = None):
+        self.sink, self.base = sink, base
+        self.block_commits, self.block_rows = BLOCK_COMMITS, BLOCK_ROWS
         self.rows: list[dict[str, Any]] = []
         self.offset = 0
         self.last_id = ""
@@ -645,12 +714,23 @@ class IndexBuilder:
         self._formulas: dict[str, Any] = {}
         self.cur = _Def(self._formulas)
         # versioned state
-        self.entered = _Versioned()     # key -> ("v", value) | ("f", {"formula": ...}) | _CLEARED
-        self.calc = _Versioned()        # key -> (state, value or error text)
-        self.runs = _Versioned()        # (check id, run key) -> (passed, why, cells text)
+        self.entered = _Versioned(base.entered if base else None)   # key -> ("v", value) | ("f", {"formula": ...}) | _CLEARED
+        self.calc = _Versioned(base.calc if base else None)         # key -> (state, value or error text)
+        self.runs = _Versioned(base.runs if base else None)         # (check id, run key) -> (passed, why, cells text)
         self.readers: dict[Key, set[Key]] = {}                   # source -> cells that ever read it (a superset is safe)
         self.run_readers: dict[Key, set[tuple[str, str]]] = {}
         self.state = _State(self)
+        if base is not None:
+            self.parent.update(base.parents)
+            self.depth.update(base.depths)
+
+    def resume(self, offset: int, last_id: str, last_commit: str, counts: dict[str, int], last: dict[str, str],
+               heads: dict[str, str]) -> None:
+        """Start from an index that covers the log up to `offset` (the record `last_id`, the commit `last_commit`) and
+        holds `counts` of commits, ref moves and reviews, the chain heads `last` and the branch `heads`."""
+        self.offset, self.last_id, self.last_commit = offset, last_id, last_commit
+        self.commit_count, self.ref_ordinal, self.review_ordinal = counts["commit"], counts["ref"], counts["review"]
+        self.last, self.heads = dict(last), dict(heads)
 
     # -- records ---------------------------------------------------------------
     def feed(self, records: Iterable[Any], start: int) -> None:
@@ -681,7 +761,7 @@ class IndexBuilder:
                 self.rows.append({"t": "review", "id": r.id, "ordinal": self.review_ordinal, "branch": r.branch,
                                   "scope": r.scope, "action": r.action, "actor": r.actor, "at": r.at, "head": r.head,
                                   "note": r.note})
-            if not self.pending and (self._block_commits >= BLOCK_COMMITS or len(self.rows) >= BLOCK_ROWS):
+            if not self.pending and (self._block_commits >= self.block_commits or len(self.rows) >= self.block_rows):
                 self.flush()
 
     def flush(self) -> None:
@@ -736,7 +816,17 @@ class IndexBuilder:
             chain.append(c)
             c = self.parent[c]
         self.lineage = set(chain)
-        self.cur = _Def(self._formulas)
+        base = self.base
+        top = ROOT   # the newest commit of the chain that is on disk: what `base` answers for
+        if base is not None:
+            top = next((c for c in chain if c in base.parents), ROOT)
+            chain = chain[:chain.index(top)] if top != ROOT else chain
+            base.set_lineage(top)
+            for v in (self.entered, self.calc, self.runs):
+                v.reset()
+            self.cur = _Def.build(self._formulas, *base.definition())
+        else:
+            self.cur = _Def(self._formulas)
         for c in reversed(chain):
             for op in self.def_ops.get(c, ()):
                 self._definition_op(op, c)
@@ -769,6 +859,8 @@ class IndexBuilder:
     def _apply(self, c: Commit, changes: list[Change]) -> None:
         d = self.cur
         d.model.seed(replace=True)   # what the last calculation seeded is not part of the definition
+        if self.base is not None:   # one question for the cells the commit enters, not one each
+            self.entered.latest_many(self._entered_keys(changes), self.lineage)
         changed: dict[Key, None] = {}
         had_formula: dict[Key, bool] = {}
         cells: dict[Key, dict[str, Any]] = {}
@@ -811,7 +903,7 @@ class IndexBuilder:
         refused = self._refused_cells() if cell_pass else set()
         if cell_pass:
             live = self._live_formula_cells()
-            self._vanish(live | refused, c.id)
+            self._vanish(live | refused, c.id, def_ops)
             todo = list(dict.fromkeys([*todo, *sorted(live)]))
             own |= live
         try:
@@ -823,6 +915,18 @@ class IndexBuilder:
                 self._check_pass(c.id)
         except errors.DefinitionError as e:
             raise IndexBuildError(f"commit {c.id[:8]}: {e}") from e
+
+    def _entered_keys(self, changes: list[Change]) -> list[Key]:
+        """The cells the value ops of a commit name that the definition (as it stands) has."""
+        out = []
+        for ch in changes:
+            key = ch.op.key
+            if ch.op.kind in ("value.set", "value.clear") and isinstance(key, dict):
+                item = self.cur.model.items.get(key.get("item"))
+                coords = key.get("coords")
+                if item is not None and isinstance(coords, dict) and all(x in coords for x in item.dims):
+                    out.append((item.name, tuple(str(coords[x]) for x in item.dims)))
+        return out
 
     def _formula_now(self, k: Key) -> bool:
         got = self.entered.latest(k, self.lineage)
@@ -843,9 +947,9 @@ class IndexBuilder:
             if total > MAX_CALC_CELLS:
                 raise IndexBuildError(f"{name} has {total:,} cells to calculate, over the limit of {MAX_CALC_CELLS:,}")
             out.update((name, tuple(str(x) for x in combo)) for combo in itertools.product(*labels))
-        for k in self.entered.d:
-            got = self.entered.latest(k, self.lineage)
-            if got is not None and got is not _CLEARED and got[0] == "f" and d.valid(k):
+        candidates = [*self.entered.d, *(self.base.formula_keys() if self.base is not None else ())]
+        for k, got in self.entered.latest_many(candidates, self.lineage).items():
+            if got is not _CLEARED and got[0] == "f" and d.valid(k):
                 out.add(k)
         return out
 
@@ -872,15 +976,25 @@ class IndexBuilder:
                 self.rows.append({"t": "calc", "item": k[0], "key": calc.ckey(k[1]), "state": "error", "value": None,
                                   "error": why, "commit": commit})
 
-    def _vanish(self, live: set[Key], commit: str) -> None:
-        """A calculated cell the definition no longer has (its item or coordinate was removed) gets a missing row."""
-        for k in list(self.calc.keys()):
-            got = self.calc.latest(k, self.lineage)
-            if got is not None and got[0] not in ("missing", "entered") and k not in live:
-                self.calc.put(k, commit, ("missing", None))
-                self.rows.append({"t": "calc", "item": k[0], "key": calc.ckey(k[1]), "state": "missing", "value": None,
-                                  "error": None, "commit": commit})
-                self.rows.append(self._edge_none("cell", k[0], calc.ckey(k[1]), commit))
+    def _vanish(self, live: set[Key], commit: str, def_ops: list[Op]) -> None:
+        """A calculated cell the definition no longer has (its item or coordinate was removed) gets a missing row.
+        On disk only the cells of the items this commit's definition ops reach can have gone: those are asked for."""
+        candidates = list(self.calc.d)
+        if self.base is not None:
+            d = self.cur.model
+            kind = [(op.kind.split(".")[0], op.key) for op in def_ops]
+            items = {k for t, k in kind if t == "item"}
+            dims = {k for t, k in kind if t in ("dimension", "coords")}
+            items |= {n for n, it in d.items.items() if dims.intersection(it.dims)}
+            candidates = list(dict.fromkeys([*candidates, *self.base.calc_candidates(items)]))
+        for i in range(0, len(candidates), calc.CHUNK):
+            chunk = candidates[i:i + calc.CHUNK]
+            for k, got in self.calc.latest_many(chunk, self.lineage).items():
+                if got[0] not in ("missing", "entered") and k not in live:
+                    self.calc.put(k, commit, ("missing", None))
+                    self.rows.append({"t": "calc", "item": k[0], "key": calc.ckey(k[1]), "state": "missing",
+                                      "value": None, "error": None, "commit": commit})
+                    self.rows.append(self._edge_none("cell", k[0], calc.ckey(k[1]), commit))
 
     @staticmethod
     def _edge_none(kind: str, item: str, key: str, commit: str) -> dict[str, Any]:
@@ -936,9 +1050,9 @@ class IndexBuilder:
             fed = {(e["dst_item"], e["dst_key"]) for e in edges}
             self.rows.extend(self._edge_none("check", cid, rk, commit) for cid, rk in sorted(set(results) - fed))
         current = d.run_keys()
-        for k in list(self.runs.keys()):
-            got = self.runs.latest(k, self.lineage)
-            if got is not None and not got[0] and k not in current:
+        candidates = [*self.runs.d, *(self.base.failing_runs() if self.base is not None else ())]
+        for k, got in self.runs.latest_many(candidates, self.lineage).items():
+            if not got[0] and k not in current:
                 self._run_row({"check_id": k[0], "run_key": k[1], "passed": True, "why": None, "cells": None}, commit)
 
 

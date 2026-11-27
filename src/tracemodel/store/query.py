@@ -99,16 +99,19 @@ def _formula_text(f: Any) -> str | None:
 
 def _reading(fn: Callable[..., Any]) -> Callable[..., Any]:
     """A read: takes the model's lock and opens the index if it changed, once for the call and the reads it makes. A file
-    the manifest listed can be gone when a merge replaced it after the reader opened: then open again and go once more."""
+    the manifest listed can be gone when a merge replaced it after the reader opened: then open again and go once more.
+    `on_behind` ("read", the default, or "raise") says what to do when the log is ahead of the index."""
     @functools.wraps(fn)
-    def wrapper(self: Query, *args: Any, **kwargs: Any) -> Any:
+    def wrapper(self: Query, *args: Any, on_behind: str = "read", **kwargs: Any) -> Any:
         import duckdb
 
+        if on_behind not in ("read", "raise"):
+            raise QueryError(f"on_behind must be 'read' or 'raise', not {on_behind!r}")
         with self._lock:
             if self._depth:
                 return fn(self, *args, **kwargs)
             for attempt in (0, 1):
-                self._open()
+                self._open(strict=on_behind == "raise")
                 self._depth += 1
                 try:
                     return fn(self, *args, **kwargs)
@@ -135,6 +138,7 @@ class Query:
         self._refs: dict[str, str] | None = None      # branch -> head
         self._ids: list[str] | None = None            # the commit ids, sorted, for prefixes
         self._depth = 0
+        self.behind = False                           # the log was ahead of the index when it was last opened
 
     # == the index, and when it has changed ==
     def _stamp_of(self, tails: Iterable[str]) -> tuple | None:
@@ -157,16 +161,20 @@ class Query:
             parts.append(None)
         return tuple(parts)
 
-    def _open(self) -> None:
-        """Open the index again if its stamp changed, which also forgets every ancestry. Raises the health problem
-        (IndexNotBuilt, IndexBehind, IndexStale) when the index is not current: a read never goes on over one that is not."""
+    def _open(self, strict: bool = False) -> None:
+        """Open the index again if its stamp changed, which also forgets every ancestry. Raises IndexNotBuilt or
+        IndexStale when there is nothing sensible to read. An index that is behind the log (a commit's few milliseconds,
+        or a crash) is read as the last complete block left it, and `behind` says so; `strict` raises IndexBehind."""
         reader = self._reader
         stamp = self._stamp_of(reader.manifest.tails if reader is not None else ())
         if reader is None or stamp is None or stamp != self._stamp:
             self._drop()
             before = self._stamp_of(ix.read_manifest(self.dir).tails)   # before the open: a later change is seen next time
             self._reader, self._stamp = ix.open_reader(self.dir), before
-        self._reader.report.require_current()
+        report = self._reader.report
+        self.behind = report.state is ix.Health.Behind
+        if strict or not self.behind:
+            report.require_current()
 
     def _drop(self) -> None:
         self._heads.clear()
@@ -372,7 +380,7 @@ class Query:
         by = list(by)
         out: dict[str, Any] = {"item": item, "how": how, "by": by, "groups": [], "errors": 0}
         if head is None:
-            return out
+            return out | {"behind": self.behind}
         defn = self.definition(as_of)
         spec = defn.item(item)
         for d in by:
@@ -397,7 +405,7 @@ class Query:
                 continue   # the one row a total makes of no cells
             out["groups"].append({"by": dict(zip(by, labels, strict=True)), "v": v if n else None, "n": n, "errors": errs})
             out["errors"] += errs
-        return out
+        return out | {"behind": self.behind}
 
     @_reading
     def cells(self, commit: str | None = None) -> list[dict[str, Any]]:
@@ -496,9 +504,9 @@ class Query:
                 sources = [(s, dict(zip(model.items[s].dims, labels, strict=True)), ckey(labels)) for s, labels in reads]
             for s_item, s_coords, s_key in sources:
                 out["reads"].append({"item": s_item, "coords": s_coords, **self._one(head, s_item, s_key)})
-            return out
+            return out | {"behind": self.behind}
         out |= {"kind": "entered", "v": last["value"] if last else None, **({"nil": True} if last and last["nil"] else {}),
-                "source": last["source"] if last else None}
+                "source": last["source"] if last else None, "behind": self.behind}
         return out
 
     # == checks ==

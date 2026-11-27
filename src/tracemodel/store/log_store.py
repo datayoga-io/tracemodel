@@ -3,10 +3,14 @@
     <root>/<model>/log.ndjson      the record
     <root>/<model>/index/          the derived index, read here through in-memory DuckDB
 
-This unit gives the reads: `models`, `definition`, `cells`, `commits`, `read_cells`, `aggregate`, `read_cell`,
-`check_failures` and `check_history`. They take no lock, write nothing and calculate nothing. Writing (`import_model`,
-`append`) comes with the commit protocol. A read of an index that is not current raises the health problem
-(`IndexNotBuilt`, `IndexBehind`, `IndexStale`) instead of answering.
+The reads: `models`, `definition`, `cells`, `commits`, `read_cells`, `aggregate`, `read_cell`, `check_failures` and
+`check_history`. They take no lock, write nothing and calculate nothing. An index with nothing to read raises its problem
+(`IndexNotBuilt`, `IndexStale`). One that is behind the log (a commit's few milliseconds, or a crash between its log
+record and its index block) answers with the last complete block, and `health(name)` says it is `Behind`; an aggregate
+or a cell read also carries `behind`. Pass `on_behind="raise"` to be told instead (`IndexBehind`).
+
+The writes: `commit` (and `append`, which turns value rows into ops) calculates outside the lock, appends under it, and
+repairs an index that fell behind first (see `commit.py`); `create` makes an empty model. `import_model` is bulk load.
 
 `as_of` on a read is a branch name, a commit id or a unique prefix of one; the default is the head of main.
 """
@@ -15,13 +19,16 @@ from __future__ import annotations
 
 import re
 import threading
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from ..errors import TraceModelError
-from . import Store, UnknownModel
-from .index import IndexProblem
+from ..lockfile import DEFAULT_TIMEOUT
+from ..ops import Op
+from ..repo import CommitInfo
+from . import Store, UnknownModel, commit
+from .index import Health, HealthReport, IndexProblem, check_health
 from .query import Query
 
 __all__ = ["LogStore", "ModelNameError", "model_dir"]
@@ -57,8 +64,12 @@ def model_dir(root: str | Path, name: str) -> Path:
 class LogStore(Store):
     """The reads of a store root, one model per directory. Safe to share between threads; each model's reads take turns."""
 
-    def __init__(self, root: str | Path):
-        self.root = Path(root)
+    def __init__(self, root: str | Path, *, timeout: float = DEFAULT_TIMEOUT, retries: int = commit.DEFAULT_RETRIES,
+                 clock: Callable[[], str] | None = None):
+        """`timeout` is how long a write waits for the model's writer lock (`StoreBusy`), `retries` how often a commit
+        goes again when its branch moved but nothing it touches changed, `clock` gives a commit's time."""
+        self.root, self.timeout, self.retries = Path(root), timeout, retries
+        self._clock = clock or commit._now
         self._queries: dict[str, Query] = {}
         self._lock = threading.Lock()
 
@@ -73,6 +84,12 @@ class LogStore(Store):
                 q = self._queries[name] = Query(path, name)
             return q
 
+    def _dir(self, name: str) -> Path:
+        path = model_dir(self.root, name)
+        if not (path / "log.ndjson").is_file():
+            raise UnknownModel(name)
+        return path
+
     # == the Store surface ==
     def models(self) -> list[dict[str, Any]]:
         """The models held, by name: `{name, title, dimensions, items, checks, cells, health}`. A model whose index is
@@ -85,7 +102,8 @@ class LogStore(Store):
                 continue
             try:
                 defn, cells = q.counts()
-                health = "Current"
+                report = check_health(self.root / p.name)
+                health = "Current" if report.state is Health.Current else f"{report.state.value}: {report.reason}"
             except IndexProblem as e:
                 defn, cells, health = None, 0, f"{type(e).__name__}: {e}"
             out.append({"name": p.name, "title": p.name, "dimensions": len(defn.dimensions) if defn else 0,
@@ -93,58 +111,88 @@ class LogStore(Store):
                         "cells": cells, "health": health})
         return out
 
-    def definition(self, name: str, as_of: str | None = None) -> dict[str, Any]:
+    def health(self, name: str) -> HealthReport:
+        """Where the model's index stands against its log now: NotIndexed, Behind (reads answer with the last complete
+        block until the next writer repairs it), Stale or Current. Reads the manifest, the tail and the end of the log."""
+        return check_health(self._dir(name))
+
+    def definition(self, name: str, as_of: str | None = None, *, on_behind: str = "read") -> dict[str, Any]:
         """The model's definition as `Model.to_dict()` writes it, as of a head."""
-        return self._q(name).definition(as_of).to_dict()
+        return self._q(name).definition(as_of, on_behind=on_behind).to_dict()
 
-    def cells(self, name: str, commit: str | None = None) -> list[dict[str, Any]]:  # type: ignore[override]
+    def cells(self, name: str, commit: str | None = None, *, on_behind: str = "read") -> list[dict[str, Any]]:  # type: ignore[override]
         """The entered values as `to_jsonl` rows: the latest of each cell as of main, or those written by one commit."""
-        return self._q(name).cells(commit)
+        return self._q(name).cells(commit, on_behind=on_behind)
 
-    def commits(self, name: str, as_of: str | None = None) -> list[tuple[str, str]]:  # type: ignore[override]
+    def commits(self, name: str, as_of: str | None = None, *, on_behind: str = "read") -> list[tuple[str, str]]:  # type: ignore[override]
         """The commits behind a head (default main), oldest first, as `(id, message)`."""
-        return self._q(name).commits(as_of)
+        return self._q(name).commits(as_of, on_behind=on_behind)
 
-    def branches(self, name: str) -> dict[str, str]:
+    def branches(self, name: str, *, on_behind: str = "read") -> dict[str, str]:
         """Each branch that points at a commit, and its head."""
-        return self._q(name).branches()
+        return self._q(name).branches(on_behind=on_behind)
 
     def import_model(self, name: str, definition: dict[str, Any], values: Iterable[dict[str, Any]],
                      title: str | None = None, commits: list[str] | None = None) -> int:
-        raise NotImplementedError("LogStore has the reads only: writing a model arrives with the commit protocol "
-                                  "(plan unit U7, bulk load U9)")
-
-    def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
-        raise NotImplementedError("LogStore has the reads only: adding a commit arrives with the commit protocol (plan unit U7)")
+        raise NotImplementedError("LogStore cannot import a model yet: bulk load is plan unit U15")
 
     def repo(self, name: str, author: str = "store", message: str | None = None) -> Any:
         raise NotImplementedError("LogStore has no repo() yet: a repo over the store arrives with plan unit U8")
 
+    # == writing ==
+    def create(self, name: str) -> None:
+        """A new, empty model. Raises ModelNameError, or FileExistsError when there is one."""
+        commit.create(model_dir(self.root, name), self.timeout)
+
+    def commit(self, name: str, ops: Iterable[Op | Mapping[str, Any]], message: str, *, author: str, branch: str = "main",
+               base: str | None = None, info: dict[str, Any] | None = None) -> CommitInfo:
+        """Write `ops` (value and definition changes, as the model's verbs record them) as one commit on `branch`.
+
+        They are validated through the model's verbs, the cells they reach are calculated, and the commit is appended to
+        the log, all or nothing. `base` is the commit the caller last read the branch at: if the branch has moved, the
+        write is refused as `StaleRef`, or as `CommitConflicted` (a `Conflicted`) naming the cells both sides changed
+        differently. Without a base the commit is made on the head as the call reads it, and a branch that moves before
+        the lock is taken is retried (`retries` times, then `CommitRetriesExceeded`) while nothing the commit touches has
+        changed. `StoreBusy` when the writer lock is not free within `timeout`. Returns the commit as `Repo.commit` does."""
+        return commit.Writer(self._dir(name), self.timeout, self.retries, self._clock).commit(
+            commit.as_ops(ops), message, author=author, branch=branch, base=base, info=info)
+
+    def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
+        """Add a commit of `values` (`to_jsonl` rows) to a stored model on main, and return its number there."""
+        ops = [Op("value.set", {"item": r["line_item"], "coords": dict(r["coords"])}, None,
+                  {k: v for k, v in r.items() if k not in ("line_item", "coords")}) for r in values]
+        done = self.commit(name, ops, message or "append", author="store")
+        return len(self.commits(name, done.id))
+
     # == asking ==
     def read_cells(self, name: str, items: Iterable[str], where: Mapping[str, Iterable[str]] | None = None,  # type: ignore[override]
-                   as_of: str | None = None, limit: int | None = None, offset: int | None = None) -> list[dict[str, Any]]:
+                   as_of: str | None = None, limit: int | None = None, offset: int | None = None,
+                   on_behind: str = "read") -> list[dict[str, Any]]:
         """The cells of `items` as of a head, entered and calculated, as `{item, coords, v}` (plus `nil: True` for a nil
         cell, `err` for a formula that failed). `where` maps a dimension to the labels to keep. Ordered by item (as
         listed) and labels, so `limit` and `offset` page it."""
-        return self._q(name).read_cells(items, where, as_of, limit, offset)
+        return self._q(name).read_cells(items, where, as_of, limit, offset, on_behind=on_behind)
 
     def aggregate(self, name: str, item: str, by: Sequence[str] = (), where: Mapping[str, Iterable[str]] | None = None,
-                  how: str = "sum", as_of: str | None = None) -> dict[str, Any]:
+                  how: str = "sum", as_of: str | None = None, on_behind: str = "read") -> dict[str, Any]:
         """One item grouped by dimensions: `{item, how, by, groups: [{by, v, n, errors}], errors}`. `how` is sum, count,
-        min, max or avg. Nil and missing cells are skipped; failed cells are counted in `errors`, not in `v`."""
-        return self._q(name).aggregate(item, by, where, how, as_of)
+        min, max or avg. Nil and missing cells are skipped; failed cells are counted in `errors`, not in `v`. `behind` says
+        the index was behind the log, so these are the last complete commit's values."""
+        return self._q(name).aggregate(item, by, where, how, as_of, on_behind=on_behind)
 
-    def read_cell(self, name: str, item: str, coords: Mapping[str, str], as_of: str | None = None) -> dict[str, Any]:  # type: ignore[override]
+    def read_cell(self, name: str, item: str, coords: Mapping[str, str], as_of: str | None = None,
+                  on_behind: str = "read") -> dict[str, Any]:  # type: ignore[override]
         """One cell with its history along the head's ancestry, its formula and, if calculated, the cells it reads."""
-        return self._q(name).read_cell(item, coords, as_of)
+        return self._q(name).read_cell(item, coords, as_of, on_behind=on_behind)
 
-    def check_failures(self, name: str, as_of: str | None = None) -> list[dict[str, Any]]:  # type: ignore[override]
+    def check_failures(self, name: str, as_of: str | None = None, *, on_behind: str = "read") -> list[dict[str, Any]]:  # type: ignore[override]
         """The failing runs of the checks as of a head: `{check_id, at, why, cells}`."""
-        return self._q(name).check_failures(as_of)
+        return self._q(name).check_failures(as_of, on_behind=on_behind)
 
-    def check_history(self, name: str, check_id: str, as_of: str | None = None) -> list[dict[str, Any]]:
+    def check_history(self, name: str, check_id: str, as_of: str | None = None, *,
+                      on_behind: str = "read") -> list[dict[str, Any]]:
         """Every recorded result of one check along a head's ancestry, oldest first."""
-        return self._q(name).check_history(check_id, as_of)
+        return self._q(name).check_history(check_id, as_of, on_behind=on_behind)
 
     def close(self) -> None:
         with self._lock:
