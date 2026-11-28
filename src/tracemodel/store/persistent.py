@@ -402,12 +402,26 @@ class PersistentStore(Store):
     @classmethod
     def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None) -> PersistentStore:
         """Replace the store file with one made from its log, and return the store (opened for writing). The log is the record, so
-        this is how a new schema or format is adopted: change the code, then rebuild. The old file is kept as `<file>.before-rebuild`."""
+        this is how a new schema or format is adopted: change the code, then rebuild. The old file is kept, with its -wal, as
+        `<file>.before-rebuild` (or `.before-rebuild.1` and so on if that is taken). Other writers wait while it runs; close them first."""
         path = Path(path)
         log_path = path.with_name(path.name + ".log")
         if not log_path.is_file():
             raise LogProblem(f"{log_path.name} is missing: nothing to rebuild from")
         log = _Log(log_path)
+        # No other writer while the file is replaced: hold the live file's writer lock until the new one is in place.
+        live = None
+        if path.exists():
+            live = sqlite3.connect(path, isolation_level=None, timeout=BUSY_MS / 1000)
+            live.execute("BEGIN IMMEDIATE")
+        try:
+            return cls._rebuild_locked(path, log_path, log, index_dimensions)
+        finally:
+            if live is not None:
+                live.close()
+
+    @classmethod
+    def _rebuild_locked(cls, path: Path, log_path: Path, log: _Log, index_dimensions: Collection[str] | None) -> PersistentStore:
         end = log.scan(len(_Log.HEADER))
         tmp = path.with_name(path.name + ".rebuilding")
         for suffix in ("", "-wal", "-shm"):
@@ -434,14 +448,22 @@ class PersistentStore(Store):
         except BaseException:
             c.execute("ROLLBACK")
             c.close()
+            for suffix in ("", "-wal", "-shm"):   # a failed rebuild leaves nothing behind
+                Path(str(tmp) + suffix).unlink(missing_ok=True)
             raise
         c.execute("PRAGMA synchronous = FULL")
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         c.close()
         if path.exists():
-            os.replace(path, path.with_name(path.name + ".before-rebuild"))
-        for suffix in ("-wal", "-shm"):
-            Path(str(path) + suffix).unlink(missing_ok=True)
+            # the old file is kept whole (its -wal holds committed data a checkpoint has not moved), under a name not taken before
+            backup = path.with_name(path.name + ".before-rebuild")
+            n = 0
+            while backup.exists():
+                n += 1
+                backup = path.with_name(f"{path.name}.before-rebuild.{n}")
+            for suffix in ("", "-wal", "-shm"):
+                if Path(str(path) + suffix).exists():
+                    os.replace(str(path) + suffix, str(backup) + suffix)
         os.replace(tmp, path)
         for suffix in ("-wal", "-shm"):
             Path(str(tmp) + suffix).unlink(missing_ok=True)

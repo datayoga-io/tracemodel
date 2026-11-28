@@ -953,3 +953,63 @@ def test_many_processes_making_the_same_new_store_at_once_all_open_it(tmp_path):
         procs = [subprocess.Popen([sys.executable, "-c", code, path], stderr=subprocess.PIPE, text=True) for _ in range(4)]
         errors = [p.communicate()[1] for p in procs]
         assert [p.returncode for p in procs] == [0] * 4, errors
+
+
+def test_a_second_rebuild_keeps_the_first_backup_and_the_backup_is_whole(tmp_path):
+    path = tmp_path / "r.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        s.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 7}], "seven")
+    PersistentStore.rebuild(path).close()
+    PersistentStore.rebuild(path).close()
+    first, second = path.with_name("r.store.before-rebuild"), path.with_name("r.store.before-rebuild.1")
+    assert first.is_file() and second.is_file()
+    for backup in (first, second):
+        con = sqlite3.connect(backup)
+        try:
+            assert con.execute("SELECT count(*) FROM commit_info").fetchone()[0] >= 2
+        finally:
+            con.close()
+    with PersistentStore(path) as s:
+        assert [m for _i, m in s.commits("m")][-1] == "seven"
+
+
+def test_a_rebuild_that_fails_leaves_the_store_as_it_was(tmp_path, monkeypatch):
+    path = tmp_path / "f.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+    before = path.read_bytes()
+    monkeypatch.setattr(PersistentStore, "_replay", lambda self, a, b: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError):
+        PersistentStore.rebuild(path)
+    monkeypatch.undo()
+    assert path.read_bytes() == before and not list(tmp_path.glob("*.rebuilding*"))
+    with PersistentStore(path) as s:
+        assert s.models()[0]["name"] == "m"
+
+
+def test_a_load_larger_than_a_log_chunk_rebuilds_to_the_same_store(tmp_path, monkeypatch):
+    from tracemodel.store import persistent
+    monkeypatch.setattr(persistent, "LOG_CHUNK", 2)
+    path = tmp_path / "c.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        s.append("m", [{"line_item": "sales", "coords": {"t": t}, "value": v} for t, v in (("Q1", 5), ("Q2", 6), ("Q3", 7))], "three")
+        want = (sort_rows(s.cells("m")), sorted(map(json.dumps, s.read_cells("m", ["margin"]))))
+    with PersistentStore.rebuild(path) as s:
+        assert (sort_rows(s.cells("m")), sorted(map(json.dumps, s.read_cells("m", ["margin"])))) == want
+
+
+def test_an_import_that_reached_the_log_but_not_the_file_is_applied_when_the_store_opens(tmp_path):
+    path = tmp_path / "i.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("a", *parts(build(), tmp_path))
+    definition, rows = parts(build(), tmp_path, "b")
+    log = path.with_name(path.name + ".log")
+    group = [{"tx": 99, "op": "import", "model": "b", "title": "b", "definition": definition, "commits": [], "at": "2026-11-29T00:00:00Z"},
+             {"tx": 99, "op": "rows", "rows": rows}, {"tx": 99, "op": "end", "cells": len(rows)}]
+    with open(log, "ab") as f:
+        f.writelines((json.dumps(obj) + "\n").encode() for obj in group)
+    with PersistentStore(path, write=True) as s:
+        assert [m["name"] for m in s.models()] == ["a", "b"]
+        assert len(s.read_cells("b", ["margin"])) == 3
