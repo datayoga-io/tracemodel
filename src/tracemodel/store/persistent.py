@@ -62,7 +62,7 @@ import tracemodel as tm
 
 from .. import dates
 from ..values import NIL
-from . import NotCalculated, Store, UnknownModel, calc
+from . import NotCalculated, Store, UnknownModel, calc, fastjson
 
 FORMAT = "tracemodel/2"                  # the definition's format
 FILE_FORMAT = "tracemodel-store/1"      # the file's schema
@@ -127,7 +127,7 @@ def _now() -> str:
 
 def _json(v: Any) -> str | None:
     """A value as stored: JSON text, or None (SQL NULL) for nil."""
-    return None if v is None else json.dumps(v, ensure_ascii=False)
+    return None if v is None else fastjson.dumps(v)
 
 
 def _path(dim: str) -> str:
@@ -149,7 +149,7 @@ class _Log:
         self._start: int | None = None
         self._f: Any = None
 
-    HEADER = (json.dumps({"format": LOG_FORMAT}) + "\n").encode()
+    HEADER = (fastjson.dumps({"format": LOG_FORMAT}) + "\n").encode()
 
     def create(self) -> int:
         try:
@@ -173,7 +173,7 @@ class _Log:
         return self._start
 
     def write(self, obj: Mapping[str, Any]) -> None:
-        self._f.write((json.dumps(obj, ensure_ascii=False) + "\n").encode())
+        self._f.write((fastjson.dumps(obj) + "\n").encode())
 
     def commit(self) -> int:
         self._f.flush()
@@ -208,7 +208,7 @@ class _Log:
                 if not line or not line.endswith(b"\n"):
                     break
                 try:
-                    obj = json.loads(line)
+                    obj = fastjson.loads(line)
                 except json.JSONDecodeError:
                     if f.readline():
                         raise LogProblem(f"{self.path}: a line at byte {f.tell() - len(line)} is not JSON and more follows it") from None
@@ -231,12 +231,12 @@ class _Log:
         with open(self.path, "rb") as f:
             f.seek(start)
             while f.tell() < end:
-                head = json.loads(f.readline())
+                head = fastjson.loads(f.readline())
                 done: dict[str, int] = {}
 
                 def rows(f: Any = f, done: dict[str, int] = done) -> Iterator[dict[str, Any]]:
                     while True:
-                        obj = json.loads(f.readline())
+                        obj = fastjson.loads(f.readline())
                         if obj["op"] == "end":
                             done["end"] = f.tell()
                             return
@@ -582,7 +582,7 @@ class PersistentStore(Store):
         c.execute("INSERT INTO model VALUES (?, ?, ?, NULL, ?, 0)", [name, title, position, version])
         for table, key, parts in (("dimension", "name", definition["dimensions"]), ("item", "name", definition["items"]),
                                   ("check_def", "id", definition["checks"])):
-            c.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", [(name, i, p[key], json.dumps(p, ensure_ascii=False)) for i, p in enumerate(parts)])
+            c.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", [(name, i, p[key], fastjson.dumps(p)) for i, p in enumerate(parts)])
         dims = {i["name"]: list(i["dims"]) for i in definition["items"]}
         n = self._cells(name, dims, rows, commit=None)
         latest = c.execute("SELECT coalesce(max(commit_id), 1) FROM version WHERE model = ?", [name]).fetchone()[0]
@@ -709,7 +709,7 @@ class PersistentStore(Store):
             data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
             value = _json(data if "formula" in data else data["value"])
             k = ckey(labels)
-            coords = json.dumps(dict(zip(dims[item], labels, strict=True)), ensure_ascii=False)
+            coords = fastjson.dumps(dict(zip(dims[item], labels, strict=True)))
             cid = commit if commit is not None else row.get("commit", 1)
             versions.append((name, item, k, cid, coords, value, _json(row.get("source"))))
             if commit is not None:
@@ -772,7 +772,7 @@ class PersistentStore(Store):
                 for combo in itertools.product(*labels):
                     yield item, tuple(str(x) for x in combo)
             for (k,) in c.execute(f"SELECT ckey FROM cell WHERE model = ? AND item = ? AND {_FORMULA} ORDER BY ckey", [name, item]):
-                yield item, tuple(json.loads(k))
+                yield item, tuple(fastjson.loads(k))
 
         for item in calc.item_order(model):
             if model.items[item].formula is None and not has_own(item):
@@ -784,7 +784,7 @@ class PersistentStore(Store):
                 if not batch:
                     break
                 early = {kk for (kk,) in c.execute("SELECT ckey FROM _written WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                                                   [item, json.dumps([ckey(k[1]) for k in batch])])}
+                                                   [item, fastjson.dumps([ckey(k[1]) for k in batch])])}
                 chunk = [k for k in batch if ckey(k[1]) not in early]   # not already calculated as something's input
                 if not chunk:
                     continue
@@ -808,10 +808,10 @@ class PersistentStore(Store):
         for item, ks in _by_item(keys).items():
             for kk, own in self.con.execute(
                     f"SELECT ckey, {_FORMULA} FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [name, item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
+                    [name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
                 known += 1
                 if own:
-                    formulas.add((item, tuple(json.loads(kk))))
+                    formulas.add((item, tuple(fastjson.loads(kk))))
         return known, formulas
 
     def _apply(self, name: str, d: calc.Definition, w: calc.CellWrites | calc.RunWrites) -> None:
@@ -820,7 +820,7 @@ class PersistentStore(Store):
         if isinstance(w, calc.CellWrites):
             c.executemany(
                 f"INSERT OR REPLACE INTO calc VALUES (?, ?, ?, {_COORDS_IN}, ?, ?, ?, ?)",
-                [(name, r["item"], r["ckey"], json.dumps(dict(zip(d.dims[r["item"]], json.loads(r["ckey"]), strict=True)), ensure_ascii=False),
+                [(name, r["item"], r["ckey"], fastjson.dumps(dict(zip(d.dims[r["item"]], fastjson.loads(r["ckey"]), strict=True))),
                   r["state"], _json(r["value"]), r["err"], r["commit_id"]) for r in w.rows])
             if w.drop_edges_to:
                 c.executemany("DELETE FROM edge WHERE model = ? AND dst_kind = 'cell' AND dst_item = ? AND dst_key = ?",
@@ -852,7 +852,7 @@ class PersistentStore(Store):
             raise UnknownModel(name)
 
         def parts(table: str) -> list[Any]:
-            return [json.loads(r[0]) for r in cur.execute(f"SELECT def FROM {table} WHERE model = ? ORDER BY position", [name]).fetchall()]
+            return [fastjson.loads(r[0]) for r in cur.execute(f"SELECT def FROM {table} WHERE model = ? ORDER BY position", [name]).fetchall()]
 
         return {"format": FORMAT, "dimensions": parts("dimension"), "items": parts("item"), "checks": parts("check_def")}
 
@@ -863,8 +863,8 @@ class PersistentStore(Store):
             rows = cur.execute("SELECT name, def FROM item WHERE model = ?", [name]).fetchall()
         else:
             rows = cur.execute("SELECT name, def FROM item WHERE model = ? AND name IN (SELECT value FROM json_each(?))",
-                               [name, json.dumps(list(items))]).fetchall()
-        return {n: list(json.loads(d)["dims"]) for n, d in rows}
+                               [name, fastjson.dumps(list(items))]).fetchall()
+        return {n: list(fastjson.loads(d)["dims"]) for n, d in rows}
 
     def cells(self, name: str, commit: int | None = None) -> list[dict[str, Any]]:
         """The latest value of each cell, as the rows of a values file; or the cells entered in one commit."""
@@ -880,8 +880,8 @@ class PersistentStore(Store):
                                    "WHERE c.model = ?", [name]).fetchall()
         out = []
         for item, k, value, source in rows:
-            v = None if value is None else json.loads(value)
-            row = {"line_item": item, "coords": dict(zip(dims[item], json.loads(k), strict=True)), "source": json.loads(source) if source else None}
+            v = None if value is None else fastjson.loads(value)
+            row = {"line_item": item, "coords": dict(zip(dims[item], fastjson.loads(k), strict=True)), "source": fastjson.loads(source) if source else None}
             out.append(row | (v if isinstance(v, dict) else {"value": v}))
         return out
 
@@ -917,7 +917,7 @@ class PersistentStore(Store):
         start: tuple[str, str] | None = None
         if after is not None:
             try:
-                item_, key_ = json.loads(after)
+                item_, key_ = fastjson.loads(after)
                 start = (str(item_), str(key_))
             except (ValueError, TypeError, IndexError, KeyError):
                 raise ValueError(f"{after!r} is not a cursor from this store") from None
@@ -926,7 +926,7 @@ class PersistentStore(Store):
             flt, fargs = "", {}
             for i, (dim, labels) in enumerate((where or {}).items()):
                 flt += f" AND json_extract(coords, '{_path(dim)}') IN (SELECT value FROM json_each(:w{i}))"
-                fargs[f"w{i}"] = json.dumps([str(x) for x in labels])
+                fargs[f"w{i}"] = fastjson.dumps([str(x) for x in labels])
             rows: list[Any] = []
             # One statement per item, with the item a single bound value: that is what lets the planner seek the dimension's
             # index (an item list as a subquery makes it scan the item), and a page is a key range of each item in turn.
@@ -953,13 +953,13 @@ class PersistentStore(Store):
                     f"AND NOT coalesce(json_type(e.value), '') = 'object'){flt}{page}{order}", args).fetchall()
                 merged = sorted(entered + calculated, key=lambda r: r[1])
                 rows += merged if left is None else merged[:left]
-        return [{"item": item, "coords": json.loads(c), "v": json.loads(v) if v is not None else None,
+        return [{"item": item, "coords": fastjson.loads(c), "v": fastjson.loads(v) if v is not None else None,
                  **({"nil": True} if nil else {}), **({"err": err} if err is not None else {})} for item, _k, c, v, nil, err in rows]
 
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
         """The `after` that continues a page from this cell (one `read_cells` returned). Opaque: pass it back, do not build one."""
-        return json.dumps([cell["item"], ckey(cell["coords"].values())])
+        return fastjson.dumps([cell["item"], ckey(cell["coords"].values())])
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),
@@ -969,13 +969,13 @@ class PersistentStore(Store):
             row = cur.execute("SELECT def FROM item WHERE model = ? AND name = ?", [name, item]).fetchone()
             if row is None:
                 raise tm.UnknownItem(f"{name}: no item {item!r}")
-            definition = json.loads(row[0])
+            definition = fastjson.loads(row[0])
             if set(coords) != set(definition["dims"]):
                 raise ValueError(f"{item} takes coords for ({', '.join(definition['dims'])}), got ({', '.join(coords)})")
             k = ckey(str(coords[x]) for x in definition["dims"])
             messages = dict(cur.execute("SELECT commit_id, message FROM commit_info WHERE model = ?", [name]).fetchall())
-            history = [{"commit": c, "message": messages.get(c) or "", "value": None if v is None else json.loads(v), "nil": v is None,
-                        "source": json.loads(src) if src else None}
+            history = [{"commit": c, "message": messages.get(c) or "", "value": None if v is None else fastjson.loads(v), "nil": v is None,
+                        "source": fastjson.loads(src) if src else None}
                        for c, v, src in cur.execute("SELECT commit_id, value, source FROM version WHERE model = ? AND item = ? AND ckey = ? "
                                                     "ORDER BY commit_id", [name, item, k]).fetchall()]
             last = history[-1] if history else None
@@ -985,7 +985,7 @@ class PersistentStore(Store):
             if own is not None or (last is None and definition.get("formula") is not None):   # calculated: by its own formula or the item's
                 got = cur.execute("SELECT state, value, err FROM calc WHERE model = ? AND item = ? AND ckey = ?", [name, item, k]).fetchone()
                 state, value, err = got if got else ("missing", None, None)
-                out |= {"kind": "calc", "v": json.loads(value) if value else None, "err": err, "reads": [],
+                out |= {"kind": "calc", "v": fastjson.loads(value) if value else None, "err": err, "reads": [],
                         **({"nil": True} if state == "nil" else {})}
                 with self._lock:   # the definition model is shared with the writer
                     model = self._definition(name).model
@@ -1008,10 +1008,10 @@ class PersistentStore(Store):
         r = cur.execute("SELECT value, coalesce(json_type(value), '') = 'object' FROM cell WHERE model = ? AND item = ? AND ckey = ?",
                         [name, item, k]).fetchone()
         if r and not r[1]:
-            return {"v": None if r[0] is None else json.loads(r[0]), **({"nil": True} if r[0] is None else {})}
+            return {"v": None if r[0] is None else fastjson.loads(r[0]), **({"nil": True} if r[0] is None else {})}
         c = cur.execute("SELECT state, value, err FROM calc WHERE model = ? AND item = ? AND ckey = ?", [name, item, k]).fetchone()
         if c and c[0] not in ("missing", "entered"):
-            return {"v": json.loads(c[1]) if c[1] else None, **({"err": c[2]} if c[0] == "error" else {})}
+            return {"v": fastjson.loads(c[1]) if c[1] else None, **({"err": c[2]} if c[0] == "error" else {})}
         return {"v": None}
 
     def check_failures(self, name: str) -> list[dict[str, Any]]:
@@ -1019,7 +1019,7 @@ class PersistentStore(Store):
         with self._read() as cur:
             self._current(cur, name)
             rows = cur.execute("SELECT check_id, run_key, why, cells FROM check_run WHERE model = ? AND NOT passed", [name]).fetchall()
-        return [{"check_id": c, "at": dict(json.loads(rk)), "why": why, "cells": json.loads(cells)} for c, rk, why, cells in rows]
+        return [{"check_id": c, "at": dict(fastjson.loads(rk)), "why": why, "cells": fastjson.loads(cells)} for c, rk, why, cells in rows]
 
 
 class _Dirty:
@@ -1034,7 +1034,7 @@ class _Dirty:
                                 [*self._after, n]).fetchall()
         if rows:
             self._after = rows[-1]
-        return {(i, tuple(json.loads(k))) for i, k in rows}
+        return {(i, tuple(fastjson.loads(k))) for i, k in rows}
 
     def unsettled(self, key: Key) -> bool:
         return self.con.execute("SELECT 1 FROM _dirty WHERE item = ? AND ckey = ? AND done = 0", [key[0], ckey(key[1])]).fetchone() is not None
@@ -1046,15 +1046,15 @@ class _Dirty:
         out: set[Key] = set()
         for item, ks in _by_item(keys).items():
             for (kk,) in self.con.execute("SELECT ckey FROM _own WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                                          [item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out.add((item, tuple(json.loads(kk))))
+                                          [item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
+                out.add((item, tuple(fastjson.loads(kk))))
         return out
 
     def runs(self, n: int) -> Iterator[list[calc.Run]]:
         last = 0
         while rows := self.con.execute("SELECT id, check_id, run_key FROM _runs WHERE id > ? ORDER BY id LIMIT ?", [last, n]).fetchall():
             last = rows[-1][0]
-            yield [(cid, dict(json.loads(rk))) for _i, cid, rk in rows]
+            yield [(cid, dict(fastjson.loads(rk))) for _i, cid, rk in rows]
 
 
 def _batches(rows: Iterable[Any], n: int) -> Iterator[list[Any]]:
@@ -1084,8 +1084,8 @@ class _State:
         for item, ks in _by_item(keys).items():
             for kk, text, obj in self.con.execute(
                     f"SELECT ckey, value, {_FORMULA} FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [self.name, item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out[(item, tuple(json.loads(kk)))] = NIL if text is None and not obj else json.loads(text)
+                    [self.name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
+                out[(item, tuple(fastjson.loads(kk)))] = NIL if text is None and not obj else fastjson.loads(text)
         return out
 
     def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
@@ -1093,8 +1093,8 @@ class _State:
         for item, ks in _by_item(keys).items():
             for kk, state, v, err in self.con.execute(
                     "SELECT ckey, state, value, err FROM calc WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [self.name, item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out[(item, tuple(json.loads(kk)))] = (state, err if state == "error" else (json.loads(v) if v else None))
+                    [self.name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
+                out[(item, tuple(fastjson.loads(kk)))] = (state, err if state == "error" else (fastjson.loads(v) if v else None))
         return out
 
     def begin_write(self) -> None:
@@ -1130,7 +1130,7 @@ class _State:
         for cid, rks in by_check.items():
             for rk, passed, why, cells in self.con.execute(
                     "SELECT run_key, passed, why, cells FROM check_run WHERE model = ? AND check_id = ? "
-                    "AND run_key IN (SELECT value FROM json_each(?))", [self.name, cid, json.dumps(rks)]).fetchall():
+                    "AND run_key IN (SELECT value FROM json_each(?))", [self.name, cid, fastjson.dumps(rks)]).fetchall():
                 out[(cid, rk)] = (bool(passed), why, cells)
         return out
 

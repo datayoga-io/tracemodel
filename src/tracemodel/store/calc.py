@@ -21,6 +21,7 @@ import tracemodel as tm
 
 from .. import dates, errors
 from ..values import NIL
+from . import fastjson
 
 Key = tuple[str, tuple[str, ...]]   # (item, labels in the item's dim order)
 Run = tuple[str, dict[str, str]]    # (check id, the run's coordinates)
@@ -31,7 +32,7 @@ _FORMULAS = 5000   # parsed cell formulas kept per definition
 
 def ckey(labels: Iterable[str]) -> str:
     """A cell's labels as the text stored in `ckey`."""
-    return json.dumps([str(x) for x in labels], separators=(",", ":"), ensure_ascii=False)
+    return fastjson.dumps([str(x) for x in labels])
 
 
 @dataclass
@@ -144,7 +145,7 @@ def compute(reader: StateReader, d: Definition, cells: set[Key], runs: list[Run]
     pending_inputs: set[Key] = set()
     for cid, at in runs:
         rr = model.check_reads(cid, at)
-        run_reads[(cid, json.dumps(list(at.items())))] = rr
+        run_reads[(cid, fastjson.dumps(list(at.items())))] = rr
         pending_inputs |= set(rr)
     while pending_targets or pending_inputs:
         unknown = (pending_targets | pending_inputs) - kinds.keys()
@@ -193,11 +194,11 @@ def compute(reader: StateReader, d: Definition, cells: set[Key], runs: list[Run]
     for cid, at in runs:
         r = model.run_check(cid, at)
         if r.passed:
-            run_results[(cid, json.dumps(list(at.items())))] = None
+            run_results[(cid, fastjson.dumps(list(at.items())))] = None
         else:
             direct = [x for x in r.cells if all(r.at.get(dd) == v for dd, v in x.coords.items())]
             shown = r.missing or direct or r.cells[:1]
-            run_results[(cid, json.dumps(list(at.items())))] = (_why(r), [{"item": x.item, "coords": x.coords} for x in shown])
+            run_results[(cid, fastjson.dumps(list(at.items())))] = (_why(r), [{"item": x.item, "coords": x.coords} for x in shown])
     return cell_results, run_results, reads, run_reads
 
 
@@ -306,7 +307,7 @@ def run_writes(reader: StateReader, commit: int, results: dict[tuple[str, str], 
                 rows.append({"check_id": cid, "run_key": rk, "passed": True, "why": None, "cells": None, "commit_id": commit})
         else:
             why, cells = failure
-            text = json.dumps(cells)
+            text = fastjson.dumps(cells)
             if before is None or before[0] or before[1] != why or before[2] != text:
                 rows.append({"check_id": cid, "run_key": rk, "passed": False, "why": why, "cells": text, "commit_id": commit})
     edges = []
