@@ -74,7 +74,6 @@ BUSY_MS = 30_000             # how long a writer waits for another before it giv
 
 _JSONB = sqlite3.sqlite_version_info >= (3, 45, 0)
 _COORDS_IN = "jsonb(?)" if _JSONB else "?"
-_COORDS_OUT = "json(coords)"
 _FORMULA = "coalesce(json_type(value), '') = 'object'"   # a cell formula (as stored)
 
 SCHEMA = (
@@ -108,6 +107,12 @@ _DIM_OK = re.compile(r"""[^"'\\\x00-\x1f]+\Z""")   # a dimension name that can s
 
 class LogProblem(tm.TraceModelError):
     """The log and the SQLite file do not agree in a way the store cannot repair."""
+
+
+def _private(path: Path) -> None:
+    """Make the store file now, readable by its owner only: SQLite makes its -wal and -shm files with the same mode."""
+    if not path.exists():
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
 
 
 def _lock_for(path: Path) -> threading.RLock:
@@ -179,10 +184,12 @@ class _Log:
             self._f = None
         if self._start is not None and self.path.exists():
             os.truncate(self.path, self._start)
+        self._start = None
 
     def scan(self, start: int) -> int:
-        """The end of the last complete group at or after `start`: what follows it was cut short. Raises on a line that is not JSON
-        inside a complete group."""
+        """The end of the last complete group at or after `start`: what follows it was cut short (a crash leaves a torn tail, never a
+        bad line with more written after it). Raises LogProblem on a line that is not JSON and is followed by anything else: that is
+        damage, and cutting the log there would destroy the groups after it."""
         end = start
         open_group = False
         with open(self.path, "rb") as f:
@@ -194,7 +201,9 @@ class _Log:
                 try:
                     obj = json.loads(line)
                 except json.JSONDecodeError:
-                    break   # a cut-short line is the same as no line
+                    if f.readline():
+                        raise LogProblem(f"{self.path}: a line at byte {f.tell() - len(line)} is not JSON and more follows it") from None
+                    break   # a cut-short last line is the same as no line
                 op = obj.get("op")
                 if op in ("import", "append"):
                     open_group = True
@@ -249,6 +258,7 @@ class PersistentStore(Store):
         self._log: _Log | None = None
         self.con: sqlite3.Connection | None = None
         if write:
+            _private(self.path)
             self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
             self._init_writer(keep_log)
         else:
@@ -380,6 +390,7 @@ class PersistentStore(Store):
         fresh._lock, fresh._defs, fresh._log = _lock_for(tmp), {}, _Log(log_path)
         fresh._index_dimensions = None if index_dimensions is None else set(index_dimensions)
         fresh.keep_log = True
+        _private(tmp)
         fresh.con = sqlite3.connect(tmp, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
         c = fresh.con
         c.execute("PRAGMA journal_mode = WAL")
@@ -550,8 +561,9 @@ class PersistentStore(Store):
                     tx = self._next_tx()
                     self._log.begin()
                     self._log.write({"tx": tx, "op": "append", "model": name, "message": message, "at": at})
-                    for i in range(0, len(entered), LOG_CHUNK):
-                        self._log.write({"tx": tx, "op": "rows", "rows": list(entered.values())[i:i + LOG_CHUNK]})
+                    vals = list(entered.values())
+                    for i in range(0, len(vals), LOG_CHUNK):
+                        self._log.write({"tx": tx, "op": "rows", "rows": vals[i:i + LOG_CHUNK]})
                 commit = self._do_append(name, d, entered, message, at)
                 if self._log is not None:
                     self._log.write({"tx": tx, "op": "end", "cells": len(entered)})

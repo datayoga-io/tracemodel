@@ -813,3 +813,39 @@ def test_a_store_made_with_a_log_refuses_to_open_without_it(tmp_path):
     (tmp_path / "m.sqlite.log").unlink()
     with pytest.raises(LogProblem, match="is missing"):
         PersistentStore(path, write=True)
+
+
+# == review fixes ==
+def test_a_bad_line_in_the_middle_of_the_log_is_damage_not_a_cut_tail(tmp_path):
+    path = tmp_path / "d.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        for n in (1, 2):
+            s.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 100 + n}], f"c{n}")
+    log = path.with_name(path.name + ".log")
+    lines = log.read_bytes().splitlines(keepends=True)
+    i = next(i for i, x in enumerate(lines) if b'"append"' in x)
+    lines[i] = b"{not json\n"
+    log.write_bytes(b"".join(lines))
+    size = log.stat().st_size
+    with pytest.raises(LogProblem):
+        PersistentStore.rebuild(path)
+    with pytest.raises(LogProblem):
+        PersistentStore(path, write=True)
+    assert log.stat().st_size == size   # nothing was cut
+
+
+def test_the_store_file_is_private(tmp_path):
+    import os
+    old = os.umask(0o022)
+    try:
+        path = tmp_path / "p.store"
+        with PersistentStore(path, write=True) as s:
+            s.import_model("m", *parts(build(), tmp_path))
+            s.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 1}])
+        for suffix in ("", "-wal", "-shm", ".log"):
+            f = path.with_name(path.name + suffix)
+            if f.exists():
+                assert f.stat().st_mode & 0o077 == 0, suffix
+    finally:
+        os.umask(old)
