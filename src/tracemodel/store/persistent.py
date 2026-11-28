@@ -328,10 +328,12 @@ class PersistentStore(Store):
 
     @contextmanager
     def _read(self) -> Iterator[sqlite3.Connection]:
-        """A read-only connection for one read: it sees what is committed, and never waits for the writer."""
-        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=BUSY_MS / 1000)
+        """A read-only connection for one read: it sees what is committed, never waits for the writer, and every statement of the
+        read sees the same commit (one read transaction, so a write in between cannot show half of itself)."""
+        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=BUSY_MS / 1000, isolation_level=None)
         try:
             con.execute("PRAGMA query_only = ON")
+            con.execute("BEGIN")
             yield con
         finally:
             con.close()
@@ -830,31 +832,39 @@ class PersistentStore(Store):
         `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a cell with no such
         dimension is left out). `after` is the (item, ckey) of the last cell of the page before, and `limit` the page's size: a
         page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
-        wanted = list(items)
+        wanted = sorted(set(items))
         with self._read() as cur:
             self._current(cur, name)
-            if not wanted:
-                return []
-            flt, args = "", {}
+            flt, fargs = "", {}
             for i, (dim, labels) in enumerate((where or {}).items()):
                 flt += f" AND json_extract(coords, '{_path(dim)}') IN (SELECT value FROM json_each(:w{i}))"
-                args[f"w{i}"] = json.dumps([str(x) for x in labels])
-            page = " AND (item, ckey) > (:a_item, :a_key)" if after else ""
-            if after:
-                args |= {"a_item": after[0], "a_key": after[1]}
-            order = " ORDER BY item, ckey LIMIT :limit" if limit is not None else ""
-            args |= {"m": name, "items": json.dumps(wanted), "limit": limit}
-            sql = (
-                "SELECT item, ckey, json(coords), v, nil, err FROM ("
-                "SELECT * FROM (SELECT item, ckey, coords, value AS v, value IS NULL AS nil, NULL AS err FROM cell "
-                f"WHERE model = :m AND item IN (SELECT value FROM json_each(:items)) AND NOT {_FORMULA}{flt}{page}{order}) "
-                "UNION ALL "
-                "SELECT * FROM (SELECT item, ckey, coords, value AS v, state = 'nil' AS nil, CASE WHEN state = 'error' THEN err END AS err FROM calc c "
-                "WHERE model = :m AND item IN (SELECT value FROM json_each(:items)) AND state NOT IN ('missing', 'entered')"
-                " AND NOT EXISTS (SELECT 1 FROM cell e WHERE e.model = c.model AND e.item = c.item AND e.ckey = c.ckey "
-                f"AND NOT coalesce(json_type(e.value), '') = 'object'){flt}{page}{order})"
-                f") ORDER BY item, ckey{' LIMIT :limit' if limit is not None else ''}")
-            rows = cur.execute(sql, args).fetchall()
+                fargs[f"w{i}"] = json.dumps([str(x) for x in labels])
+            rows: list[Any] = []
+            # One statement per item, with the item a single bound value: that is what lets the planner seek the dimension's
+            # index (an item list as a subquery makes it scan the item), and a page is a key range of each item in turn.
+            for item in wanted:
+                if after and item < after[0]:
+                    continue
+                left = None if limit is None else limit - len(rows)
+                if left is not None and left <= 0:
+                    break
+                args = {**fargs, "m": name, "i": item, "limit": left}
+                page = ""
+                if after and item == after[0]:
+                    page, args["a_key"] = " AND ckey > :a_key", after[1]
+                order = " ORDER BY ckey LIMIT :limit" if left is not None else ""
+                # The entered cells and the calculated ones are two statements, merged here: one statement over both with an outer
+                # ORDER BY makes the planner read the item in key order instead of seeking the dimension's index.
+                entered = cur.execute(
+                    "SELECT item, ckey, json(coords), value, value IS NULL, NULL FROM cell "
+                    f"WHERE model = :m AND item = :i AND NOT {_FORMULA}{flt}{page}{order}", args).fetchall()
+                calculated = cur.execute(
+                    "SELECT item, ckey, json(coords), value, state = 'nil', CASE WHEN state = 'error' THEN err END FROM calc c "
+                    "WHERE model = :m AND item = :i AND state NOT IN ('missing', 'entered')"
+                    " AND NOT EXISTS (SELECT 1 FROM cell e WHERE e.model = c.model AND e.item = c.item AND e.ckey = c.ckey "
+                    f"AND NOT coalesce(json_type(e.value), '') = 'object'){flt}{page}{order}", args).fetchall()
+                merged = sorted(entered + calculated, key=lambda r: r[1])
+                rows += merged if left is None else merged[:left]
         return [{"item": item, "coords": json.loads(c), "v": json.loads(v) if v is not None else None,
                  **({"nil": True} if nil else {}), **({"err": err} if err is not None else {})} for item, _k, c, v, nil, err in rows]
 

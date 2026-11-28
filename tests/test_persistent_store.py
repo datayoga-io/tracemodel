@@ -849,3 +849,47 @@ def test_the_store_file_is_private(tmp_path):
                 assert f.stat().st_mode & 0o077 == 0, suffix
     finally:
         os.umask(old)
+
+
+def test_a_filter_and_a_page_use_the_index_not_a_scan(tmp_path):
+    m = tm.Model()
+    m.add_dimension("c", [f"c{i}" for i in range(3000)])
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("c", "t"))
+    m.add_item("b", ("c", "t"))
+    rows = [{"line_item": it, "coords": {"c": f"c{i}", "t": t}, "value": i} for it in "ab" for i in range(3000) for t in ("Q1", "Q2")]
+    path = tmp_path / "q.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", m.to_dict(), rows)
+        seen: list[str] = []
+        real = s._read
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spying():
+            with real() as cur:
+                cur.set_trace_callback(seen.append)
+                yield cur
+        s._read = spying
+        got = s.read_cells("m", ["a", "b"], where={"c": ["c7", "c9"]}, limit=100)
+    assert len(got) == 8
+    sql = next(x for x in seen if "FROM cell" in x and "json_extract" in x)
+    con = sqlite3.connect(path)
+    try:
+        plan = " ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql))
+    finally:
+        con.close()
+    assert "USING INDEX cell_by_" in plan, plan
+
+
+def test_a_page_across_items_continues_where_it_stopped(store, tmp_path):
+    store.import_model("m", *parts(build(), tmp_path))
+    seen, after = [], None
+    while True:
+        page = store.read_cells("m", ["sales", "cost", "margin"], limit=4, after=after)
+        if not page:
+            break
+        seen += [(c["item"], c["coords"]["t"]) for c in page]
+        after = store.cursor(page[-1])
+    assert seen == sorted(seen) and len(seen) == 9 and len(set(seen)) == 9
