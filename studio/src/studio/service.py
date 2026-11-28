@@ -26,7 +26,7 @@ class Studio:
 
     def __init__(self, repo: tm.Repo, title: str, views: list[dict[str, Any]]):
         self.repo, self.title, self.views = repo, title, views
-        self.read_only = False   # True for a model opened from a DuckDB file: the grid shows it and changes nothing
+        self.read_only = False   # True for a model opened from a store: the grid shows it and changes nothing
         self.lock = threading.RLock()
 
     # == what the model is ==

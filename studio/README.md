@@ -11,8 +11,8 @@ cd studio
 uv run tracemodel-studio            # http://127.0.0.1:8000
 uv run tracemodel-studio --port 8765 --author "your name"
 uv run tracemodel-studio path/to/repo   # a repo made with tm.Repo.open; its title and views come from studio.json beside its log
-uv run tracemodel-studio --duckdb models.duckdb              # open the models kept in a DuckDB file (needs the duckdb package: uv sync --extra duck)
-uv run tracemodel-studio --duckdb models.duckdb --import runs/a runs/b   # first add folders holding model.json and values.jsonl
+uv run tracemodel-studio --sqlite models.sqlite              # open the models kept in a SQLite store (no extra package)
+uv run tracemodel-studio --sqlite models.sqlite --import runs/a runs/b   # first add folders holding model.json and values.jsonl (--no-log: make the store without its log)
 uv run pytest                       # the API tests
 uv run --with playwright python -m pytest tests/test_ui.py   # the page, in Chrome (skipped without it)
 ```
@@ -20,21 +20,23 @@ uv run --with playwright python -m pytest tests/test_ui.py   # the page, in Chro
 The studio needs the pointer work in the library (`tm.Ref`, and formulas that follow a pointer),
 which the sample uses.
 
-## Models in a DuckDB file
+## Models in a SQLite store
 
-`--duckdb FILE` opens the models kept in a DuckDB file: the same grid, checks and cell detail, with a model picker beside the
-title. The file is storage only, and you never write SQL: the studio reads a model out of it as a `Repo` of one commit.
-It is read-only here (a change is refused with a reason), and `--import DIR...` is how a model gets in: a folder holding
-`model.json` and `values.jsonl` is stored under the folder's name, and importing the same name again replaces it.
+`--sqlite FILE` opens the models kept in a `tracemodel.store.sqlite.SqliteStore`: the same grid, checks and cell detail, with a
+model picker beside the title. You never write SQL, and the model is never loaded: the studio reads only its definition
+(dimensions, items, checks), and every number on the page is a query on the store (`read_cells` for the items of the table
+on screen, `read_cell` for a cell's detail, `check_failures` for the checks). The store is read-only here (a change is refused
+with a reason), and `--import DIR...` is how a model gets in: a folder holding `model.json` and `values.jsonl` is stored
+under the folder's name, and importing the same name again replaces it. A new store keeps a JSONL log beside it by default, which
+it can be rebuilt from (`--no-log` makes one without).
 
-A file holds any number of models in a few tables (`studio/duckstore.py` describes them). Cells are rows with the coordinates
-and source kept as VARIANTs, so a model change adds rows and never changes a table. The page asks for the cells of the
-table it shows, and fetches another table's the first time you open it, so a model of thousands of items costs what the table
-on screen costs. A table with more than a dozen items starts with its items down and its period (or last dimension) across;
+The store has one line of commits, so the history tab lists them, and there are no branches, reviews or changes to commit.
+The page asks for the cells of the table it shows, and fetches another table's the first time you open it, so a model of
+thousands of items costs what the table on screen costs. A table with more than a dozen items starts with its items down and its period (or last dimension) across;
 move anything from Layout.
 
-A file can also hold the history of a model: each commit is a row set, so a cell entered again by a later commit keeps its
-earlier values, and the cell detail shows them with the commit's message.
+A store also holds the history of a model: a cell entered again by a later commit keeps its earlier values, and the cell detail
+shows them with the commit's message.
 
 Models with huge, sparse dimensions are fine. An item with more than 1,000 combinations of labels sends only the cells that
 exist (the page treats the rest as blank), a dimension with more than 60 labels starts as a filter set to the member with the
@@ -51,6 +53,7 @@ One server shows one model at a time, and the picker changes it for every page o
 | --- | --- |
 | `src/studio/sample.py` | The sample model, built in a repo as a short history of commits by three authors: the dimensions, items with their formulas, the checks, and the values with their sources. The studio's title and saved views for it (the tables come from the model). |
 | `src/studio/service.py` | What the grid asks of a model, as plain data. Everything goes through the library's public API, except one read of a calculated cell's exact reads (`Model._deps`), noted in the code. |
+| `src/studio/storestudio.py` | The same, for a model kept in a store: the definition from the store, every number a query on it. |
 | `src/studio/app.py` | The FastAPI app: the API below, and the page. |
 | `src/studio/static/` | The page: `index.html`, `app.css`, and `app.js` (the grid), `vcs.js` (branches, changes, history, compare), `formula-editor.js` (Monaco) and `ux.js`. No build step, no framework. The grid is [Tabulator](https://tabulator.info) 6.4.0 (MIT), kept in `static/vendor/` so the page works offline. |
 

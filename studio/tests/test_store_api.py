@@ -1,19 +1,16 @@
-"""The studio over models kept in a DuckDB file: the same grid, read-only, with a picker for the models in the file."""
+"""The studio over models kept in a SQLite store: the same grid, read-only, read by query, with a picker for the models in the store."""
 
 import json
 import sys
 
 import pytest
-
-pytest.importorskip("duckdb")
-
 from fastapi.testclient import TestClient
-from studio.app import create_app, open_duck_studio, sample_studio
-from studio.duckstore import DuckStore
+from studio.app import create_app, open_store_studio, sample_studio
 
 import tracemodel as tm
 from studio import __main__ as cli
 from studio import sample
+from tracemodel.store.sqlite import SqliteStore
 
 
 def parts(model, tmp_path, name):
@@ -31,16 +28,15 @@ def small():
 
 @pytest.fixture
 def store(tmp_path):
-    s = DuckStore(tmp_path / "models.duckdb", write=True)
-    s.import_model("sample", *parts(sample.build().model, tmp_path, "a"), title="Payment forecast")
-    s.import_model("small", *parts(small(), tmp_path, "b"))
-    s.close()
-    return DuckStore(tmp_path / "models.duckdb")
+    with SqliteStore(tmp_path / "models.sqlite", write=True) as s:
+        s.import_model("sample", *parts(sample.build().model, tmp_path, "a"), title="Payment forecast", commits=["Loaded sample"])
+        s.import_model("small", *parts(small(), tmp_path, "b"))
+    return SqliteStore(tmp_path / "models.sqlite")
 
 
 @pytest.fixture
 def client(store):
-    return TestClient(create_app(open_duck_studio(store, "sample", "tester"), store, "tester"))
+    return TestClient(create_app(open_store_studio(store, "sample", "tester"), store, "tester"))
 
 
 # == the picker ==
@@ -120,20 +116,20 @@ def test_the_command_imports_runs_then_serves_the_first_model(monkeypatch, tmp_p
     definition, rows = parts(small(), tmp_path, "r")
     (run_dir / "model.json").write_text(json.dumps(definition))
     (run_dir / "values.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    served = run(monkeypatch, "--duckdb", str(tmp_path / "f.duckdb"), "--import", str(run_dir))
+    served = run(monkeypatch, "--sqlite", str(tmp_path / "f.sqlite"), "--import", str(run_dir))
     assert "added run7" in capsys.readouterr().out
     c = TestClient(served["app"])
     assert c.get("/api/models").json()["current"] == "run7" and c.get("/api/model").json()["readOnly"] is True
 
 
 def test_the_command_opens_the_named_model(monkeypatch, store, tmp_path):
-    served = run(monkeypatch, "--duckdb", str(store.path), "--model", "small")
+    served = run(monkeypatch, "--sqlite", str(store.path), "--model", "small")
     assert TestClient(served["app"]).get("/api/models").json()["current"] == "small"
 
 
 @pytest.mark.parametrize("args, message", [
-    (["--import", "somewhere"], "--import needs --duckdb"),
-    (["a-repo", "--duckdb", "f.duckdb"], "not both"),
+    (["--import", "somewhere"], "--import needs --sqlite"),
+    (["a-repo", "--sqlite", "f.sqlite"], "not both"),
 ])
 def test_the_command_refuses_a_confused_line(monkeypatch, capsys, args, message):
     with pytest.raises(SystemExit):
@@ -143,10 +139,10 @@ def test_the_command_refuses_a_confused_line(monkeypatch, capsys, args, message)
 
 def test_the_command_says_when_the_file_or_model_is_wrong(monkeypatch, store, tmp_path, capsys):
     with pytest.raises(SystemExit):
-        run(monkeypatch, "--duckdb", str(tmp_path / "nope.duckdb"))
-    assert "no DuckDB file" in capsys.readouterr().err
+        run(monkeypatch, "--sqlite", str(tmp_path / "nope.sqlite"))
+    assert "no SQLite file" in capsys.readouterr().err
     with pytest.raises(SystemExit):
-        run(monkeypatch, "--duckdb", str(store.path), "--model", "nope")
+        run(monkeypatch, "--sqlite", str(store.path), "--model", "nope")
     err = capsys.readouterr().err
     assert "no model 'nope'" in err and "sample, small" in err
 
@@ -171,3 +167,78 @@ def test_a_large_item_sends_only_the_cells_that_exist(client, monkeypatch):
     assert client.post("/api/cells/items", json={"items": ["n"]}).json()["cells"]["n"] == {"A": {"v": 7}, "B": {"v": None}}   # a blank for each combination
     monkeypatch.setattr("studio.service.DENSE_LIMIT", 1)
     assert client.post("/api/cells/items", json={"items": ["n"]}).json()["cells"]["n"] == {"A": {"v": 7}}                      # only what was entered
+
+
+# == the model is not loaded: the page is a query ==
+def test_nothing_loads_the_model_to_show_a_page(store, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("the model was loaded")
+    monkeypatch.setattr(SqliteStore, "repo", boom)
+    monkeypatch.setattr(SqliteStore, "cells", boom)
+    c = TestClient(create_app(open_store_studio(store, "sample", "tester"), store, "tester"))
+    assert c.get("/api/model").status_code == 200
+    got = c.post("/api/cells/items", json={"items": ["payment_amount"]}).json()["cells"]["payment_amount"]
+    assert got["L05"]["v"] == pytest.approx(2421)
+    assert c.get("/api/checks").status_code == 200
+
+
+def test_the_cells_of_a_page_come_from_the_store(store, monkeypatch):
+    seen = []
+    real = SqliteStore.read_cells
+
+    def spy(self, name, items, **kw):
+        seen.append(list(items))
+        return real(self, name, items, **kw)
+
+    monkeypatch.setattr(SqliteStore, "read_cells", spy)
+    c = TestClient(create_app(open_store_studio(store, "sample", "tester"), store, "tester"))
+    c.post("/api/cells/items", json={"items": ["payment_amount", "no_such_item"]})
+    assert seen == [["payment_amount"]]
+
+
+def test_an_entered_cell_shows_its_source_and_history(store):
+    c = TestClient(create_app(open_store_studio(store, "small", "tester"), store, "tester"))
+    one = c.get("/api/cell", params={"item": "n", "coords": json.dumps({"t": "A"})}).json()
+    assert one["kind"] == "entered" and one["v"] == 7 and one["source"] == {"document": "Doc"}
+    assert [(h["value"], h["commit"]) for h in one["history"]] == [(7, "1")]
+
+
+def test_a_cell_that_is_not_there_is_a_404(store):
+    c = TestClient(create_app(open_store_studio(store, "small", "tester"), store, "tester"))
+    assert c.get("/api/cell", params={"item": "nope", "coords": "{}"}).status_code == 404
+
+
+def test_failing_checks_and_the_commits_are_what_the_store_holds(tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_check("positive", "lambda x: x['a'] > 0", coords={"t": "Q2"}, description="a stays above zero")
+    m.set_value("a", {"t": "Q1"}, 1, {"document": "Doc"})
+    m.set_value("a", {"t": "Q2"}, -3, {"document": "Doc"})
+    with SqliteStore(tmp_path / "c.sqlite", write=True) as w:
+        w.import_model("m", *parts(m, tmp_path, "m"), commits=["first"])
+        w.append("m", [{"line_item": "a", "coords": {"t": "Q1"}, "value": 2, "source": {}}], "second")
+    store = SqliteStore(tmp_path / "c.sqlite")
+    c = TestClient(create_app(open_store_studio(store, "m", "tester"), store, "tester"))
+    (check,) = c.get("/api/checks").json()
+    assert check["id"] == "positive" and check["description"] == "a stays above zero"
+    assert [(f["at"], f["cells"]) for f in check["failing"]] == [({"t": "Q2"}, [{"item": "a", "coords": {"t": "Q2"}}])]
+    assert [x["message"] for x in c.get("/api/log").json()] == ["second", "first"]
+    assert c.get("/api/commits/2").json()["message"] == "second" and c.get("/api/commits/9").status_code == 422
+    assert [b["name"] for b in c.get("/api/branches").json()] == ["main"]
+    here = c.get("/api/cell", params={"item": "a", "coords": json.dumps({"t": "Q2"})}).json()
+    assert [x["id"] for x in here["checks"]] == ["positive"]
+
+
+def test_the_command_can_make_a_store_without_a_log(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run8"
+    run_dir.mkdir()
+    definition, rows = parts(small(), tmp_path, "r")
+    (run_dir / "model.json").write_text(json.dumps(definition))
+    (run_dir / "values.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    run(monkeypatch, "--sqlite", str(tmp_path / "plain.sqlite"), "--import", str(run_dir), "--no-log")
+    assert not (tmp_path / "plain.sqlite.log").exists()
+    run(monkeypatch, "--sqlite", str(tmp_path / "logged.sqlite"), "--import", str(run_dir))
+    assert (tmp_path / "logged.sqlite.log").is_file()
+    with pytest.raises(SystemExit):
+        run(monkeypatch, "--sqlite", str(tmp_path / "logged.sqlite"), "--no-log")

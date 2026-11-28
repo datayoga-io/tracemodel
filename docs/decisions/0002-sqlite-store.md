@@ -17,7 +17,8 @@ selective filter in 9 ms with an index, and a writer that never blocks readers (
 
 - **The store is `DuckStore`'s model on SQLite.** A write adds a commit and recalculates only the cells it reaches, from a
   stored dependency graph; reads never calculate. It is a new class, not a change to `DuckStore`, which stays until the
-  studio and the MCP server have moved.
+  MCP server has moved. The studio has: it reads its models from this store (`tracemodel-studio --sqlite`), through
+  `read_cells`, `read_cell` and `check_failures`, without loading a model.
 - **Coordinates are inline JSONB in the cell row, with an index per dimension.** Storing each distinct coordinate set once,
   keyed by a hash, made the file 2.9 times smaller and the reads that return cells 3 to 40 times slower (a random page read
   for each cell's coordinates), and size is not the constraint. It is rejected.

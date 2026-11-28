@@ -19,9 +19,9 @@
     POST /api/checkout   check out another branch (refused while changes are pending)
     DELETE /api/branches delete a branch (?name=)
 
-With a DuckDB file of models (``--duckdb``) the studio opens one of them, read-only:
+With a SQLite store of models (``--sqlite``) the studio opens one of them, read-only, and reads it by query:
 
-    GET  /api/models       the models in the file, and which is open
+    GET  /api/models       the models in the store, and which is open
     POST /api/models/open  open another: {name}
 """
 
@@ -42,8 +42,9 @@ import tracemodel as tm
 
 from . import sample
 from .service import Studio
+from .storestudio import StoreStudio
 
-READ_ONLY = "This model is opened from a DuckDB file, and it is read-only here."
+READ_ONLY = "This model is opened from a store, and it is read-only here."
 
 STATIC = Path(__file__).parent / "static"
 
@@ -113,14 +114,11 @@ def sample_studio(author: str = "you") -> Studio:
     return Studio(repo, sample.TITLE, sample.VIEWS)
 
 
-def open_duck_studio(store: Any, name: str, author: str = "you") -> Studio:
-    """The studio over model `name` of a `DuckStore`: its dimensions, items, checks and values, read back as a repo.
-    The file is not written, so the studio refuses every change."""
-    repo = store.repo(name, author)
-    studio = Studio(repo, next((m["title"] for m in store.models() if m["name"] == name), name), [])
-    studio.read_only = True
-    studio.model_name = name
-    return studio
+def open_store_studio(store: Any, name: str, author: str = "you") -> Studio:
+    """The studio over model `name` of a store (a `tracemodel.store.Store`): the model is not loaded, only its definition; a page of
+    cells, a cell's detail and the failing checks are queries on the store. It is read-only, so the studio refuses every change."""
+    title = next((m["title"] for m in store.models() if m["name"] == name), name)
+    return StoreStudio(store, name, author, title)
 
 
 class Open:
@@ -156,15 +154,15 @@ def open_studio(path: str | Path, author: str = "you") -> Studio:
 
 
 def create_app(studio: Studio | None = None, store: Any = None, author: str = "you") -> FastAPI:
-    """The app over `studio` (the sample model by default). With a `DuckStore`, the models in its file can be opened
-    one at a time, and each is read-only."""
+    """The app over `studio` (the sample model by default). With a store, the models in it can be opened one at a time,
+    and each is read-only."""
     studio = Open(studio or sample_studio())
     models_lock = threading.Lock()
     app = FastAPI(title="tracemodel studio")
 
     @app.middleware("http")
     async def read_only_models(request: Request, call_next: Any) -> Response:
-        """A model opened from a DuckDB file takes no change: a write is refused before it reaches the model."""
+        """A model opened from a store takes no change: a write is refused before it reaches the model."""
         if (studio.read_only and request.method not in ("GET", "HEAD", "OPTIONS")
                 and not request.url.path.startswith(("/api/models", "/api/cells/items"))):   # these two only read
             return JSONResponse({"detail": READ_ONLY}, status_code=405)
@@ -190,14 +188,14 @@ def create_app(studio: Studio | None = None, store: Any = None, author: str = "y
     @app.post("/api/models/open")
     def open_model(body: ModelIn) -> dict[str, Any]:
         if store is None:
-            raise HTTPException(404, "no DuckDB file: start the studio with --duckdb FILE")
-        from .duckstore import UnknownModel
+            raise HTTPException(404, "no store: start the studio with --sqlite FILE")
+        from tracemodel.store import UnknownModel
 
         with models_lock:
             try:
-                studio.studio = open_duck_studio(store, body.name, author)
+                studio.studio = open_store_studio(store, body.name, author)
             except UnknownModel:
-                raise HTTPException(404, f"no model {body.name!r} in the file") from None
+                raise HTTPException(404, f"no model {body.name!r} in the store") from None
         return {"ok": True, "title": studio.title}
 
     @app.get("/api/model")

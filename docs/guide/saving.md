@@ -342,6 +342,6 @@ A formula read from a log, an index row or a load is untrusted code. It goes thr
 - The working model's `check()` runs the checks. It does not use the stored results.
 - One machine only, and a local POSIX filesystem only. There is no Windows locking.
 - Formats may change between versions. An index built by an older engine is reported stale and rebuilt, never migrated. A log in an older format is not read.
-- The studio and the MCP server still use `DuckStore`.
+- The studio reads models from a `SqliteStore` (`tracemodel-studio --sqlite FILE`); the MCP server still uses `DuckStore`.
 
 The reasons for the design are in `docs/decisions/0001-log-as-record-duckdb-as-index.md` in the repository.
