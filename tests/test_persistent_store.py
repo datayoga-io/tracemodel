@@ -171,13 +171,13 @@ def test_other_files_are_refused(tmp_path):
     c.execute("CREATE TABLE x(a INT)")
     c.commit()
     c.close()
-    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+    with pytest.raises(ValueError, match="not a tracemodel store"):
         PersistentStore(other)
-    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+    with pytest.raises(ValueError, match="not a tracemodel store"):
         PersistentStore(other, write=True)
     text = tmp_path / "text.sqlite"
     text.write_text("not a database at all" * 50)
-    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+    with pytest.raises(ValueError, match="not a tracemodel store"):
         PersistentStore(text)
 
 
@@ -207,7 +207,7 @@ def test_each_commit_is_kept_and_a_restated_cell_has_history(store, tmp_path):
     assert {c["source"]["document"] for c in store.cells("m")} == {"r1", "r2"}      # the current row carries its latest source
 
 
-def test_the_sqlite_store_is_a_store(store):
+def test_the_persistent_store_is_a_store(store):
     assert isinstance(store, Store)
 
 
@@ -698,7 +698,7 @@ def test_the_log_is_kept_by_default_and_holds_every_write(tmp_path):
         s.import_model("m", chain_model(), [r("a", "Q1", 2), r("a", "Q2", 5)], title="Chain", commits=["load"])
         s.append("m", [r("a", "Q1", 4)], "fix a")
         ls = lines(s)
-        assert ls[0] == {"format": "tracemodel-sqlite-log/1"}
+        assert ls[0] == {"format": "tracemodel-store-log/1"}
         assert [(x["op"], x.get("message") or x.get("title")) for x in ls[1:] if x["op"] in ("import", "append")] == [("import", "Chain"), ("append", "fix a")]
         assert [x["op"] for x in ls[1:]].count("end") == 2
     with PersistentStore(tmp_path / "k.sqlite") as reader:
@@ -910,3 +910,46 @@ def test_the_cell_count_of_models_follows_writes_without_counting_the_table(stor
     store.append("n", [{"line_item": "sales", "coords": {"t": "Q4"}, "value": 2}, {"line_item": "sales", "coords": {"t": "Q2"}, "value": 3}])
     assert {x["name"]: x["cells"] for x in store.models()} == {"m": 6, "n": 2}
     assert sql(store, "SELECT count(*) FROM cell WHERE model = 'n'") == [(2,)]
+
+
+def test_a_commit_that_fails_after_the_log_was_written_leaves_nothing_behind(tmp_path, monkeypatch):
+    path = tmp_path / "f.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        log = path.with_name(path.name + ".log")
+        size = log.stat().st_size
+
+        class Failing:
+            """A connection whose COMMIT fails, as a full disk does."""
+            def __init__(self, con):
+                self._c = con
+
+            def execute(self, sql, *a):
+                if sql == "COMMIT":
+                    raise sqlite3.OperationalError("disk I/O error")
+                return self._c.execute(sql, *a)
+
+            def __getattr__(self, name):
+                return getattr(self._c, name)
+
+        real = s.con
+        s.con = Failing(real)
+        with pytest.raises(sqlite3.OperationalError):
+            s.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 5}], "lost")
+        s.con = real
+        assert log.stat().st_size == size            # the group was cut again, so it cannot come back later
+        assert [m for _i, m in s.commits("m")] == [""]
+    with PersistentStore(path, write=True) as s:       # opening again applies nothing
+        assert [m for _i, m in s.commits("m")] == [""]
+
+
+def test_many_processes_making_the_same_new_store_at_once_all_open_it(tmp_path):
+    import subprocess
+    import sys
+    code = ("import sys\nfrom tracemodel.store.persistent import PersistentStore\n"
+            "with PersistentStore(sys.argv[1], write=True) as s:\n    s.models()\n")
+    for n in range(6):
+        path = str(tmp_path / f"c{n}.store")
+        procs = [subprocess.Popen([sys.executable, "-c", code, path], stderr=subprocess.PIPE, text=True) for _ in range(4)]
+        errors = [p.communicate()[1] for p in procs]
+        assert [p.returncode for p in procs] == [0] * 4, errors

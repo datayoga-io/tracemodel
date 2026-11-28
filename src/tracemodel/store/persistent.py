@@ -34,9 +34,9 @@ affected checks under the new commit, all in one transaction that also sets `cal
 write run as a large batch onto an empty model. Reading never calculates.
 
 The log. With `keep_log` (the default) every write is also appended, first, to a JSONL log beside the file
-(`<file>.log`): the record that lets the SQLite file be dropped and rebuilt (`PersistentStore.rebuild`), for a new schema or a
+(`<file>.log`): the record that lets the file be dropped and rebuilt (`PersistentStore.rebuild`), for a new schema or a
 new storage format, and that repairs the file after a crash between the two. A write is a group of lines (a head, its
-rows in chunks, an end marker); a group without an end marker was cut short and is dropped. Without `keep_log` the SQLite
+rows in chunks, an end marker); a group without an end marker was cut short and is dropped. Without `keep_log` the
 file is the only record. The setting is made when the store is created; it can be turned off later, never back on.
 
 Needs SQLite 3.45 or newer for JSONB (older SQLite stores the coordinates as JSON text instead).
@@ -51,6 +51,7 @@ import os
 import re
 import sqlite3
 import threading
+import time
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -64,8 +65,8 @@ from ..values import NIL
 from . import NotCalculated, Store, UnknownModel, calc
 
 FORMAT = "tracemodel/2"                  # the definition's format
-FILE_FORMAT = "tracemodel-sqlite/1"      # the file's schema
-LOG_FORMAT = "tracemodel-sqlite-log/1"
+FILE_FORMAT = "tracemodel-store/1"      # the file's schema
+LOG_FORMAT = "tracemodel-store-log/1"
 MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is refused: an untracked cell would leave its readers wrong
 CHUNK = calc.CHUNK
 LOG_CHUNK = 1000             # rows to a log line
@@ -106,7 +107,7 @@ _DIM_OK = re.compile(r"""[^"'\\\x00-\x1f]+\Z""")   # a dimension name that can s
 
 
 class LogProblem(tm.TraceModelError):
-    """The log and the SQLite file do not agree in a way the store cannot repair."""
+    """The log and the store file do not agree in a way the store cannot repair."""
 
 
 def _private(path: Path) -> None:
@@ -151,7 +152,12 @@ class _Log:
     HEADER = (json.dumps({"format": LOG_FORMAT}) + "\n").encode()
 
     def create(self) -> int:
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if self.path.read_bytes() == self.HEADER:   # a first open that stopped before it finished
+                return len(self.HEADER)
+            raise LogProblem(f"{self.path.name} exists, but the store file beside it is new: move the log away or restore the file") from None
         with os.fdopen(fd, "wb") as f:
             f.write(self.HEADER)
             f.flush()
@@ -175,8 +181,11 @@ class _Log:
         end = self._f.tell()
         self._f.close()
         self._f = None
-        self._start = None   # written: a later rollback must not cut it
-        return end
+        return end   # `_start` stays until `release()`: a rollback after this (the file's commit failed) cuts the group again
+
+    def release(self) -> None:
+        """The file's commit succeeded: the group is the record now, and a later rollback must not cut it."""
+        self._start = None
 
     def rollback(self) -> None:
         if self._f is not None:
@@ -241,7 +250,7 @@ class _Log:
 
 # == the store ================================================================================================
 class PersistentStore(Store):
-    """A SQLite file of models. Opened read-only unless `write=True`, which makes the file if it is missing.
+    """A file of models. Opened read-only unless `write=True`, which makes the file if it is missing.
 
     `keep_log` (a new file: True by default) keeps the JSONL log beside the file; see the module's text.
     `index_dimensions` names the dimensions that get an index (default: every dimension of every model imported)."""
@@ -251,7 +260,7 @@ class PersistentStore(Store):
         self.path = Path(path)
         self.log_path = self.path.with_name(self.path.name + ".log")
         if not write and not self.path.is_file():
-            raise FileNotFoundError(f"no SQLite file at {self.path}")
+            raise FileNotFoundError(f"no store file at {self.path}")
         self._lock = _lock_for(self.path)
         self._defs: dict[str, calc.Definition] = {}
         self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
@@ -272,34 +281,49 @@ class PersistentStore(Store):
             with self._read() as cur:
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
                 if not TABLES <= tables or self._meta(cur, "format") != FILE_FORMAT:
-                    raise ValueError(f"{self.path.name} is not a tracemodel SQLite file (missing {', '.join(sorted(TABLES - tables)) or 'its format mark'})")
+                    raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(TABLES - tables)) or 'its format mark'})")
         except sqlite3.DatabaseError as e:
-            raise ValueError(f"{self.path.name} is not a tracemodel SQLite file: {e}") from None
+            raise ValueError(f"{self.path.name} is not a tracemodel store: {e}") from None
+
+    def _enter_wal(self) -> None:
+        """Switch the file to WAL. SQLite does not wait for a lock for this one, so another process doing its first open at the
+        same moment makes it fail at once: try again until the busy time is up."""
+        deadline = time.monotonic() + BUSY_MS / 1000
+        while True:
+            try:
+                self.con.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.01)
 
     def _init_writer(self, keep_log: bool | None) -> None:
+        """Open for writing: make the schema if the file is new, and bring the file and its log together. All of it under the writer
+        lock, so that two processes making the same new store at once do not see each other half done."""
         c = self.con
         assert c is not None
-        existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-        if existing and not TABLES <= existing:
-            raise ValueError(f"{self.path.name} is not a tracemodel SQLite file (missing {', '.join(sorted(TABLES - existing))})")
-        c.execute("PRAGMA journal_mode = WAL")
+        self._enter_wal()
         c.execute("PRAGMA synchronous = FULL")
-        for sql in SCHEMA:
-            c.execute(sql)
-        fresh = c.execute("SELECT 1 FROM meta WHERE key = 'format'").fetchone() is None
-        if not fresh and self._meta(c, "format") != FILE_FORMAT:
-            raise ValueError(f"{self.path.name} is not a tracemodel SQLite file")
-        stored = self._meta(c, "keep_log")
-        if keep_log is None:
-            keep = True if stored is None else stored == "1"
-        else:
-            keep = bool(keep_log)
-            if stored == "0" and keep:
-                raise ValueError(f"{self.path.name} was made without a log (or its log was turned off), so a log could not hold its history; "
-                                 "make a new store with keep_log=True")
-        self.keep_log = keep
         c.execute("BEGIN IMMEDIATE")
         try:
+            existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if existing and not TABLES <= existing:
+                raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(TABLES - existing))})")
+            for sql in SCHEMA:
+                c.execute(sql)
+            fresh = c.execute("SELECT 1 FROM meta WHERE key = 'format'").fetchone() is None
+            if not fresh and self._meta(c, "format") != FILE_FORMAT:
+                raise ValueError(f"{self.path.name} is not a tracemodel store")
+            stored = self._meta(c, "keep_log")
+            if keep_log is None:
+                keep = True if stored is None else stored == "1"
+            else:
+                keep = bool(keep_log)
+                if stored == "0" and keep:
+                    raise ValueError(f"{self.path.name} was made without a log (or its log was turned off), so a log could not hold its history; "
+                                     "make a new store with keep_log=True")
+            self.keep_log = keep
             if fresh:
                 self._set_meta(c, "format", FILE_FORMAT)
                 self._set_meta(c, "log_offset", "0")
@@ -314,7 +338,8 @@ class PersistentStore(Store):
                 self._sync_log()
             c.execute("COMMIT")
         except BaseException:
-            c.execute("ROLLBACK")
+            if c.in_transaction:
+                c.execute("ROLLBACK")
             raise
 
     @staticmethod
@@ -376,7 +401,7 @@ class PersistentStore(Store):
 
     @classmethod
     def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None) -> PersistentStore:
-        """Replace the SQLite file with one made from its log, and return the store (opened for writing). The log is the record, so
+        """Replace the store file with one made from its log, and return the store (opened for writing). The log is the record, so
         this is how a new schema or format is adopted: change the code, then rebuild. The old file is kept as `<file>.before-rebuild`."""
         path = Path(path)
         log_path = path.with_name(path.name + ".log")
@@ -490,6 +515,8 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
+                if self._log is not None:
+                    self._log.release()
             except BaseException:
                 self._abort(name)
                 raise
@@ -497,7 +524,8 @@ class PersistentStore(Store):
 
     def _abort(self, name: str) -> None:
         try:
-            self.con.execute("ROLLBACK")
+            if self.con.in_transaction:
+                self.con.execute("ROLLBACK")
         finally:
             self._defs.pop(name, None)
             if self._log is not None:
@@ -567,6 +595,8 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
+                if self._log is not None:
+                    self._log.release()
             except BaseException:
                 self._abort(name)
                 raise
