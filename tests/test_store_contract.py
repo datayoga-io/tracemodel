@@ -5,7 +5,7 @@ import json
 import pytest
 
 import tracemodel as tm
-from tracemodel.store import NotCalculated, Store, UnknownModel, open_store
+from tracemodel.store import UnknownModel, open_store
 
 # name -> a function that makes a writable store in a folder
 ENGINES = {
@@ -37,33 +37,81 @@ def store(request, tmp_path):
         yield s
 
 
-def test_it_is_a_store(store):
-    assert isinstance(store, Store)
-
-
-def test_the_model_is_listed_and_comes_back(store, tmp_path):
-    assert [m["name"] for m in store.models()] == ["m"]
+def test_the_model_is_listed_and_comes_back(store):
+    assert [m["name"] for m in store.models()] == ["m"] and store.models()[0]["cells"] == 6
     assert store.definition("m") == build().to_dict()
     assert store.repo("m").model.to_dict() == build().to_dict()
 
 
-def test_an_unknown_model_is_unknown(store):
-    with pytest.raises(UnknownModel):
-        store.definition("nope")
+def test_a_stored_model_replays_as_a_repo_with_its_values_and_commit_messages(store, tmp_path):
+    repo = store.repo("m")
+    assert repo.model.get("margin", t="Q1") == 40 and repo.model.get("sales", t="Q2") == 120
+    store.import_model("two", *parts(build(), tmp_path), commits=["first", "second"])
+    assert [m for _i, m in store.commits("two")][:2] == ["first", "second"]
 
 
-def test_commits_are_a_numbered_line(store):
-    commits = store.commits("m")
-    assert commits and [c[0] for c in commits] == sorted(c[0] for c in commits)
+def test_an_unknown_model_is_unknown_everywhere(store):
+    calls = [lambda: store.definition("nope"), lambda: store.cells("nope"), lambda: store.commits("nope"), lambda: store.repo("nope")]
+    if "append" in store.capabilities:
+        calls.append(lambda: store.append("nope", []))
+    if "read_cells" in store.capabilities:
+        calls.append(lambda: store.read_cells("nope", ["sales"]))
+    if "read_cell" in store.capabilities:
+        calls.append(lambda: store.read_cell("nope", "sales", {"t": "Q1"}))
+    if "check_failures" in store.capabilities:
+        calls.append(lambda: store.check_failures("nope"))
+    for call in calls:
+        with pytest.raises(UnknownModel):
+            call()
 
 
-def test_the_latest_value_of_each_entered_cell(store):
+def test_importing_a_name_again_replaces_the_model(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("only", ("t",))
+    m.set_value("only", {"t": "Q1"}, 7)
+    store.import_model("m", *parts(m, tmp_path))
+    assert [x["name"] for x in store.models()] == ["m"] and [i["name"] for i in store.definition("m")["items"]] == ["only"]
+    assert [r["value"] for r in store.cells("m")] == [7]
+
+
+def test_the_latest_value_of_each_entered_cell_and_a_commit_selects_its_own(store, tmp_path):
     got = {(r["line_item"], r["coords"]["t"]): r["value"] for r in store.cells("m")}
-    assert got[("sales", "Q2")] == 120 and got[("cost", "Q3")] == 95
+    assert got[("sales", "Q2")] == 120 and got[("cost", "Q3")] == 95 and len(got) == 6
+    definition, rows = parts(build(), tmp_path)
+    for r in rows:
+        r["commit"] = 2 if (r["line_item"], r["coords"]["t"]) == ("sales", "Q1") else 1
+    store.import_model("c", definition, rows, commits=["one", "two"])
+    assert [(r["line_item"], r["coords"]["t"]) for r in store.cells("c", 2)] == [("sales", "Q1")]
+    assert [c for c, _m in store.commits("c")] == [1, 2]
 
 
-def test_capabilities_name_only_what_is_filled_in(store):
-    assert store.capabilities <= {"append", "read_cells", "read_cell", "check_failures"}
+def test_a_cell_entered_as_nil_is_not_a_missing_cell(store, tmp_path):
+    m = build()
+    m.set_value("cost", {"t": "Q1"}, tm.NIL)
+    store.import_model("n", *parts(m, tmp_path))
+    rows = {(r["line_item"], r["coords"]["t"]): r for r in store.cells("n")}
+    assert rows[("cost", "Q1")]["value"] is None and ("cost", "Q1") in rows and ("cost", "Q2") in rows
+
+
+def test_a_commit_of_a_model_without_commits_is_the_first(store):
+    assert store.commits("m") == [(1, "")]
+
+
+def test_capabilities_are_what_the_engine_can_do(store):
+    claimed = store.capabilities
+    assert claimed <= {"append", "read_cells", "read_cell", "check_failures"}
+    for name in {"append", "read_cells", "read_cell", "check_failures"} - claimed:
+        with pytest.raises(NotImplementedError):
+            {"append": lambda: store.append("m", []), "read_cells": lambda: store.read_cells("m", ["sales"]),
+             "read_cell": lambda: store.read_cell("m", "sales", {"t": "Q1"}), "check_failures": lambda: store.check_failures("m")}[name]()
+
+
+@pytest.mark.parametrize("engine", sorted(ENGINES))
+def test_close_can_be_called_twice(engine, tmp_path):
+    s = ENGINES[engine](tmp_path)
+    s.close()
+    s.close()
 
 
 def test_reading_cells_by_query_agrees_with_the_model(store):
@@ -104,5 +152,33 @@ def test_a_commit_is_calculated_when_written(store):
     assert got["Q3"] == 55
 
 
-def test_not_calculated_is_an_error_class():
-    assert issubclass(NotCalculated, RuntimeError)
+def test_failing_checks_are_listed_with_why_and_where(store, tmp_path):
+    if "check_failures" not in store.capabilities:
+        pytest.skip("this engine does not answer queries")
+    m = build()
+    m.add_check("margin_positive", lambda x: x["margin"] > 0, coords={"t": "Q3"}, description="margin stays above zero")
+    store.import_model("chk", *parts(m, tmp_path))
+    failing = store.check_failures("chk")
+    assert [f["check_id"] for f in failing] == ["margin_positive"] and failing[0]["at"] == {"t": "Q3"} and failing[0]["why"]
+    assert store.check_failures("m") == []
+
+
+def test_one_cell_that_is_not_there_is_the_callers_mistake(store):
+    if "read_cell" not in store.capabilities:
+        pytest.skip("this engine does not answer queries")
+    with pytest.raises(tm.UnknownItem):
+        store.read_cell("m", "nothing", {"t": "Q1"})
+    with pytest.raises(ValueError, match="takes coords"):
+        store.read_cell("m", "sales", {"quarter": "Q1"})
+
+
+def test_a_cursor_stays_valid_after_a_write(store):
+    if "read_cells" not in store.capabilities or "append" not in store.capabilities:
+        pytest.skip("this engine does not page or append")
+    first = store.read_cells("m", ["sales"], limit=1)
+    cursor = store.cursor(first[-1])
+    store.append("m", [{"line_item": "cost", "coords": {"t": "Q1"}, "value": 61}], "later")
+    rest = store.read_cells("m", ["sales"], after=cursor)
+    assert [c["coords"]["t"] for c in rest] == ["Q2", "Q3"]
+    with pytest.raises(ValueError, match="cursor"):
+        store.read_cells("m", ["sales"], after="not a cursor")

@@ -861,6 +861,8 @@ class PersistentStore(Store):
     def commits(self, name: str) -> list[tuple[int, str]]:
         """The model's commits, oldest first, as (id, message)."""
         with self._read() as cur:
+            if cur.execute("SELECT 1 FROM model WHERE name = ?", [name]).fetchone() is None:
+                raise UnknownModel(name)
             rows = cur.execute("SELECT commit_id, message FROM commit_info WHERE model = ? ORDER BY commit_id", [name]).fetchall()
         return [(i, m or "") for i, m in rows] or [(1, "")]
 
@@ -876,14 +878,21 @@ class PersistentStore(Store):
             raise NotCalculated(f"{name}: calculated values are current as of commit {row[0]}, the latest is {row[1]}")
 
     def read_cells(self, name: str, items: Iterable[str], *, where: Mapping[str, Iterable[str]] | None = None,
-                   after: tuple[str, str] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+                   after: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """The cells of `items`, entered and calculated, each as `{item, coords, v}` (and `nil` for a cell entered or
         calculated as nil, `err` for a formula that could not be worked out), in the order of (item, ckey).
 
         `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a cell with no such
-        dimension is left out). `after` is the (item, ckey) of the last cell of the page before, and `limit` the page's size: a
+        dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
         page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
         wanted = sorted(set(items))
+        start: tuple[str, str] | None = None
+        if after is not None:
+            try:
+                item_, key_ = json.loads(after)
+                start = (str(item_), str(key_))
+            except (ValueError, TypeError, IndexError, KeyError):
+                raise ValueError(f"{after!r} is not a cursor from this store") from None
         with self._read() as cur:
             self._current(cur, name)
             flt, fargs = "", {}
@@ -894,15 +903,15 @@ class PersistentStore(Store):
             # One statement per item, with the item a single bound value: that is what lets the planner seek the dimension's
             # index (an item list as a subquery makes it scan the item), and a page is a key range of each item in turn.
             for item in wanted:
-                if after and item < after[0]:
+                if start and item < start[0]:
                     continue
                 left = None if limit is None else limit - len(rows)
                 if left is not None and left <= 0:
                     break
                 args = {**fargs, "m": name, "i": item, "limit": left}
                 page = ""
-                if after and item == after[0]:
-                    page, args["a_key"] = " AND ckey > :a_key", after[1]
+                if start and item == start[0]:
+                    page, args["a_key"] = " AND ckey > :a_key", start[1]
                 order = " ORDER BY ckey LIMIT :limit" if left is not None else ""
                 # The entered cells and the calculated ones are two statements, merged here: one statement over both with an outer
                 # ORDER BY makes the planner read the item in key order instead of seeking the dimension's index.
@@ -920,9 +929,9 @@ class PersistentStore(Store):
                  **({"nil": True} if nil else {}), **({"err": err} if err is not None else {})} for item, _k, c, v, nil, err in rows]
 
     @staticmethod
-    def cursor(cell: Mapping[str, Any]) -> tuple[str, str]:
-        """The `after` that continues a page from this cell (one `read_cells` returned)."""
-        return cell["item"], ckey(cell["coords"].values())
+    def cursor(cell: Mapping[str, Any]) -> str:
+        """The `after` that continues a page from this cell (one `read_cells` returned). Opaque: pass it back, do not build one."""
+        return json.dumps([cell["item"], ckey(cell["coords"].values())])
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),
@@ -931,7 +940,7 @@ class PersistentStore(Store):
             self._current(cur, name)
             row = cur.execute("SELECT def FROM item WHERE model = ? AND name = ?", [name, item]).fetchone()
             if row is None:
-                raise UnknownModel(f"{name}: no item {item!r}")
+                raise tm.UnknownItem(f"{name}: no item {item!r}")
             definition = json.loads(row[0])
             if set(coords) != set(definition["dims"]):
                 raise ValueError(f"{item} takes coords for ({', '.join(definition['dims'])}), got ({', '.join(coords)})")

@@ -242,7 +242,7 @@ def test_a_cell_says_what_is_behind_it(store, tmp_path):
     entered = store.read_cell("m", "sales", {"t": "Q2"})
     assert entered["kind"] == "entered" and entered["v"] == 3 and entered["formula"] is None
     assert entered["source"] == {"document": "Report"} and [h["value"] for h in entered["history"]] == [3]
-    with pytest.raises(UnknownModel):
+    with pytest.raises(tm.UnknownItem):
         store.read_cell("m", "nope", {})
     with pytest.raises(ValueError, match="takes coords"):
         store.read_cell("m", "sales", {"x": "Q1"})

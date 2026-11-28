@@ -87,19 +87,21 @@ class Store(ABC):
 
     # == asking without loading the model (a backend that can, fills these in) ==
     def read_cells(self, name: str, items: Iterable[str], *, where: Mapping[str, Iterable[str]] | None = None,
-                   after: tuple[str, str] | None = None, limit: int | None = None) -> list[dict[str, Any]]:
+                   after: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """The cells of `items`, entered and calculated, as `{item, coords, v}` (plus `nil` or `err` when they apply).
         `where` keeps the cells whose dimension has one of the labels; `after` and `limit` page through them in a stable
-        order (`after` is `cursor()` of the last cell of the previous page)."""
+        order. `after` is `cursor()` of the last cell of the previous page: an opaque token an engine makes and reads, valid
+        while the model is not rewritten (a later write does not invalidate it)."""
         raise NotImplementedError(f"{type(self).__name__} cannot read cells without loading the model: use repo()")
 
     @staticmethod
-    def cursor(cell: Mapping[str, Any]) -> tuple[str, str]:
-        """The token that continues a `read_cells` after `cell`."""
+    def cursor(cell: Mapping[str, Any]) -> str:
+        """The token that continues a `read_cells` after `cell` (a cell it returned). Opaque to callers."""
         raise NotImplementedError("this store does not page")
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
-        """One cell with its history, or its formula and the cells it read."""
+        """One cell with its history, or its formula and the cells it read. Raises `UnknownModel`, `tm.UnknownItem` for an item the
+        model does not have, and `ValueError` for coordinates that are not the item's."""
         raise NotImplementedError(f"{type(self).__name__} cannot read a cell without loading the model: use repo()")
 
     def check_failures(self, name: str) -> list[dict[str, Any]]:
@@ -110,8 +112,10 @@ class Store(ABC):
     def capabilities(self) -> frozenset[str]:
         """What this engine fills in beyond the five it must: any of `append`, `read_cells`, `read_cell`,
         `check_failures`. A caller asks this, then falls back to `repo()`."""
-        return frozenset(n for n in ("append", "read_cells", "read_cell", "check_failures")
-                         if getattr(type(self), n) is not getattr(Store, n))
+        names = {n for n in ("append", "read_cells", "read_cell", "check_failures") if getattr(type(self), n) is not getattr(Store, n)}
+        if type(self).cursor is Store.cursor:   # a read that cannot be continued is not a read of a large model
+            names.discard("read_cells")
+        return frozenset(names)
 
     def close(self) -> None:
         """Release what the store holds open. Does nothing unless a backend has something to release."""
