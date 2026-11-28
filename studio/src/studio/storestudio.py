@@ -74,7 +74,10 @@ class StoreStudio(Studio):
         """One cell with what's behind it: its source and history, or its formula and what it read."""
         with self.lock:
             self.repo.model.item(item)   # an unknown item is the model's error
-        r = self.store.read_cell(self.name, item, coords)
+        try:
+            r = self.store.read_cell(self.name, item, coords)
+        except ValueError as e:   # the coordinates are not the item's: that is no such cell
+            raise tm.UnknownCoord(str(e)) from None
         out: dict[str, Any] = {"item": item, "coords": coords, "kind": "calc" if r["kind"] == "calc" else "entered", **_plain(r),
                                "formula": r["formula"], "checks": self._failing_here(self.repo.model, item, coords)}
         if r["kind"] == "calc":

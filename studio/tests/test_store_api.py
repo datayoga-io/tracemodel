@@ -206,6 +206,7 @@ def test_an_entered_cell_shows_its_source_and_history(store):
 def test_a_cell_that_is_not_there_is_a_404(store):
     c = TestClient(create_app(open_store_studio(store, "small", "tester"), store, "tester"))
     assert c.get("/api/cell", params={"item": "nope", "coords": "{}"}).status_code == 404
+    assert c.get("/api/cell", params={"item": "n", "coords": json.dumps({"wrong": "A"})}).status_code == 404   # not the item's dimensions
 
 
 def test_failing_checks_and_the_commits_are_what_the_store_holds(tmp_path):
