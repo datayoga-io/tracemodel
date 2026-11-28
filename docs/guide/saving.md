@@ -112,11 +112,43 @@ with DuckStore("models.duckdb") as store:                 # read-only unless wri
   `commits` and `import_model`, and you get `repo` and `import_run` for free. Code that takes a `Store` does not
   change.
 
+## The SQLite store
+
+`SqliteStore` is the same idea as `DuckStore`, a file of named models that a write updates like a spreadsheet, on SQLite in
+WAL mode, so readers in any process never wait for the writer and a write appends while they read. It needs no package
+beyond Python (SQLite 3.45 or newer).
+
+```python
+from tracemodel.store.sqlite import SqliteStore
+
+with SqliteStore("models.sqlite", write=True) as store:          # keep_log=True by default
+    store.import_model("retail", model.to_dict(), rows)
+    store.append("retail", [{"line_item": "sales", "coords": {"t": "Q2"}, "value": 120, "source": {}}], "Q2 corrected")
+
+with SqliteStore("models.sqlite") as store:                      # read-only unless write=True
+    store.read_cells("retail", ["sales"], where={"company": ["acme"]}, limit=100)   # a page: a seek and 100 rows
+    store.read_cells("retail", ["sales"], after=store.cursor(last_cell), limit=100)  # the next page
+```
+
+- **The coordinates of a cell are kept as a JSON object** (JSONB), and each dimension is indexed, so `where` (the cells
+  whose dimension has one of some labels) and a page of an item are seeks, not scans. The current value of each cell is
+  one row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values.
+- **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
+  written. The SQLite file is then derived: `SqliteStore.rebuild("models.sqlite")` makes it again from the log, which is how
+  a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
+  applied when the store is next opened for writing. Without the log (`keep_log=False`) the file is the only record. The
+  setting is made when the store is created; it can be turned off later, not back on.
+- **Limits.** One machine and a local disk (WAL needs shared memory), one writer at a time, and a file several times the size
+  of the same data in Parquet. Back up the file together with its `-wal`, or copy the log.
+- It has no branches, hashes or review: a model has one line of commits. Use the log-backed store for those.
+
 ## The log-backed store
 
 Which store to use:
 
-- **`DuckStore`** (above) is the earlier single-file store. It has no hashes, branches or review, and it will be replaced by the log-backed store.
+- **`DuckStore`** (above) is the earlier single-file store. It has no hashes, branches or review, and it will be replaced.
+- **`SqliteStore`** (above) is the single-file store to start with: the same model of commits, on SQLite, with paging and
+  filters, and a log it can be rebuilt from.
 - **`LogStore`** is the store for large models, and for history, branches and review. It is the one to start new work on.
 
 The log-backed store is alpha: its formats may change between versions (see the note at the top of the README).

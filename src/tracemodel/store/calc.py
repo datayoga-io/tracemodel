@@ -327,3 +327,43 @@ def _why(r: Any) -> str:
     if r.lhs is not None and r.rhs is not None:
         return f"{r.lhs:g} against {r.rhs:g}" if isinstance(r.lhs, (int, float)) else f"{r.lhs} against {r.rhs}"
     return "the rule does not hold"
+
+
+def formula_text(f: Any) -> str | None:
+    if isinstance(f, dict):
+        return f.get("python") or f.get("source")
+    return f
+
+
+def item_order(model: tm.Model) -> list[str]:
+    """Items with the ones a formula reads first, as far as the formulas say; any order is correct, this keeps a
+    batch from calculating items out of turn."""
+    deps: dict[str, set[str]] = {}
+    for name, item in model.items.items():
+        reads: set[str] = set()
+        if item.formula is not None:
+            try:
+                template = model._template(item.formula, item)
+            except errors.TraceModelError:
+                template = None
+            reads = {c.item.name for c in template.cells} if template is not None else set()
+        deps[name] = reads - {name}
+    order: list[str] = []
+    seen: set[str] = set()
+    for root in model.items:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(sorted(deps[root])))]
+        while stack:
+            node, it = stack[-1]
+            for nxt in it:
+                if nxt in deps and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append((nxt, iter(sorted(deps[nxt]))))
+                    break
+            else:
+                order.append(node)
+                stack.pop()
+    return order
+

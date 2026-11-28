@@ -38,7 +38,7 @@ from typing import Any
 
 import tracemodel as tm
 
-from .. import dates, errors
+from .. import dates
 from ..values import NIL
 from . import NotCalculated, Store, UnknownModel, calc
 
@@ -70,6 +70,8 @@ def _lock_for(path: Path) -> threading.RLock:
 
 
 _Definition = calc.Definition
+_formula_text = calc.formula_text
+_item_order = calc.item_order
 
 
 class DuckStore(Store):
@@ -564,42 +566,3 @@ class _DuckState:
                     "QUALIFY row_number() OVER (PARTITION BY run_key ORDER BY commit_id DESC) = 1", [self.name, cid, rks]).fetchall():
                 out[(cid, rk)] = (passed, why, cells)
         return out
-
-
-def _formula_text(f: Any) -> str | None:
-    if isinstance(f, dict):
-        return f.get("python") or f.get("source")
-    return f
-
-
-def _item_order(model: tm.Model) -> list[str]:
-    """Items with the ones a formula reads first, as far as the formulas say; any order is correct, this keeps a
-    batch from calculating items out of turn."""
-    deps: dict[str, set[str]] = {}
-    for name, item in model.items.items():
-        reads: set[str] = set()
-        if item.formula is not None:
-            try:
-                template = model._template(item.formula, item)
-            except errors.TraceModelError:
-                template = None
-            reads = {c.item.name for c in template.cells} if template is not None else set()
-        deps[name] = reads - {name}
-    order: list[str] = []
-    seen: set[str] = set()
-    for root in model.items:
-        if root in seen:
-            continue
-        seen.add(root)
-        stack = [(root, iter(sorted(deps[root])))]
-        while stack:
-            node, it = stack[-1]
-            for nxt in it:
-                if nxt in deps and nxt not in seen:
-                    seen.add(nxt)
-                    stack.append((nxt, iter(sorted(deps[nxt]))))
-                    break
-            else:
-                order.append(node)
-                stack.pop()
-    return order

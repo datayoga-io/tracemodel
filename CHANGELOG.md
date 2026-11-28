@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A SQLite store:** `tracemodel.store.sqlite.SqliteStore` keeps named models in one SQLite file in WAL mode: readers in
+  any process never wait for the writer, and a write appends while they read, with no buffer file. It is `DuckStore`'s
+  model (a write recalculates only the cells it reaches, from a stored dependency graph) with each cell's coordinates kept
+  as JSONB, every dimension indexed, and the current value of each cell apart from its history, so `read_cells` takes
+  `where`, `after` and `limit` and a page of an item is a seek. `keep_log` (on by default) appends every write to a JSONL
+  log beside the file first: the file can be dropped and made again from it (`SqliteStore.rebuild`) and a crash between the
+  two is repaired when the store opens; without it the file is the record. No package beyond Python is needed (SQLite 3.45
+  for JSONB). `scripts/bench_formats` is the benchmark that chose it (`FINDINGS.md`).
+
 - **The store logs what it does, and its files are private:** commits, ref and review writes, writer-lock waits
   (and `StoreBusy`), compactions and merges, bulk loads, repairs of a lagging index, health problems, rebuilds and
   verifies are reported on the logger `tracemodel.store` with structured `extra` data (`store_event`, `model`, counts

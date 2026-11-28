@@ -37,7 +37,8 @@ A backend says how its models are kept. It does four reads and one write:
 costs the page, not the model, and a change costs what it reaches, not the model.
 
 The DuckDB backend is `tracemodel.store.duck.DuckStore` (install with `pytracemodel[duckdb]`). It is not imported
-here, so this module needs no extra package.
+here, so this module needs no extra package. The SQLite backend is `tracemodel.store.sqlite.SqliteStore`: it needs no
+package beyond the standard library, serves readers while it writes, and keeps a log it can be rebuilt from.
 """
 
 from __future__ import annotations

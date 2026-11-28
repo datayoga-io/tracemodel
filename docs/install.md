@@ -7,6 +7,7 @@ which runs formulas safely; the Excel export needs openpyxl.
 pip install pytracemodel
 pip install "pytracemodel[excel]"    # with model.to_excel
 pip install "pytracemodel[duckdb]"   # with tracemodel.store.duck.DuckStore
+# tracemodel.store.sqlite.SqliteStore needs nothing more than Python (SQLite 3.45 or newer, for JSONB)
 ```
 
 ```python
