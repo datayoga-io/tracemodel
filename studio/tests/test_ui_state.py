@@ -94,3 +94,35 @@ def test_the_address_keeps_the_page_of_items_and_the_tab(open_page):
 def test_an_address_naming_what_the_model_lacks_opens_the_start(open_page):
     pg = open_page(wide(), "#view=group%3Anope&rows=zzz&cols=company&pick=%7Bbad&cell=%5B%22x%22%5D&page=%22oops%22")
     assert pg.evaluate("current") != "group:nope" and not pg.errors
+
+
+# == the Layout button is a switch, and its popups are not cut off by the panel ==
+def test_the_layout_button_is_a_switch_that_shows_whether_it_is_on(open_page):
+    pg = open_page(wide())
+    toggle = pg.locator(".layout-toggle")
+    assert toggle.get_attribute("role") == "switch" and toggle.get_attribute("aria-checked") == "false"
+    assert pg.locator("#layout").is_hidden()                      # closed: the panel takes no room
+    toggle.click()
+    assert toggle.get_attribute("aria-checked") == "true" and pg.locator("#layout .well").count() == 3
+    on = pg.evaluate("getComputedStyle(document.querySelector('.layout-toggle .tgl')).backgroundColor")
+    assert on != "rgba(0, 0, 0, 0)"                                 # an on track is drawn, in the accent colour
+    toggle.click()
+    assert toggle.get_attribute("aria-checked") == "false" and pg.locator("#layout").is_hidden()
+    assert not pg.errors
+
+
+def test_a_filter_list_and_a_move_menu_open_over_the_grid_not_inside_the_panel(open_page):
+    pg = open_page(wide())
+    pg.click('[data-layout="1"]')
+    panel = pg.evaluate("(() => { const r = document.querySelector('#layout').getBoundingClientRect(); return [r.top, r.bottom]; })()")
+    for button, popup in (("[data-pick]", ".pickpop"), ("[data-wmenu]", ".wmenu")):
+        pg.locator("#layout " + button).first.click()
+        pg.wait_for_selector(popup)
+        got = pg.evaluate("""(sel) => { const p = document.querySelector(sel), r = p.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left + r.width / 2, r.bottom - 6);
+            return {bottom: r.bottom, visible: !!hit && !!hit.closest(sel), inside: r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight}; }""", popup)
+        assert got["visible"] and got["inside"]                    # the last row of the list is there to click, not clipped
+        pg.keyboard.press("Escape")
+    pg.locator("#layout [data-pick]").first.click()
+    assert pg.evaluate("document.querySelector('.pickpop').getBoundingClientRect().bottom") > panel[1]   # it reaches below the panel
+    assert not pg.errors

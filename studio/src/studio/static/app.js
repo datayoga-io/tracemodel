@@ -568,7 +568,7 @@ function renderBar() {
   var L = layoutFor(current);
   var gk = groupOf(current);
   var html = '<span class="tabname"><b>' + esc(gk.title) + '</b> <span class="kind" title="' + (gk.kind === 'view' ? 'A view holds no data of its own: an edit goes to the model.' : 'A model table: the items that share these dimensions.') + '">' + (gk.kind === 'view' ? 'view' : 'model table') + '</span></span>';
-  html += '<button class="btn layout-toggle" type="button" data-layout="1" aria-expanded="' + layoutOpen + '" title="' + (layoutOpen ? 'Hide' : 'Show') + ' the layout: which dimensions go in rows, columns and filters">Layout <span class="chev" aria-hidden="true">' + (layoutOpen ? '▴' : '▾') + '</span></button>';
+  html += '<button class="btn layout-toggle" type="button" role="switch" data-layout="1" aria-checked="' + layoutOpen + '" title="' + (layoutOpen ? 'Hide' : 'Show') + ' the layout: which dimensions go in rows, columns and filters"><span class="tgl" aria-hidden="true"><span class="knob"></span></span>Layout</button>';
   html += '<span class="fgroup">';
   var fd = Object.keys(L.pick).filter(function (d) { return !(d === IT && pagedItems(current)); });   // the pager already says which items
   if (fd.length) html += '<span class="fsum">' + FILTER_ICON + ' Showing ' + fd.map(function (d) { return esc(dimName(d)) + ': ' + L.pick[d].length + ' of ' + fullMembers(d).length; }).join(' · ') + '</span>';
@@ -638,7 +638,24 @@ function renderLayout() {
   });
   html += '</div>' + (layoutNotice ? '<div class="notice" role="status">' + esc(layoutNotice) + '</div>' : '') + '<div class="lp-foot"><span>' + (g.items.length > 1 ? 'Items is a field like any other: put a dimension above it in Columns to get a band per member over the items, or below it for a band per item. ' : '') + 'Pointers such as engagement_contract are items like the others, so they show under Items, not here. Date items add their parts (<span class="num">.dt.year</span>, <span class="num">.dt.month</span> …) to Not shown.</span></div>';
   el.innerHTML = html;
+  placePopups();
 }
+
+// A filter list or a move menu is drawn fixed to the window, beside the button that opened it: the Layout panel scrolls and clips what
+// is inside it, and a list that opened inside it would be cut off. Called after the panel is drawn, and when the page scrolls or resizes.
+function placePopups() {
+  document.querySelectorAll('#layout .pickpop, #layout .wmenu').forEach(function (pop) {
+    var anchor = pop.parentElement && pop.parentElement.querySelector(pop.classList.contains('pickpop') ? '[data-pick]' : '[data-wmenu]');
+    if (!anchor) return;
+    var a = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight, m = 8;
+    var left = Math.max(m, Math.min(a.right - w, window.innerWidth - w - m));
+    var top = a.bottom + 4;
+    if (top + h > window.innerHeight - m) top = Math.max(m, a.top - h - 4);   // no room below: open above the button
+    pop.style.left = left + 'px'; pop.style.top = top + 'px';
+  });
+}
+window.addEventListener('resize', placePopups);
+document.addEventListener('scroll', placePopups, true);
 
 function filterFixed(L) {
   var f = {};

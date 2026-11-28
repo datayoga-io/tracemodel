@@ -94,6 +94,7 @@ header { display: flex; flex-wrap: wrap; align-items: center; justify-content: s
 select { font: inherit; font-size: 12.5px; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 4px; padding: 1px 4px; }
 
 /* layout panel with the wells */
+.layoutpanel[hidden] { display: none; }   /* closed: no empty strip */
 .layoutpanel { padding: 12px; border-bottom: 1px solid var(--line); background: var(--bg); display: flex; flex-direction: column; gap: 10px; }
 .wells { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 @media (max-width: 700px) { .wells { grid-template-columns: minmax(0, 1fr); } }
@@ -110,7 +111,7 @@ select { font: inherit; font-size: 12.5px; background: var(--surface); color: va
 .wchip .nm { font-family: var(--font-data); font-size: 12.5px; flex: 1; }
 .wchip .mb { background: none; border: 0; padding: 0 6px; font-size: 16px; line-height: 1; color: var(--muted); border-radius: 4px; }
 .wchip .mb:hover { background: var(--bg); color: var(--ink); }
-.wmenu { position: absolute; top: calc(100% + 4px); right: 0; z-index: 30; min-width: 190px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px; display: flex; flex-direction: column; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); cursor: default; }
+.wmenu { position: fixed; top: 0; left: 0; z-index: 200;   /* placed by placePopups() */ min-width: 190px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 4px; display: flex; flex-direction: column; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); cursor: default; }
 .wmenu .mh { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 4px 8px; }
 .wmenu button { background: transparent; border: 0; text-align: left; padding: 5px 8px; border-radius: 4px; font-size: 13px; }
 .wmenu button:hover:not(:disabled) { background: var(--bg); }
@@ -205,7 +206,7 @@ details.assume ul { margin: 6px 0 0; padding-left: 18px; display: flex; flex-dir
 .wchip .fb.on { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
 .wchip .fb svg path { fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linejoin: round; }
 .wchip .fb.on svg path { fill: currentColor; }
-.pickpop { position: absolute; top: calc(100% + 4px); right: 0; z-index: 31; width: 230px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); cursor: default; display: flex; flex-direction: column; gap: 4px; }
+.pickpop { position: fixed; top: 0; left: 0; z-index: 200;   /* placed by placePopups(), beside its button, outside the panel's clip */ width: 230px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; padding: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, .18); cursor: default; display: flex; flex-direction: column; gap: 4px; }
 .pickpop .mh { font-size: 11px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); padding: 2px 4px; display: flex; justify-content: space-between; gap: 8px; }
 .pickpop .mh .link { font-size: 11.5px; text-transform: none; letter-spacing: 0; font-weight: 400; }
 .pickpop .list { max-height: 240px; overflow: auto; display: flex; flex-direction: column; }
@@ -445,7 +446,13 @@ a:focus-visible, [tabindex]:focus-visible, .tabulator-row:focus-visible, .commit
 
 .tabname { font-size: 13.5px; display: inline-flex; align-items: center; gap: 8px; min-width: 0; margin-right: 4px; }
 .tabname b { font-weight: 600; overflow-wrap: anywhere; }
-.layout-toggle .chev { font-size: 11px; opacity: .8; }
+/* the Layout button is a switch: a track and a knob that moves, the track coloured when the panel is open */
+.layout-toggle { gap: 8px; }
+.layout-toggle .tgl { position: relative; flex: none; width: 28px; height: 16px; border-radius: 8px; background: var(--muted); opacity: .6; transition: background .15s, opacity .15s; }
+.layout-toggle .tgl .knob { position: absolute; top: 2px; left: 2px; width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .35); transition: transform .15s; }
+.layout-toggle[aria-checked="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.layout-toggle[aria-checked="true"] .tgl { background: var(--accent); opacity: 1; }
+.layout-toggle[aria-checked="true"] .tgl .knob { transform: translateX(12px); }
 
 /* a model that cannot be edited hides what edits; a table of many cells keeps the list of tables searchable */
 body.ro .edit-only, body.ro #about, body.ro .grip-btn { display: none; }
