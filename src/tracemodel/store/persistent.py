@@ -369,8 +369,8 @@ class PersistentStore(Store):
                 self._do_import(name, head["definition"], head["title"], head["commits"], rows, head["at"])
             else:
                 d = self._definition_in_txn(name)
-                entered = {self._key_of(d, r): r for r in rows}
-                self._do_append(name, d, entered, head["message"], head["at"])
+                self._do_append(name, d, ({self._key_of(d, r): r for r in batch} for batch in _batches(rows, BATCH)),
+                                head["message"], head["at"])
             self._set_meta(self.con, "log_offset", str(done["end"]))
             self._set_meta(self.con, "log_tx", str(max(int(self._meta(self.con, "log_tx") or 0), head["tx"])))
 
@@ -550,25 +550,20 @@ class PersistentStore(Store):
         they reach under the new commit. Nothing is replayed and the model is not loaded. Two rows for one cell in the
         same write: the last one counts. All or nothing."""
         c = self._need_write()
-        rows = list(values)
         with self._lock:
-            d = self._definition(name)
-            entered = self._validated(d, rows)
             c.execute("BEGIN IMMEDIATE")
             try:
                 self._sync_log()
                 d = self._definition_in_txn(name)
                 at = _now()
+                tx = 0
                 if self._log is not None:
                     tx = self._next_tx()
                     self._log.begin()
                     self._log.write({"tx": tx, "op": "append", "model": name, "message": message, "at": at})
-                    vals = list(entered.values())
-                    for i in range(0, len(vals), LOG_CHUNK):
-                        self._log.write({"tx": tx, "op": "rows", "rows": vals[i:i + LOG_CHUNK]})
-                commit = self._do_append(name, d, entered, message, at)
+                commit, n = self._do_append(name, d, self._validated_chunks(d, values, tx), message, at)
                 if self._log is not None:
-                    self._log.write({"tx": tx, "op": "end", "cells": len(entered)})
+                    self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
             except BaseException:
@@ -576,18 +571,35 @@ class PersistentStore(Store):
                 raise
         return commit
 
-    def _do_append(self, name: str, d: calc.Definition, entered: dict[Key, dict[str, Any]], message: str, at: str) -> int:
+    def _validated_chunks(self, d: calc.Definition, values: Iterable[dict[str, Any]], tx: int) -> Iterator[dict[Key, dict[str, Any]]]:
+        """The rows, `BATCH` at a time: checked as `set_value` checks them, and written to the log as they go. Only a batch is held."""
+        for batch in _batches(values, BATCH):
+            entered = self._validated(d, batch)
+            if self._log is not None:
+                vals = list(entered.values())
+                for i in range(0, len(vals), LOG_CHUNK):
+                    self._log.write({"tx": tx, "op": "rows", "rows": vals[i:i + LOG_CHUNK]})
+            yield entered
+
+    def _do_append(self, name: str, d: calc.Definition, chunks: Iterable[dict[Key, dict[str, Any]]], message: str, at: str) -> tuple[int, int]:
+        """Write a commit from `chunks` of validated rows (one per cell in a chunk; a later chunk's row for a cell wins), then
+        recalculate what it reached. Returns (the commit's number, the rows written). A chunk at a time is held."""
         c = self.con
         commit = c.execute("SELECT coalesce(max(commit_id), 0) + 1 FROM commit_info WHERE model = ?", [name]).fetchone()[0]
         c.execute("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [name, commit, message, at])   # the key refuses a taken number
-        changed = list(entered)
-        had_formula = self._formula_cells(name, changed)
-        self._cells(name, d.dims, entered.values(), commit=commit)
-        for w in calc.recalculate(_State(c, name, d), commit, changed,
-                                  had_formula | {k for k, row in entered.items() if "formula" in row}):
+        state = _State(c, name, d)
+        state.begin_write()
+        n = 0
+        for chunk in chunks:
+            keys = list(chunk)
+            # a cell that holds a formula of its own, before this chunk or now: its edges are rewritten
+            state.note(keys, self._formula_cells(name, keys) | {k for k, row in chunk.items() if "formula" in row})
+            self._cells(name, d.dims, chunk.values(), commit=commit)
+            n += len(chunk)
+        for w in calc.recalculate(state, commit):
             self._apply(name, d, w)   # stored before the next chunk, which reads it
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
-        return commit
+        return commit, n
 
     @staticmethod
     def _key_of(d: calc.Definition, row: Mapping[str, Any]) -> Key:
@@ -670,17 +682,21 @@ class PersistentStore(Store):
         """Calculate a model just loaded: every formula cell and every check run, in chunks. Items go in dependency
         order where that is known, but any order is correct: a chunk calculates what it reads and has not been
         calculated yet."""
-        reader = _State(self.con, name, d)
+        c = self.con
+        reader = _State(c, name, d)
         model = d.model
         done: set[str] = set()
-        written: dict[str, set[str]] = {}
+        c.execute("DROP TABLE IF EXISTS temp._written")   # cells calculated early as something's input, of the item being worked on
+        c.execute("CREATE TEMP TABLE _written(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
 
         def settled(k: Key) -> bool:
-            return k[0] in done or ckey(k[1]) in written.get(k[0], ())
+            return k[0] in done or c.execute("SELECT 1 FROM _written WHERE item = ? AND ckey = ?", [k[0], ckey(k[1])]).fetchone() is not None
 
-        by_item: dict[str, list[str]] = {}
-        for item, k in self.con.execute(f"SELECT item, ckey FROM cell WHERE model = ? AND {_FORMULA}", [name]).fetchall():
-            by_item.setdefault(item, []).append(k)
+        def has_own(item: str) -> bool:
+            return c.execute(f"SELECT 1 FROM cell WHERE model = ? AND item = ? AND {_FORMULA} LIMIT 1", [name, item]).fetchone() is not None
+
+        def is_own(k: Key) -> bool:
+            return c.execute(f"SELECT 1 FROM cell WHERE model = ? AND item = ? AND ckey = ? AND {_FORMULA}", [name, k[0], ckey(k[1])]).fetchone() is not None
 
         def cells_of(item: str) -> Iterable[Key]:
             it = model.items[item]
@@ -695,30 +711,30 @@ class PersistentStore(Store):
                                      "the cells that read it wrong")
                 for combo in itertools.product(*labels):
                     yield item, tuple(str(x) for x in combo)
-            for k in by_item.get(item, ()):
+            for (k,) in c.execute(f"SELECT ckey FROM cell WHERE model = ? AND item = ? AND {_FORMULA} ORDER BY ckey", [name, item]):
                 yield item, tuple(json.loads(k))
 
         for item in calc.item_order(model):
-            if item not in by_item and model.items[item].formula is None:
+            if model.items[item].formula is None and not has_own(item):
                 done.add(item)
                 continue
-            seen = written.setdefault(item, set())
             todo = iter(cells_of(item))
             while True:
                 batch = list(itertools.islice(todo, CHUNK))
                 if not batch:
                     break
-                chunk = [k for k in batch if ckey(k[1]) not in seen]   # not already calculated as something's input
+                early = {kk for (kk,) in c.execute("SELECT ckey FROM _written WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
+                                                   [item, json.dumps([ckey(k[1]) for k in batch])])}
+                chunk = [k for k in batch if ckey(k[1]) not in early]   # not already calculated as something's input
                 if not chunk:
                     continue
                 cell_results, _, reads, _ = calc.compute(reader, d, set(chunk), [], lambda k: not settled(k))
                 cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
-                calc.refuse_loops(cell_results, {(i, tuple(json.loads(x))) for i, xs in by_item.items() for x in xs})
-                for k in cell_results:
-                    written.setdefault(k[0], set()).add(ckey(k[1]))
+                calc.refuse_loops(cell_results, is_own)
+                c.executemany("INSERT OR IGNORE INTO _written VALUES (?, ?)", [(k[0], ckey(k[1])) for k in cell_results])
                 self._apply(name, d, calc.cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
             done.add(item)
-            written.pop(item, None)
+            c.execute("DELETE FROM _written WHERE item = ?", [item])
 
         for check in model.checks.values():
             runs = [(check.id, at) for at in check.runs()]
@@ -934,6 +950,47 @@ class PersistentStore(Store):
         return [{"check_id": c, "at": dict(json.loads(rk)), "why": why, "cells": json.loads(cells)} for c, rk, why, cells in rows]
 
 
+class _Dirty:
+    """The cells a write reaches, kept in a temporary table and handed out a chunk at a time."""
+
+    def __init__(self, con: sqlite3.Connection):
+        self.con = con
+        self._after = ("", "")
+
+    def next(self, n: int) -> set[Key]:
+        rows = self.con.execute("SELECT item, ckey FROM _dirty WHERE done = 0 AND (item, ckey) > (?, ?) ORDER BY item, ckey LIMIT ?",
+                                [*self._after, n]).fetchall()
+        if rows:
+            self._after = rows[-1]
+        return {(i, tuple(json.loads(k))) for i, k in rows}
+
+    def unsettled(self, key: Key) -> bool:
+        return self.con.execute("SELECT 1 FROM _dirty WHERE item = ? AND ckey = ? AND done = 0", [key[0], ckey(key[1])]).fetchone() is not None
+
+    def settle(self, keys: Iterable[Key]) -> None:
+        self.con.executemany("UPDATE _dirty SET done = 1 WHERE item = ? AND ckey = ?", [(k[0], ckey(k[1])) for k in keys])
+
+    def own(self, keys: Collection[Key]) -> set[Key]:
+        out: set[Key] = set()
+        for item, ks in _by_item(keys).items():
+            for (kk,) in self.con.execute("SELECT ckey FROM _own WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
+                                          [item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
+                out.add((item, tuple(json.loads(kk))))
+        return out
+
+    def runs(self, n: int) -> Iterator[list[calc.Run]]:
+        last = 0
+        while rows := self.con.execute("SELECT id, check_id, run_key FROM _runs WHERE id > ? ORDER BY id LIMIT ?", [last, n]).fetchall():
+            last = rows[-1][0]
+            yield [(cid, dict(json.loads(rk))) for _i, cid, rk in rows]
+
+
+def _batches(rows: Iterable[Any], n: int) -> Iterator[list[Any]]:
+    it = iter(rows)
+    while batch := list(itertools.islice(it, n)):
+        yield batch
+
+
 def _by_item(keys: Iterable[Key]) -> dict[str, list[Key]]:
     by_item: dict[str, list[Key]] = {}
     for k in keys:
@@ -968,21 +1025,30 @@ class _State:
                 out[(item, tuple(json.loads(kk)))] = (state, err if state == "error" else (json.loads(v) if v else None))
         return out
 
-    def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[calc.Run]]:
+    def begin_write(self) -> None:
+        """Start noting what a write changes (in temporary tables, not in memory)."""
         c = self.con
-        c.execute("CREATE TEMP TABLE IF NOT EXISTS _changed(item TEXT, ckey TEXT)")
-        c.execute("DELETE FROM _changed")
-        c.executemany("INSERT INTO _changed VALUES (?, ?)", [(k[0], ckey(k[1])) for k in changed])
-        c.execute("DROP TABLE IF EXISTS temp._dirty")
-        c.execute("CREATE TEMP TABLE _dirty AS WITH RECURSIVE d(item, ckey) AS ("
+        for t in ("_changed", "_own", "_dirty", "_runs"):
+            c.execute(f"DROP TABLE IF EXISTS temp.{t}")
+        c.execute("CREATE TEMP TABLE _changed(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
+        c.execute("CREATE TEMP TABLE _own(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
+
+    def note(self, changed: Collection[Key], own: Collection[Key]) -> None:
+        """A chunk of the write's cells, and those of them with a formula of their own."""
+        self.con.executemany("INSERT OR IGNORE INTO _changed VALUES (?, ?)", [(k[0], ckey(k[1])) for k in changed])
+        self.con.executemany("INSERT OR IGNORE INTO _own VALUES (?, ?)", [(k[0], ckey(k[1])) for k in own])
+
+    def dirty(self) -> _Dirty:
+        c = self.con
+        c.execute("CREATE TEMP TABLE _dirty(item TEXT, ckey TEXT, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
+        c.execute("INSERT INTO _dirty(item, ckey) WITH RECURSIVE d(item, ckey) AS ("
                   "SELECT item, ckey FROM _changed UNION "
                   "SELECT e.dst_item, e.dst_key FROM edge e JOIN d ON e.src_item = d.item AND e.src_key = d.ckey "
                   "WHERE e.model = ? AND e.dst_kind = 'cell') SELECT item, ckey FROM d", [self.name])
-        dirty = {(i, tuple(json.loads(k))) for i, k in c.execute("SELECT item, ckey FROM _dirty").fetchall()}
-        runs = [(cid, dict(json.loads(rk))) for cid, rk in c.execute(
-            "SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d ON e.src_item = d.item AND e.src_key = d.ckey "
-            "WHERE e.model = ? AND e.dst_kind = 'check'", [self.name]).fetchall()]
-        return dirty, runs
+        c.execute("CREATE TEMP TABLE _runs(id INTEGER PRIMARY KEY, check_id TEXT, run_key TEXT)")
+        c.execute("INSERT INTO _runs(check_id, run_key) SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d "
+                  "ON e.src_item = d.item AND e.src_key = d.ckey WHERE e.model = ? AND e.dst_kind = 'check'", [self.name])
+        return _Dirty(c)
 
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
         by_check: dict[str, list[str]] = {}

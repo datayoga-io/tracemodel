@@ -44,6 +44,25 @@ class Definition:
     formulas: dict[str, Any] = field(default_factory=dict)   # cell formulas parsed once, by their stored text
 
 
+class Dirty(Protocol):
+    """The cells a write reaches, and which of them have been calculated yet. Asked in chunks: nothing here is the whole set."""
+
+    def next(self, n: int) -> set[Key]:
+        """Up to `n` cells not yet settled, in key order."""
+
+    def unsettled(self, key: Key) -> bool:
+        """Is this cell reached by the write and not yet calculated?"""
+
+    def settle(self, keys: Iterable[Key]) -> None:
+        """These cells have been calculated."""
+
+    def own(self, keys: Collection[Key]) -> set[Key]:
+        """Of these cells, those that had a formula of their own or have one now (only their edges change)."""
+
+    def runs(self, n: int) -> Iterator[list[Run]]:
+        """The check runs that read a reached cell, `n` at a time."""
+
+
 class StateReader(Protocol):
     """What the calculation asks of a backend. Every method answers only for the keys it is given."""
 
@@ -58,9 +77,9 @@ class StateReader(Protocol):
         """The latest calculated state of each key that has one: (state, value), where `state` is value, nil, error,
         missing or entered, and `value` is the error text for an error, else the stored value as JSON gives it."""
 
-    def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[Run]]:
-        """What the stored dependency edges say is reached from `changed`: every cell that reads one of them,
-        directly or down the chain (the `changed` cells included), and the check runs that read any of those."""
+    def dirty(self) -> Dirty:
+        """What a write reaches, kept by the backend (not in memory): the cells it changed (which the backend noted as the rows
+        came in) and every cell that reads one of them, directly or down the chain, and the check runs that read any of those."""
 
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
         """The latest result of each check run, by (check id, run key): (passed, why, cells as JSON text)."""
@@ -83,27 +102,26 @@ class RunWrites:
     edges: list[dict[str, Any]]
 
 
-def recalculate(reader: StateReader, commit: int, changed: list[Key], own_formula: set[Key]) -> Iterator[CellWrites | RunWrites]:
-    """Recalculate what a write of the `changed` cells reaches, and the check runs that read any of it, in chunks.
+def recalculate(reader: StateReader, commit: int) -> Iterator[CellWrites | RunWrites]:
+    """Recalculate what a write reaches, and the check runs that read any of it, in chunks of `CHUNK` cells.
 
-    `own_formula` are the changed cells that had a formula of their own or have one now: only their edges change.
-    Yields what to store for each chunk. The caller stores it before asking for the next, because the next chunk
-    reads the calculated values this one produced."""
+    The reader knows which cells the write changed and reaches (`reader.dirty()`), and keeps them itself, so memory is a chunk, not
+    the write. Yields what to store for each chunk. The caller stores it before asking for the next, because the next chunk reads
+    the calculated values this one produced."""
     d = reader.definition()
-    dirty, runs = reader.dependents(changed)
-    remaining = set(dirty)
-    todo = sorted(dirty)
-    for i in range(0, len(todo), CHUNK):
-        chunk = {k for k in todo[i:i + CHUNK] if k in remaining}
+    dirty = reader.dirty()
+    while True:
+        chunk = dirty.next(CHUNK)
         if not chunk:
-            continue
-        cell_results, _, reads, _ = compute(reader, d, chunk, [], lambda k: k in remaining)
-        remaining.difference_update(cell_results)
-        refuse_loops(cell_results, own_formula)
+            break
+        cell_results, _, reads, _ = compute(reader, d, chunk, [], dirty.unsettled)
+        dirty.settle(cell_results)
+        own = dirty.own(set(cell_results))
+        refuse_loops(cell_results, own)
         # a cell whose own formula was written or replaced gets its edges rewritten; the others keep theirs
-        yield cell_writes(reader, commit, cell_results, reads, fresh=False, formula_changed=own_formula & set(cell_results))
-    for i in range(0, len(runs), CHUNK):
-        _, run_results, _, run_reads = compute(reader, d, set(), runs[i:i + CHUNK], lambda k: k in remaining)
+        yield cell_writes(reader, commit, cell_results, reads, fresh=False, formula_changed=own)
+    for runs in dirty.runs(CHUNK):
+        _, run_results, _, run_reads = compute(reader, d, set(), runs, dirty.unsettled)
         yield run_writes(reader, commit, run_results, run_reads, fresh=False)
 
 
@@ -298,12 +316,12 @@ def run_writes(reader: StateReader, commit: int, results: dict[tuple[str, str], 
     return RunWrites(rows, edges)
 
 
-def refuse_loops(results: dict[Key, tuple[str, Any]], formula_cells: set[Key]) -> None:
+def refuse_loops(results: dict[Key, tuple[str, Any]], formula_cells: Collection[Key] | Callable[[Key], bool]) -> None:
     """A cell formula that reads itself through other cells is a mistake in what was written: refuse the write, as
-    `set_value` refuses it in a model."""
-    for k in formula_cells:
-        state = results.get(k)
-        if state is not None and state[0] == "error" and "circular formula" in str(state[1]):
+    `set_value` refuses it in a model. `formula_cells` are the cells with a formula of their own, as a collection or a test."""
+    is_own = formula_cells if callable(formula_cells) else formula_cells.__contains__
+    for k, state in results.items():
+        if state[0] == "error" and "circular formula" in str(state[1]) and is_own(k):
             raise errors.DefinitionError(str(state[1]).split(": ", 1)[-1])
 
 
