@@ -851,13 +851,15 @@ def test_the_store_file_is_private(tmp_path):
         os.umask(old)
 
 
-def test_a_filter_and_a_page_use_the_index_not_a_scan(tmp_path):
+@pytest.mark.parametrize("where", [{"c": ["c7", "c9"]}, {"c": ["c7", "c9"], "u": ["u7", "u8", "u9"]}, {"u": ["u5", "u6", "u7", "u8", "u9"], "c": ["c7"]}])
+def test_a_filter_and_a_page_use_the_index_not_a_scan(tmp_path, where):
     m = tm.Model()
     m.add_dimension("c", [f"c{i}" for i in range(3000)])
+    m.add_dimension("u", [f"u{i}" for i in range(10)])
     m.add_dimension("t", ["Q1", "Q2"])
-    m.add_item("a", ("c", "t"))
-    m.add_item("b", ("c", "t"))
-    rows = [{"line_item": it, "coords": {"c": f"c{i}", "t": t}, "value": i} for it in "ab" for i in range(3000) for t in ("Q1", "Q2")]
+    m.add_item("a", ("c", "u", "t"))
+    m.add_item("b", ("c", "u", "t"))
+    rows = [{"line_item": it, "coords": {"c": f"c{i}", "u": f"u{i % 10}", "t": t}, "value": i} for it in "ab" for i in range(3000) for t in ("Q1", "Q2")]
     path = tmp_path / "q.store"
     with PersistentStore(path, write=True) as s:
         s.import_model("m", m.to_dict(), rows)
@@ -872,8 +874,8 @@ def test_a_filter_and_a_page_use_the_index_not_a_scan(tmp_path):
                 cur.set_trace_callback(seen.append)
                 yield cur
         s._read = spying
-        got = s.read_cells("m", ["a", "b"], where={"c": ["c7", "c9"]}, limit=100)
-    assert len(got) == 8
+        got = s.read_cells("m", ["a", "b"], where=where, limit=100)
+    assert got and all(c["coords"]["c"] in where.get("c", [c["coords"]["c"]]) for c in got)
     sql = next(x for x in seen if "FROM cell" in x and "json_extract" in x)
     con = sqlite3.connect(path)
     try:

@@ -72,6 +72,7 @@ CHUNK = calc.CHUNK
 LOG_CHUNK = 1000             # rows to a log line
 BATCH = 5000                 # rows to an insert
 BUSY_MS = 30_000             # how long a writer waits for another before it gives up
+HINT_SHARE = 0.2             # a filter that keeps at most this share of a dimension's labels is read through that dimension's index
 
 _JSONB = sqlite3.sqlite_version_info >= (3, 45, 0)
 _COORDS_IN = "jsonb(?)" if _JSONB else "?"
@@ -84,12 +85,14 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS item(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS check_def(model TEXT, position INT, id TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS commit_info(model TEXT, commit_id INT, message TEXT, at TEXT, PRIMARY KEY (model, commit_id)) WITHOUT ROWID",
-    ("CREATE TABLE IF NOT EXISTS cell(model TEXT, item TEXT, ckey TEXT, coords BLOB, value TEXT, commit_id INT, "
-     "PRIMARY KEY (model, item, ckey)) WITHOUT ROWID"),
+    # cell and calc are rowid tables: a dimension index then holds the 8-byte id, not the whole key (the key is 15 labels long in a
+    # wide model: 13 indexes took 1.7 KB of a 3.2 KB cell). Reading by key goes through the unique index, as paging does.
+    ("CREATE TABLE IF NOT EXISTS cell(id INTEGER PRIMARY KEY, model TEXT, item TEXT, ckey TEXT, coords BLOB, value TEXT, commit_id INT, "
+     "UNIQUE (model, item, ckey))"),
     ("CREATE TABLE IF NOT EXISTS version(model TEXT, item TEXT, ckey TEXT, commit_id INT, coords BLOB, value TEXT, source TEXT, "
      "PRIMARY KEY (model, item, ckey, commit_id)) WITHOUT ROWID"),
-    ("CREATE TABLE IF NOT EXISTS calc(model TEXT, item TEXT, ckey TEXT, coords BLOB, state TEXT, value TEXT, err TEXT, commit_id INT, "
-     "PRIMARY KEY (model, item, ckey)) WITHOUT ROWID"),
+    ("CREATE TABLE IF NOT EXISTS calc(id INTEGER PRIMARY KEY, model TEXT, item TEXT, ckey TEXT, coords BLOB, state TEXT, value TEXT, "
+     "err TEXT, commit_id INT, UNIQUE (model, item, ckey))"),
     ("CREATE TABLE IF NOT EXISTS edge(model TEXT, src_item TEXT, src_key TEXT, dst_kind TEXT, dst_item TEXT, dst_key TEXT, "
      "PRIMARY KEY (model, src_item, src_key, dst_kind, dst_item, dst_key)) WITHOUT ROWID"),
     "CREATE INDEX IF NOT EXISTS edge_dst ON edge(model, dst_kind, dst_item, dst_key)",
@@ -289,6 +292,7 @@ class PersistentStore(Store):
         self._log: _Log | None = None
         self.con: sqlite3.Connection | None = None
         self.keep_log = True
+        self._label_counts: dict[tuple[str, int], dict[str, int]] = {}   # (model, definition version) -> labels per dimension
 
     def _enter_wal(self) -> None:
         """Switch the file to WAL. SQLite does not wait for a lock for this one, so another process doing its first open at the
@@ -589,7 +593,7 @@ class PersistentStore(Store):
         latest = max(latest, len(said))
         c.executemany("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [(name, i, said[i - 1] if i <= len(said) else "", at) for i in range(1, latest + 1)])
         # the current value of each cell is its latest version
-        made = c.execute("INSERT INTO cell SELECT model, item, ckey, coords, value, commit_id FROM version v WHERE model = ? AND commit_id = "
+        made = c.execute("INSERT INTO cell(model, item, ckey, coords, value, commit_id) SELECT model, item, ckey, coords, value, commit_id FROM version v WHERE model = ? AND commit_id = "
                          "(SELECT max(commit_id) FROM version w WHERE w.model = v.model AND w.item = v.item AND w.ckey = v.ckey)", [name]).rowcount
         c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [made, name])
         d = self._definition_in_txn(name)
@@ -697,7 +701,9 @@ class PersistentStore(Store):
                 c.executemany(f"INSERT OR REPLACE INTO version VALUES (?, ?, ?, ?, {_COORDS_IN}, ?, ?)", versions)
                 versions.clear()
             if current:
-                c.executemany(f"INSERT OR REPLACE INTO cell VALUES (?, ?, ?, {_COORDS_IN}, ?, ?)", current)
+                c.executemany(f"INSERT INTO cell(model, item, ckey, coords, value, commit_id) VALUES (?, ?, ?, {_COORDS_IN}, ?, ?) "
+                              "ON CONFLICT(model, item, ckey) DO UPDATE SET coords = excluded.coords, value = excluded.value, "
+                              "commit_id = excluded.commit_id", current)
                 current.clear()
 
         for row in rows:
@@ -733,7 +739,7 @@ class PersistentStore(Store):
             for table in ("cell", "calc"):
                 name = _index_name(table, dim)
                 if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", [name]).fetchone() is None:
-                    c.execute(f"CREATE INDEX {name} ON {table}(model, item, json_extract(coords, '{_path(dim)}'), ckey)")
+                    c.execute(f"CREATE INDEX {name} ON {table}(model, item, json_extract(coords, '{_path(dim)}'))")
         c.execute("PRAGMA analysis_limit = 2000")
         c.execute("ANALYZE")
 
@@ -819,7 +825,9 @@ class PersistentStore(Store):
         c = self.con
         if isinstance(w, calc.CellWrites):
             c.executemany(
-                f"INSERT OR REPLACE INTO calc VALUES (?, ?, ?, {_COORDS_IN}, ?, ?, ?, ?)",
+                f"INSERT INTO calc(model, item, ckey, coords, state, value, err, commit_id) VALUES (?, ?, ?, {_COORDS_IN}, ?, ?, ?, ?) "
+                "ON CONFLICT(model, item, ckey) DO UPDATE SET coords = excluded.coords, state = excluded.state, value = excluded.value, "
+                "err = excluded.err, commit_id = excluded.commit_id",
                 [(name, r["item"], r["ckey"], fastjson.dumps(dict(zip(d.dims[r["item"]], fastjson.loads(r["ckey"]), strict=True))),
                   r["state"], _json(r["value"]), r["err"], r["commit_id"]) for r in w.rows])
             if w.drop_edges_to:
@@ -924,9 +932,11 @@ class PersistentStore(Store):
         with self._read() as cur:
             self._current(cur, name)
             flt, fargs = "", {}
-            for i, (dim, labels) in enumerate((where or {}).items()):
+            wanted_where = {dim: [str(x) for x in labels] for dim, labels in (where or {}).items()}
+            for i, (dim, labels) in enumerate(wanted_where.items()):
                 flt += f" AND json_extract(coords, '{_path(dim)}') IN (SELECT value FROM json_each(:w{i}))"
-                fargs[f"w{i}"] = fastjson.dumps([str(x) for x in labels])
+                fargs[f"w{i}"] = fastjson.dumps(labels)
+            hint_cell, hint_calc = self._index_hints(cur, name, wanted_where)
             rows: list[Any] = []
             # One statement per item, with the item a single bound value: that is what lets the planner seek the dimension's
             # index (an item list as a subquery makes it scan the item), and a page is a key range of each item in turn.
@@ -944,10 +954,10 @@ class PersistentStore(Store):
                 # The entered cells and the calculated ones are two statements, merged here: one statement over both with an outer
                 # ORDER BY makes the planner read the item in key order instead of seeking the dimension's index.
                 entered = cur.execute(
-                    "SELECT item, ckey, json(coords), value, value IS NULL, NULL FROM cell "
+                    f"SELECT item, ckey, json(coords), value, value IS NULL, NULL FROM cell{hint_cell} "
                     f"WHERE model = :m AND item = :i AND NOT {_FORMULA}{flt}{page}{order}", args).fetchall()
                 calculated = cur.execute(
-                    "SELECT item, ckey, json(coords), value, state = 'nil', CASE WHEN state = 'error' THEN err END FROM calc c "
+                    f"SELECT item, ckey, json(coords), value, state = 'nil', CASE WHEN state = 'error' THEN err END FROM calc c{hint_calc} "
                     "WHERE model = :m AND item = :i AND state NOT IN ('missing', 'entered')"
                     " AND NOT EXISTS (SELECT 1 FROM cell e WHERE e.model = c.model AND e.item = c.item AND e.ckey = c.ckey "
                     f"AND NOT coalesce(json_type(e.value), '') = 'object'){flt}{page}{order}", args).fetchall()
@@ -955,6 +965,32 @@ class PersistentStore(Store):
                 rows += merged if left is None else merged[:left]
         return [{"item": item, "coords": fastjson.loads(c), "v": fastjson.loads(v) if v is not None else None,
                  **({"nil": True} if nil else {}), **({"err": err} if err is not None else {})} for item, _k, c, v, nil, err in rows]
+
+    def _index_hints(self, cur: Any, name: str, where: Mapping[str, list[str]]) -> tuple[str, str]:
+        """`INDEXED BY` clauses for the cell and the calculated-cell tables, naming the index of the most selective filter.
+
+        With one filter the planner seeks the dimension's index, but with two or more it falls back to reading the whole item (it
+        cannot size an `IN` over a subquery): 243 ms instead of 7 ms at 4M cells. So the store chooses: the dimension whose labels
+        keep the smallest share of its labels, if that is a small share and the dimension has an index."""
+        if not where:
+            return "", ""
+        version = cur.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()[0]
+        sizes = self._label_counts.get((name, version))
+        if sizes is None:
+            sizes = self._label_counts[(name, version)] = dict(cur.execute(
+                "SELECT name, json_array_length(def, '$.coords') FROM dimension WHERE model = ?", [name]).fetchall())
+        best: tuple[float, str] | None = None
+        for dim, labels in where.items():
+            n = sizes.get(dim)
+            if n and _DIM_OK.match(dim):
+                share = len(set(labels)) / n
+                if share <= HINT_SHARE and (best is None or share < best[0]):
+                    best = (share, dim)
+        if best is None:
+            return "", ""
+        names = [_index_name("cell", best[1]), _index_name("calc", best[1])]
+        have = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)", names)}
+        return (f" INDEXED BY {names[0]}" if names[0] in have else "", f" INDEXED BY {names[1]}" if names[1] in have else "")
 
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
