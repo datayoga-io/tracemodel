@@ -98,11 +98,13 @@ def _commit_row(r: tuple) -> CommitRow:
 class Defn:
     """A model's definition as of one head: dimensions, items and checks by name, in the order they were added."""
 
-    def __init__(self, dimensions: dict[str, dict], items: dict[str, dict], checks: dict[str, dict]):
+    def __init__(self, dimensions: dict[str, dict], items: dict[str, dict], checks: dict[str, dict], partial: bool = False):
         self.dimensions, self.items, self.checks = dimensions, items, checks
+        self.partial = partial   # only the named items, and the dimension names with no labels: enough to filter and decode
         self._model: tm.Model | None = None
 
     def to_dict(self) -> dict[str, Any]:
+        assert not self.partial, "a partial definition is not the whole model"
         return {"format": tm.model.FORMAT, "dimensions": list(self.dimensions.values()),
                 "items": list(self.items.values()), "checks": list(self.checks.values())}
 
@@ -547,6 +549,31 @@ class Query:
             head.defn = self._run(go)
         return head.defn
 
+    def _items_definition(self, as_of: str | None, names: Sequence[str]) -> Defn | None:
+        """The definition of just `names` (and the names of the dimensions), as of a head. A read of a few items parses
+        a few definitions: the whole model's is thousands of rows of JSON, and costs that on every cold open. None when
+        there is nothing to read. Raises UnknownItem for a name the head has no item of."""
+        head = self._head(as_of)
+        if head is None:
+            return None
+        if head.defn is not None:   # the whole definition is already worked out for this head
+            return head.defn
+        wanted = list(dict.fromkeys(names))
+
+        def go(con: Any) -> Defn:
+            latest = (f"SELECT kind, name, definition, removed, row_number() OVER (PARTITION BY kind, name "
+                      f"ORDER BY d.ord DESC, d.n DESC) AS rn FROM definition d WHERE {head.within('d.ord')}")
+            items = con.execute(
+                f"SELECT name, definition FROM ({latest} AND kind = 'item' AND name IN (SELECT unnest(?::VARCHAR[]))) "
+                "WHERE rn = 1 AND NOT removed", [wanted]).fetchall()
+            dims = con.execute(f"SELECT name FROM ({latest} AND kind = 'dimension') WHERE rn = 1 AND NOT removed").fetchall()
+            return Defn({n: {} for (n,) in dims}, {n: json.loads(d) for n, d in items}, {}, partial=True)
+        got = self._run(go)
+        for n in wanted:
+            if n not in got.items:
+                raise errors.UnknownItem(f"no item {n!r}")
+        return got
+
     # == the filter on labels ==
     @staticmethod
     def _filter(defn: Defn, items: Sequence[str], where: Mapping[str, Iterable[str]] | None, alias: str
@@ -559,21 +586,24 @@ class Query:
                 raise UnknownDimension(f"no dimension {d!r}; declared: {', '.join(defn.dimensions) or 'none'}")
         terms: list[str] = []
         params: list[Any] = []
+        groups: dict[tuple, list[str]] = {}   # items narrowed by the same dimensions at the same places share one term
         for item in items:
             dims = defn.item(item)["dims"]
-            term, p = [f"{alias}.item = ?"], [item]
             combos = [list(dict.fromkeys(where[d])) for d in dims] if dims and all(d in where for d in dims) else None
             if combos is not None and math.prod(map(len, combos)) <= _PINNED:
                 # every dimension named, a few cells: ask for their keys, which a segment's statistics can skip to
                 keys = [ckey(c) for c in itertools.product(*combos)]
-                term.append(f"{alias}.key IN ({', '.join('?' * len(keys))})" if keys else "false")
-                terms.append("(" + " AND ".join(term) + ")")
-                params += [*p, *keys]
+                key_term = f"{alias}.key IN ({', '.join('?' * len(keys))})" if keys else "false"
+                terms.append(f"({alias}.item = ? AND {key_term})")
+                params += [item, *keys]
                 continue
-            for d, labels in where.items():
-                if d in dims:
-                    term.append(f"list_contains(?::VARCHAR[], json_extract_string({alias}.key, ?))")
-                    p += [labels, f"$[{dims.index(d)}]"]
+            groups.setdefault(tuple((d, dims.index(d)) for d in where if d in dims), []).append(item)
+        for narrowed, names in groups.items():
+            # one membership test for the whole group: a term per item is an OR of thousands that every row is tried against
+            term, p = [f"list_contains(?::VARCHAR[], {alias}.item)"], [names]
+            for d, at in narrowed:
+                term.append(f"list_contains(?::VARCHAR[], json_extract_string({alias}.key, ?))")
+                p += [where[d], f"$[{at}]"]
             terms.append("(" + " AND ".join(term) + ")")
             params += p
         return ("(" + " OR ".join(terms) + ")" if terms else "false"), params
@@ -607,7 +637,7 @@ class Query:
         head = self._head(as_of)
         if head is None:
             return []
-        defn = self.definition(as_of)
+        defn = self._items_definition(as_of, wanted)
         flt, fp = self._filter(defn, wanted, where, "t")
         if not wanted:
             return []
@@ -638,7 +668,7 @@ class Query:
         out: dict[str, Any] = {"item": item, "how": how, "by": by, "groups": [], "errors": 0}
         if head is None:
             return out | {"behind": self.behind}
-        defn = self.definition(as_of)
+        defn = self._items_definition(as_of, [item])
         spec = defn.item(item)
         for d in by:
             if d not in spec["dims"]:
