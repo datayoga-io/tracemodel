@@ -893,3 +893,20 @@ def test_a_page_across_items_continues_where_it_stopped(store, tmp_path):
         seen += [(c["item"], c["coords"]["t"]) for c in page]
         after = store.cursor(page[-1])
     assert seen == sorted(seen) and len(seen) == 9 and len(set(seen)) == 9
+
+
+def test_the_cell_count_of_models_follows_writes_without_counting_the_table(store, tmp_path):
+    store.import_model("m", *parts(build(), tmp_path))
+    assert store.models()[0]["cells"] == 6
+    row = lambda t, v: {"line_item": "sales", "coords": {"t": t}, "value": v}
+    store.append("m", [row("Q1", 1), row("Q1", 2)])      # an existing cell, twice
+    assert store.models()[0]["cells"] == 6
+    store.append("m", [{"line_item": "cost", "coords": {"t": "Q1"}, "value": None}])   # nil is a cell too
+    assert store.models()[0]["cells"] == 6
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2", "Q3", "Q4"])
+    m.add_item("sales", ("t",))
+    store.import_model("n", m.to_dict(), [{"line_item": "sales", "coords": {"t": "Q4"}, "value": 1}])
+    store.append("n", [{"line_item": "sales", "coords": {"t": "Q4"}, "value": 2}, {"line_item": "sales", "coords": {"t": "Q2"}, "value": 3}])
+    assert {x["name"]: x["cells"] for x in store.models()} == {"m": 6, "n": 2}
+    assert sql(store, "SELECT count(*) FROM cell WHERE model = 'n'") == [(2,)]

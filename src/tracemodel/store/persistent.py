@@ -78,7 +78,7 @@ _FORMULA = "coalesce(json_type(value), '') = 'object'"   # a cell formula (as st
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID",
-    "CREATE TABLE IF NOT EXISTS model(name TEXT PRIMARY KEY, title TEXT, position INT, calc_commit INT, def_version INT) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS model(name TEXT PRIMARY KEY, title TEXT, position INT, calc_commit INT, def_version INT, cell_count INT NOT NULL DEFAULT 0) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS dimension(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS item(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS check_def(model TEXT, position INT, id TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
@@ -524,7 +524,7 @@ class PersistentStore(Store):
         self._defs.pop(name, None)
         position = kept[0][0] if kept else c.execute("SELECT coalesce(max(position), 0) + 1 FROM model").fetchone()[0]
         version = (kept[0][1] or 0) + 1 if kept else 1
-        c.execute("INSERT INTO model VALUES (?, ?, ?, NULL, ?)", [name, title, position, version])
+        c.execute("INSERT INTO model VALUES (?, ?, ?, NULL, ?, 0)", [name, title, position, version])
         for table, key, parts in (("dimension", "name", definition["dimensions"]), ("item", "name", definition["items"]),
                                   ("check_def", "id", definition["checks"])):
             c.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", [(name, i, p[key], json.dumps(p, ensure_ascii=False)) for i, p in enumerate(parts)])
@@ -534,8 +534,9 @@ class PersistentStore(Store):
         latest = max(latest, len(said))
         c.executemany("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [(name, i, said[i - 1] if i <= len(said) else "", at) for i in range(1, latest + 1)])
         # the current value of each cell is its latest version
-        c.execute("INSERT INTO cell SELECT model, item, ckey, coords, value, commit_id FROM version v WHERE model = ? AND commit_id = "
-                  "(SELECT max(commit_id) FROM version w WHERE w.model = v.model AND w.item = v.item AND w.ckey = v.ckey)", [name])
+        made = c.execute("INSERT INTO cell SELECT model, item, ckey, coords, value, commit_id FROM version v WHERE model = ? AND commit_id = "
+                         "(SELECT max(commit_id) FROM version w WHERE w.model = v.model AND w.item = v.item AND w.ckey = v.ckey)", [name]).rowcount
+        c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [made, name])
         d = self._definition_in_txn(name)
         self._load_calculated(name, d, latest)
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [latest, name])
@@ -593,8 +594,10 @@ class PersistentStore(Store):
         for chunk in chunks:
             keys = list(chunk)
             # a cell that holds a formula of its own, before this chunk or now: its edges are rewritten
-            state.note(keys, self._formula_cells(name, keys) | {k for k, row in chunk.items() if "formula" in row})
+            known, had_formula = self._known(name, keys)
+            state.note(keys, had_formula | {k for k, row in chunk.items() if "formula" in row})
             self._cells(name, d.dims, chunk.values(), commit=commit)
+            c.execute("UPDATE model SET cell_count = cell_count + ? WHERE name = ?", [len(chunk) - known, name])   # the cells that are new
             n += len(chunk)
         for w in calc.recalculate(state, commit):
             self._apply(name, d, w)   # stored before the next chunk, which reads it
@@ -742,15 +745,17 @@ class PersistentStore(Store):
                 _, run_results, _, run_reads = calc.compute(reader, d, set(), runs[i:i + CHUNK], lambda k: False)
                 self._apply(name, d, calc.run_writes(reader, commit, run_results, run_reads, fresh=True))
 
-    def _formula_cells(self, name: str, keys: list[Key]) -> set[Key]:
-        """Which of these cells hold a formula of their own now (before the write)."""
-        out: set[Key] = set()
+    def _known(self, name: str, keys: list[Key]) -> tuple[int, set[Key]]:
+        """Of these cells: how many already have a value, and which of those hold a formula of their own (before the write)."""
+        known, formulas = 0, set()
         for item, ks in _by_item(keys).items():
-            for (kk,) in self.con.execute(
-                    f"SELECT ckey FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?)) AND {_FORMULA}",
+            for kk, own in self.con.execute(
+                    f"SELECT ckey, {_FORMULA} FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
                     [name, item, json.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out.add((item, tuple(json.loads(kk))))
-        return out
+                known += 1
+                if own:
+                    formulas.add((item, tuple(json.loads(kk))))
+        return known, formulas
 
     def _apply(self, name: str, d: calc.Definition, w: calc.CellWrites | calc.RunWrites) -> None:
         """Store what the calculation returned for a chunk."""
@@ -776,7 +781,7 @@ class PersistentStore(Store):
             rows = cur.execute(
                 "SELECT m.name, m.title, "
                 "(SELECT count(*) FROM dimension d WHERE d.model = m.name), (SELECT count(*) FROM item i WHERE i.model = m.name), "
-                "(SELECT count(*) FROM check_def c WHERE c.model = m.name), (SELECT count(*) FROM cell c WHERE c.model = m.name) "
+                "(SELECT count(*) FROM check_def c WHERE c.model = m.name), m.cell_count "
                 "FROM model m ORDER BY m.position, m.name").fetchall()
         return [{"name": n, "title": t, "dimensions": d, "items": i, "checks": c, "cells": v} for n, t, d, i, c, v in rows]
 
