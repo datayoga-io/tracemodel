@@ -47,12 +47,29 @@ cells of that page only, so opening a table of thousands of items costs what one
 
 One server shows one model at a time, and the picker changes it for every page open on that server.
 
+## The Query tab
+
+The Query tab is a generic place to ask for any cells, in any model, without a table or a layout made for them. Drag a **measure**
+(an item) into Measures, **dimensions** into Rows and Columns to pivot them, and into Filters to keep only some of their labels (a
+filter opens a searchable list of the labels, which can be thousands). The answer appears as you build it, with how many cells were
+read and how long it took. The `+` beside a chip places it without dragging; **Combine cells by** says what to do when several cells
+land in one place (sum, count, min, max, average).
+
+- A dimension that is not one of a measure's own is blank for it, and a filter on a dimension a measure lacks does not apply to that
+  measure. Text is counted but not summed. A query stops after 200,000 cells, 5,000 rows or 200 columns and says so.
+- **Save as view** keeps the query under a name. It is listed under Views in the Model tab (tagged *query*) and in the Query tab, and
+  opens there. A repo keeps them in its `studio.json` (`queries`), a SQLite store in `<store>.studio.json`, beside it and per model.
+  They are the studio's own: the model is never written, so a read-only store can have them too.
+- The API is `POST /api/query` with `{measures, rows, columns, where, how}`. Over a store the filters and the cap go straight to
+  `read_cells`, so a filter is a seek and a measure costs the cells that match.
+
 ## What's here
 
 | Path | What it is |
 | --- | --- |
 | `src/studio/sample.py` | The sample model, built in a repo as a short history of commits by three authors: the dimensions, items with their formulas, the checks, and the values with their sources. The studio's title and saved views for it (the tables come from the model). |
 | `src/studio/service.py` | What the grid asks of a model, as plain data. Everything goes through the library's public API, except one read of a calculated cell's exact reads (`Model._deps`), noted in the code. |
+| `src/studio/query.py` | The Query tab's engine (a checked query, the pivot, the cap) and where saved queries are kept. |
 | `src/studio/storestudio.py` | The same, for a model kept in a store: the definition from the store, every number a query on it. |
 | `src/studio/app.py` | The FastAPI app: the API below, and the page. |
 | `src/studio/static/` | The page: `index.html`, `app.css`, and `app.js` (the grid), `vcs.js` (branches, changes, history, compare), `formula-editor.js` (Monaco) and `ux.js`. No build step, no framework. The grid is [Tabulator](https://tabulator.info) 6.4.0 (MIT), kept in `static/vendor/` so the page works offline. |

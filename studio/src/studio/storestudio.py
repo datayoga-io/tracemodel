@@ -19,6 +19,7 @@ import tracemodel as tm
 from tracemodel import ops as tm_ops
 from tracemodel.store import Store
 
+from . import query as qry
 from . import service
 from .service import MAIN, Studio
 
@@ -42,9 +43,11 @@ def _plain(c: dict[str, Any]) -> dict[str, Any]:
 class StoreStudio(Studio):
     """A studio on one model of a store."""
 
-    def __init__(self, store: Store, name: str, author: str = "you", title: str | None = None):
+    def __init__(self, store: Store, name: str, author: str = "you", title: str | None = None, settings: qry.Settings | None = None):
         super().__init__(definition_repo(store.definition(name), author, name), title or name, [])
         self.store, self.name = store, name
+        if settings is not None:
+            self.keep_queries_in(settings)
         self.read_only = True
         self.model_name = name
 
@@ -69,6 +72,10 @@ class StoreStudio(Studio):
             dims = shape[c["item"]][0]
             out[c["item"]]["|".join(str(c["coords"][d]) for d in dims)] = _plain(c)
         return {"cells": out, "pending": [], "changes": 0, "head": head}
+
+    def scan(self, item: str, where: dict[str, list[str]], limit: int) -> Iterable[tuple[dict[str, str], Any]]:
+        """Only the cells asked for, from the store: the filters are a seek, and no more than `limit` are read."""
+        return qry.cells_of((c["coords"], c["v"]) for c in self.store.read_cells(self.name, [item], where=where, limit=limit))
 
     def cell(self, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what's behind it: its source and history, or its formula and what it read."""

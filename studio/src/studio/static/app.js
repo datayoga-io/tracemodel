@@ -542,7 +542,7 @@ document.addEventListener('input', function (e) {
   renderItems();
 });
 function renderItems() {
-  [['model', 'Model', 'The data: items on dimensions'], ['view', 'Views', 'Saved layouts over model items']].forEach(function (k) {
+  [['model', 'Model', 'The data: items on dimensions'], ['view', 'Views', 'Saved layouts and queries']].forEach(function (k) {
     var html = '<div class="sec">' + k[1] + '</div><div class="sechint">' + k[2] + '</div>';
     SECTIONS.filter(function (sec) { return sec.kind === k[0] && (!sideQ || (sec.title + ' ' + sec.items.join(' ') + ' ' + (sec.rows || []).join(' ')).toLowerCase().indexOf(sideQ) >= 0); }).forEach(function (sec) {
       var id = viewIdOf(sec), dims = (sec.levels ? sec.rows : ITEMS[sec.items[0]].dims).join(' · ') + (sec.levels ? ' · and above' : '');
@@ -554,7 +554,11 @@ function renderItems() {
         '<span class="nm" title="' + esc(sec.title) + '">' + esc(sec.title) + (bad ? '<span class="dot-bad" title="a check fails"></span>' : '') + '</span>' +
         '<span class="ds">' + esc(ds) + '</span></button>';
     });
-    if (sideQ && html.indexOf('data-item=') < 0) html = '';   // a section with no match is left out
+    if (k[0] === 'view') (DEF.queries || []).filter(function (v) { return !sideQ || (v.title + ' ' + v.query.measures.join(' ') + ' ' + v.query.rows.join(' ')).toLowerCase().indexOf(sideQ) >= 0; }).forEach(function (v) {
+      html += '<button class="item" type="button" data-query="' + esc(v.id) + '"><span class="nm" title="' + esc(v.title) + '">' + esc(v.title) + '<span class="kind">query</span></span>' +
+        '<span class="ds">' + v.query.measures.length + (v.query.measures.length === 1 ? ' measure' : ' measures') + (v.query.rows.length ? ' by ' + esc(v.query.rows.join(', ')) : '') + '</span></button>';
+    });
+    if (sideQ && html.indexOf('data-item=') < 0 && html.indexOf('data-query=') < 0) html = '';   // a section with no match is left out
     document.getElementById('items-' + k[0]).innerHTML = html;
   });
 }
@@ -1319,6 +1323,7 @@ document.addEventListener('click', function (e) {
   var b = t.closest('button');
   if (b) {
     var ds = b.dataset;
+    if (ds.query) { setTab('query'); queryLoad(ds.query); return; }   // a saved query opens in the Query tab
     if (ds.item) { current = ds.item; menu = null; sel = null; render(); return; }
     if (ds.layout) { layoutOpen = !layoutOpen; menu = null; layoutNotice = ''; render(); return; }
     if (ds.wmenu) { menu = menu === ds.wmenu ? null : ds.wmenu; pickOpen = null; render(); return; }
@@ -1482,7 +1487,7 @@ function boot() {
     var tab = restoreFromHash();
     HASH_READY = true;
     render();
-    if (tab === 'history' || tab === 'compare') setTab(tab);
+    if (tab === 'history' || tab === 'compare' || tab === 'query') setTab(tab);
     else if (window.vcsRefresh) vcsRefresh();
   }).catch(function (e) {
     document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load the model: ' + esc(e.message) + '</td></tr></tbody>';

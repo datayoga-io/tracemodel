@@ -36,10 +36,13 @@ function setTab(name) {
     if (b.dataset.tab === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
   });
   document.getElementById('model-tab').hidden = name !== 'model';
+  var qt = document.getElementById('query-tab');
+  if (qt) qt.hidden = name !== 'query';
   if (name !== 'model') selCell = null;
   var v = document.getElementById('vcs');
-  v.hidden = name === 'model';
-  if (name !== 'model') { sel = null; v.innerHTML = '<p class="hint">Loading…</p>'; vcsRefresh(); }
+  v.hidden = name === 'model' || name === 'query';
+  if (name === 'query') { sel = null; if (window.queryOpen) queryOpen(); }
+  else if (name !== 'model') { sel = null; v.innerHTML = '<p class="hint">Loading…</p>'; vcsRefresh(); }
   else if (typeof render === 'function') { sel = null; bumpGrid(); render(); }
 }
 

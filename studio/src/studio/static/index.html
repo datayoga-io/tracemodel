@@ -23,11 +23,13 @@
   <div class="banner" id="branch-banner" hidden></div>
   <nav class="tabs" id="tabs" aria-label="Sections">
     <button type="button" data-tab="model" aria-current="page">Model</button>
+    <button type="button" data-tab="query">Query</button>
     <button type="button" data-tab="history">History</button>
     <button type="button" data-tab="compare">Compare</button>
   </nav>
   <div class="notice" id="toast" role="alert" aria-live="polite" hidden></div>
   <div id="vcs" hidden></div>
+  <div id="query-tab" class="query-tab" hidden></div>
   <div id="model-tab" class="model-tab">
   <details class="about" id="about"><summary>About this example</summary>
   <p class="lede">When do we pay each line of each contract, and how much? Projects, engagements and payment lines are separate. An engagement points at its project and its contract, and a line points at its engagement. A pointer is an item like any other: it shows as a column, and the calculations follow it to find a line's project.</p>
@@ -88,6 +90,7 @@
 <script src="/static/formula-editor.js"></script>
 <script src="/static/vcs.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/query.js"></script>
 <script src="/static/ux.js"></script>
 <script src="/static/models.js"></script>
 </body>

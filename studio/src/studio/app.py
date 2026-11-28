@@ -3,6 +3,8 @@
     GET  /api/model      the definition: dimensions, items, checks and the views the grid offers
     GET  /api/cells      every cell's value, and which have changes not yet committed
     POST /api/cells/items  the same for the items named ({items: [...]}): what the page asks for the table it shows
+    POST /api/query      a pivot of measures over dimensions, with filters: {measures, rows, columns, where, how}
+    GET  /api/queries    the saved queries (the page lists them as views), POST /api/queries keeps one, DELETE /api/queries/x drops it
     GET  /api/cell       one cell with its source and history, or its formula and what it read
     GET  /api/checks     each check with the cells its failing runs read
     PUT  /api/value      change a cell (an uncommitted change)
@@ -41,6 +43,7 @@ from pydantic import BaseModel
 import tracemodel as tm
 
 from . import sample
+from .query import Settings
 from .service import Studio
 from .storestudio import StoreStudio
 
@@ -84,6 +87,20 @@ class ModelIn(BaseModel):
     name: str
 
 
+class QueryIn(BaseModel):
+    measures: list[str] = []
+    rows: list[str] = []
+    columns: list[str] = []
+    where: dict[str, list[str]] = {}
+    how: str = "sum"
+
+
+class SavedQueryIn(BaseModel):
+    title: str
+    query: QueryIn
+    id: str | None = None   # the saved view to replace; a new one when left out
+
+
 class MemberIn(BaseModel):
     dim: str
     code: str
@@ -118,7 +135,9 @@ def open_store_studio(store: Any, name: str, author: str = "you") -> Studio:
     """The studio over model `name` of a store (a `tracemodel.store.Store`): the model is not loaded, only its definition; a page of
     cells, a cell's detail and the failing checks are queries on the store. It is read-only, so the studio refuses every change."""
     title = next((m["title"] for m in store.models() if m["name"] == name), name)
-    return StoreStudio(store, name, author, title)
+    path = getattr(store, "path", None)   # saved queries sit beside the store, in a file of the studio's own
+    settings = Settings(Path(path).with_name(Path(path).name + ".studio.json"), name) if path else None
+    return StoreStudio(store, name, author, title, settings)
 
 
 class Open:
@@ -150,7 +169,9 @@ def open_studio(path: str | Path, author: str = "you") -> Studio:
     views = data.get("views", []) if isinstance(data, dict) else None
     if not isinstance(views, list) or not all(isinstance(v, dict) and {"id", "title", "items"} <= v.keys() for v in views):
         raise ValueError(f"{settings} should be {{\"title\": ..., \"views\": [{{\"id\", \"title\", \"items\", \"preset\"}}, ...]}}")
-    return Studio(repo, data.get("title") or path.resolve().name, views)
+    studio = Studio(repo, data.get("title") or path.resolve().name, views)
+    studio.keep_queries_in(Settings(settings))
+    return studio
 
 
 def create_app(studio: Studio | None = None, store: Any = None, author: str = "you") -> FastAPI:
@@ -164,7 +185,7 @@ def create_app(studio: Studio | None = None, store: Any = None, author: str = "y
     async def read_only_models(request: Request, call_next: Any) -> Response:
         """A model opened from a store takes no change: a write is refused before it reaches the model."""
         if (studio.read_only and request.method not in ("GET", "HEAD", "OPTIONS")
-                and not request.url.path.startswith(("/api/models", "/api/cells/items"))):   # these two only read
+                and not request.url.path.startswith(("/api/models", "/api/cells/items", "/api/query", "/api/queries"))):   # these only read, or keep the studio's own views
             return JSONResponse({"detail": READ_ONLY}, status_code=405)
         return await call_next(request)
 
@@ -209,6 +230,23 @@ def create_app(studio: Studio | None = None, store: Any = None, author: str = "y
     @app.post("/api/cells/items")
     def cells_of(body: ItemsIn) -> dict[str, Any]:
         return studio.cells(body.items)
+
+    @app.post("/api/query")
+    def run_query(body: QueryIn) -> dict[str, Any]:
+        return studio.run_query(body.model_dump())
+
+    @app.get("/api/queries")
+    def queries() -> list[dict[str, Any]]:
+        return studio.queries
+
+    @app.post("/api/queries")
+    def save_query(body: SavedQueryIn) -> dict[str, Any]:
+        return studio.save_query(body.title, body.query.model_dump(), body.id)
+
+    @app.delete("/api/queries/{query_id}")
+    def delete_query(query_id: str) -> dict[str, bool]:
+        studio.delete_query(query_id)
+        return {"ok": True}
 
     @app.get("/api/cell")
     def cell(item: str, coords: str = Query(description="JSON object: dimension to label")) -> dict[str, Any]:

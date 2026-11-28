@@ -15,6 +15,8 @@ from typing import Any
 
 import tracemodel as tm
 
+from . import query as qry
+
 MAIN = "main"
 DENSE_LIMIT = 1_000   # an item with more combinations of labels than this sends only the cells that exist
 BRANCH_NAME = re.compile(r"\S+")   # any text without whitespace, so feat/x and v2.1 work
@@ -28,6 +30,8 @@ class Studio:
         self.repo, self.title, self.views = repo, title, views
         self.read_only = False   # True for a model opened from a store: the grid shows it and changes nothing
         self.lock = threading.RLock()
+        self.settings: qry.Settings | None = None   # where the saved queries are kept; none: they last until the studio stops
+        self.queries: list[dict[str, Any]] = []
 
     # == what the model is ==
     def definition(self) -> dict[str, Any]:
@@ -44,7 +48,54 @@ class Studio:
                 "checks": [{"id": c.id, "description": c.description or ""} for c in m.checks.values()],
                 "tables": tables_of(m),
                 "views": self.views,
+                "queries": self.queries,
             }
+
+    # == the Query tab: ask for any measures over any dimensions, and keep the ones worth keeping ==
+    def keep_queries_in(self, settings: qry.Settings) -> None:
+        """Load the saved queries from `settings`, and keep every change there."""
+        self.settings = settings
+        self.queries = settings.load()
+
+    def scan(self, item: str, where: dict[str, list[str]], limit: int) -> Iterable[tuple[dict[str, str], Any]]:
+        """The cells of `item` that have a value, as (coords, value), those whose dimensions have one of the labels in `where`. A model
+        in memory is read a table at a time; a store overrides this to ask for only these cells, at most `limit`."""
+        with self.lock:
+            dims = list(self.repo.model.items[item].dims)
+        got = self.cells([item])["cells"].get(item, {})
+        for key, c in got.items():
+            if c.get("v") is None:
+                continue
+            coords = dict(zip(dims, key.split("|"), strict=False))
+            if all(coords.get(d) in labels for d, labels in where.items()):
+                yield coords, c["v"]
+
+    def run_query(self, data: Any) -> dict[str, Any]:
+        return qry.run(self, data)
+
+    def save_query(self, title: Any, data: Any, id: str | None = None) -> dict[str, Any]:
+        """Keep a query under a name (a new one, or the one `id` names), and say what was kept."""
+        with self.lock:
+            model = self.repo.model
+            spec = qry.Spec(data, model.items, model.dimensions)
+            kept = {"id": id or qry.new_id(), "title": qry.clean_title(title), "query": spec.to_data()}
+            rest = [x for x in self.queries if x["id"] != kept["id"]]
+            if id and len(rest) == len(self.queries):
+                raise tm.TraceModelError(f"no saved view {id!r}")
+            queries = [kept if x["id"] == kept["id"] else x for x in self.queries] if id else [*rest, kept]
+            if self.settings is not None:
+                self.settings.save(queries)
+            self.queries = queries
+            return kept
+
+    def delete_query(self, id: str) -> None:
+        with self.lock:
+            queries = [x for x in self.queries if x["id"] != id]
+            if len(queries) == len(self.queries):
+                raise tm.TraceModelError(f"no saved view {id!r}")
+            if self.settings is not None:
+                self.settings.save(queries)
+            self.queries = queries
 
     # == the numbers ==
     def cells(self, items: Iterable[str] | None = None) -> dict[str, Any]:
