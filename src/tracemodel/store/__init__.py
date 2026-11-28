@@ -57,6 +57,8 @@ class NotCalculated(RuntimeError):
 class Store(ABC):
     """A place that keeps models. Subclasses fill in the reads and the write; the rest is built from them."""
 
+    # A store opened read-only raises `PermissionError` from every method that writes (`import_model`, `append`).
+
     # == what a backend provides ==
     @abstractmethod
     def models(self) -> list[dict[str, Any]]:

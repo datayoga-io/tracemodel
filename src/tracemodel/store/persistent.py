@@ -3,7 +3,7 @@
 A file holds any number of models. SQLite runs in WAL mode: any number of readers (in any process) never wait for the
 writer, and a writer appends while they read, so no buffer file stands beside the data. Each model is stored as its parts:
 
-    model(name, title, position, calc_commit, def_version)
+    model(name, title, position, calc_commit, def_version, cell_count)
                                     one row per model; `calc_commit` is the commit its calculated values and failing
                                     checks are current as of
     dimension / item / check_def    the definition, one row per part (`def` is JSON text)
@@ -261,11 +261,7 @@ class PersistentStore(Store):
         self.log_path = self.path.with_name(self.path.name + ".log")
         if not write and not self.path.is_file():
             raise FileNotFoundError(f"no store file at {self.path}")
-        self._lock = _lock_for(self.path)
-        self._defs: dict[str, calc.Definition] = {}
-        self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
-        self._log: _Log | None = None
-        self.con: sqlite3.Connection | None = None
+        self._setup(index_dimensions)
         if write:
             _private(self.path)
             self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
@@ -284,6 +280,15 @@ class PersistentStore(Store):
                     raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(TABLES - tables)) or 'its format mark'})")
         except sqlite3.DatabaseError as e:
             raise ValueError(f"{self.path.name} is not a tracemodel store: {e}") from None
+
+    def _setup(self, index_dimensions: Collection[str] | None) -> None:
+        """The attributes a store has before it is opened, for `__init__` and for the store `rebuild` makes."""
+        self._lock = _lock_for(self.path)
+        self._defs: dict[str, calc.Definition] = {}
+        self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
+        self._log: _Log | None = None
+        self.con: sqlite3.Connection | None = None
+        self.keep_log = True
 
     def _enter_wal(self) -> None:
         """Switch the file to WAL. SQLite does not wait for a lock for this one, so another process doing its first open at the
@@ -428,9 +433,8 @@ class PersistentStore(Store):
             Path(str(tmp) + suffix).unlink(missing_ok=True)
         fresh = cls.__new__(cls)
         fresh.path, fresh.log_path = tmp, log_path
-        fresh._lock, fresh._defs, fresh._log = _lock_for(tmp), {}, _Log(log_path)
-        fresh._index_dimensions = None if index_dimensions is None else set(index_dimensions)
-        fresh.keep_log = True
+        fresh._setup(index_dimensions)
+        fresh._log = _Log(log_path)
         _private(tmp)
         fresh.con = sqlite3.connect(tmp, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
         c = fresh.con
@@ -573,7 +577,8 @@ class PersistentStore(Store):
         c.execute("DELETE FROM model WHERE name = ?", [name])
         self._defs.pop(name, None)
         position = kept[0][0] if kept else c.execute("SELECT coalesce(max(position), 0) + 1 FROM model").fetchone()[0]
-        version = (kept[0][1] or 0) + 1 if kept else 1
+        version = int(self._meta(c, "def_seq") or 0) + 1   # never reused, even by a model dropped and made again
+        self._set_meta(c, "def_seq", str(version))
         c.execute("INSERT INTO model VALUES (?, ?, ?, NULL, ?, 0)", [name, title, position, version])
         for table, key, parts in (("dimension", "name", definition["dimensions"]), ("item", "name", definition["items"]),
                                   ("check_def", "id", definition["checks"])):
@@ -905,7 +910,8 @@ class PersistentStore(Store):
         calculated as nil, `err` for a formula that could not be worked out), in the order of (item, ckey).
 
         `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a cell with no such
-        dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
+        dimension is left out; a dimension whose name holds a quote, a backslash or a control character cannot be filtered on: ValueError).
+        `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
         page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
         wanted = sorted(set(items))
         start: tuple[str, str] | None = None

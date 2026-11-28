@@ -28,6 +28,7 @@ theme:
 exclude_docs: |
   plans/
   superpowers/
+  decisions/
 
 markdown_extensions:
   - admonition
