@@ -1,0 +1,369 @@
+"""Recalculating the cells a change reaches, for any backend that can answer a few questions about its state.
+
+A backend gives a `StateReader`: the entered values, the calculated values, the stored dependency edges and the
+definition of the cells being worked on. `recalculate` and `compute` ask it, calculate with a `Model`, and return the
+rows to store (`CellWrites`, `RunWrites`); they run no SQL and write nothing themselves.
+
+Every formula, whether its text comes from a log, a definition row or a convert input, is parsed and run by `Model`
+through the guarded compiler in `tracemodel.formula`, with its step limits. This module has no other way to run one: a
+formula the guard refuses, or that fails when run, is that cell's error.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Collection, Iterable, Iterator
+from dataclasses import dataclass, field
+from datetime import date, datetime
+from typing import Any, Protocol
+
+import tracemodel as tm
+
+from .. import dates, errors
+from ..values import NIL
+
+Key = tuple[str, tuple[str, ...]]   # (item, labels in the item's dim order)
+Run = tuple[str, dict[str, str]]    # (check id, the run's coordinates)
+
+CHUNK = 20_000   # cells calculated together: what bounds a batch's memory
+_FORMULAS = 5000   # parsed cell formulas kept per definition
+
+
+def ckey(labels: Iterable[str]) -> str:
+    """A cell's labels as the text stored in `ckey`."""
+    return json.dumps([str(x) for x in labels], separators=(",", ":"), ensure_ascii=False)
+
+
+@dataclass
+class Definition:
+    """A model's definition with no values: what calculating a cell needs besides the values it reads."""
+
+    model: tm.Model
+    dims: dict[str, list[str]]
+    version: int = 0
+    formulas: dict[str, Any] = field(default_factory=dict)   # cell formulas parsed once, by their stored text
+
+
+class StateReader(Protocol):
+    """What the calculation asks of a backend. Every method answers only for the keys it is given."""
+
+    def definition(self) -> Definition:
+        """The model's definition (the `Model` is seeded and reset by the calculation)."""
+
+    def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
+        """The latest entered value of each key that has one: `tm.NIL` for nil, a dict for a cell formula
+        (`{"formula": ...}`), else the stored value as JSON gives it. A missing cell is absent."""
+
+    def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
+        """The latest calculated state of each key that has one: (state, value), where `state` is value, nil, error,
+        missing or entered, and `value` is the error text for an error, else the stored value as JSON gives it."""
+
+    def dependents(self, changed: Collection[Key]) -> tuple[set[Key], list[Run]]:
+        """What the stored dependency edges say is reached from `changed`: every cell that reads one of them,
+        directly or down the chain (the `changed` cells included), and the check runs that read any of those."""
+
+    def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
+        """The latest result of each check run, by (check id, run key): (passed, why, cells as JSON text)."""
+
+
+@dataclass
+class CellWrites:
+    """Calculated-value rows to add and the dependency edges to change, for a set of cells."""
+
+    rows: list[dict[str, Any]]    # item, ckey, state, value, err, commit_id
+    edges: list[dict[str, Any]]   # src_item, src_key, dst_kind, dst_item, dst_key
+    drop_edges_to: set[Key]       # cells whose stored edges are replaced by `edges`
+
+
+@dataclass
+class RunWrites:
+    """Check-result rows to add, and the edges from the cells each run reads (for a batch)."""
+
+    rows: list[dict[str, Any]]    # check_id, run_key, passed, why, cells, commit_id
+    edges: list[dict[str, Any]]
+
+
+def recalculate(reader: StateReader, commit: int, changed: list[Key], own_formula: set[Key]) -> Iterator[CellWrites | RunWrites]:
+    """Recalculate what a write of the `changed` cells reaches, and the check runs that read any of it, in chunks.
+
+    `own_formula` are the changed cells that had a formula of their own or have one now: only their edges change.
+    Yields what to store for each chunk. The caller stores it before asking for the next, because the next chunk
+    reads the calculated values this one produced."""
+    d = reader.definition()
+    dirty, runs = reader.dependents(changed)
+    remaining = set(dirty)
+    todo = sorted(dirty)
+    for i in range(0, len(todo), CHUNK):
+        chunk = {k for k in todo[i:i + CHUNK] if k in remaining}
+        if not chunk:
+            continue
+        cell_results, _, reads, _ = compute(reader, d, chunk, [], lambda k: k in remaining)
+        remaining.difference_update(cell_results)
+        refuse_loops(cell_results, own_formula)
+        # a cell whose own formula was written or replaced gets its edges rewritten; the others keep theirs
+        yield cell_writes(reader, commit, cell_results, reads, fresh=False, formula_changed=own_formula & set(cell_results))
+    for i in range(0, len(runs), CHUNK):
+        _, run_results, _, run_reads = compute(reader, d, set(), runs[i:i + CHUNK], lambda k: k in remaining)
+        yield run_writes(reader, commit, run_results, run_reads, fresh=False)
+
+
+def compute(reader: StateReader, d: Definition, cells: set[Key], runs: list[Run], unsettled: Callable[[Key], bool]):
+    """Calculate `cells` and the check `runs`, each from the values it reads, asked of the reader.
+
+    What a cell reads comes from its formula's source, so it is known without values. An input is an entered
+    value (asked for), or a formula cell: if it is `unsettled` (not yet calculated this write) or errored it is
+    calculated too, else its stored value is asked for. Returns (results by cell, results by run, reads by cell,
+    reads by run); a cell result is (state, value or message), a run result is None when it passed, else
+    (why, cells)."""
+    model = d.model
+    model.seed(replace=True)
+    kinds: dict[Key, tuple] = {}
+    targets: set[Key] = set()
+    reads: dict[Key, list[Key]] = {}
+    seeded_calc: set[Key] = set()
+    pending_targets = set(cells)
+    run_reads: dict[tuple[str, str], list[Key]] = {}
+    pending_inputs: set[Key] = set()
+    for cid, at in runs:
+        rr = model.check_reads(cid, at)
+        run_reads[(cid, json.dumps(list(at.items())))] = rr
+        pending_inputs |= set(rr)
+    while pending_targets or pending_inputs:
+        unknown = (pending_targets | pending_inputs) - kinds.keys()
+        _classify(reader, d, unknown, kinds)
+        new_targets: set[Key] = set()
+        for k in pending_targets:
+            if kinds[k][0] in ("formula", "item") and k not in targets:
+                new_targets.add(k)
+        need_calc: set[Key] = set()
+        for k in pending_inputs:
+            if kinds[k][0] in ("formula", "item") and k not in targets and k not in seeded_calc:
+                if unsettled(k):
+                    new_targets.add(k)
+                else:
+                    need_calc.add(k)
+        for k, state, value in _calc_rows(reader, d, need_calc):
+            if state == "error":
+                new_targets.add(k)
+            else:
+                model.seed(calculated=[(k[0], dict(zip(model.items[k[0]].dims, k[1])), value)])
+                seeded_calc.add(k)
+        targets |= new_targets
+        pending_targets, pending_inputs = set(), set()
+        for k in new_targets:
+            r = model.cell_reads(k[0], **dict(zip(model.items[k[0]].dims, k[1])))
+            reads[k] = r
+            pending_inputs |= {x for x in r if x not in kinds}
+    cell_results: dict[Key, tuple[str, Any]] = {}
+    for k in cells | targets:
+        coords = dict(zip(model.items[k[0]].dims, k[1]))
+        if kinds[k][0] == "refused":   # the guard refused the cell's formula: that is the cell's error
+            cell_results[k] = ("error", kinds[k][1])
+            continue
+        if k not in targets:   # a changed cell that is entered: it has no calculated value
+            cell_results[k] = ("entered", None)
+            continue
+        try:
+            v = model.get(k[0], **coords)
+            cell_results[k] = ("nil", None) if v is tm.NIL else ("value", _plain(v))
+        except errors.MissingValue:
+            cell_results[k] = ("missing", None)
+        except Exception as e:   # noqa: BLE001 - a formula can fail any way Python can; that is the cell's error
+            cell_results[k] = ("error", f"{type(e).__name__}: {e}")
+    _carry_refusals(kinds, reads, cell_results)
+    run_results: dict[tuple[str, str], tuple[str, list[dict[str, Any]]] | None] = {}
+    for cid, at in runs:
+        r = model.run_check(cid, at)
+        if r.passed:
+            run_results[(cid, json.dumps(list(at.items())))] = None
+        else:
+            direct = [x for x in r.cells if all(r.at.get(dd) == v for dd, v in x.coords.items())]
+            shown = r.missing or direct or r.cells[:1]
+            run_results[(cid, json.dumps(list(at.items())))] = (_why(r), [{"item": x.item, "coords": x.coords} for x in shown])
+    return cell_results, run_results, reads, run_reads
+
+
+def _carry_refusals(kinds: dict[Key, tuple], reads: dict[Key, list[Key]], results: dict[Key, tuple[str, Any]]) -> None:
+    """A cell that reads a cell whose formula was refused cannot be calculated: it is an error too, never a
+    missing value."""
+    refused = {k: kinds[k][1] for k in kinds if kinds[k][0] == "refused"}
+    changed = bool(refused)
+    while changed:
+        changed = False
+        for k, rs in reads.items():
+            if results.get(k, ("",))[0] == "error" or k not in results:
+                continue
+            for r in rs:
+                if r in refused:
+                    msg = f"DefinitionError: reads {r[0]} {list(r[1])}, whose formula was refused: {refused[r]}"
+                    results[k] = ("error", msg)
+                    refused[k] = msg
+                    changed = True
+                    break
+
+
+def _classify(reader: StateReader, d: Definition, keys: set[Key], kinds: dict[Key, tuple]) -> None:
+    """What each cell is: ("entered", value), ("formula", the cell's own formula), ("item",) when the item's
+    formula calculates it, ("refused", why) when its own formula is one the guard refuses, or ("none",). Entered
+    values and cell formulas are put in the model."""
+    model = d.model
+    stored = reader.entered(keys)
+    for k in keys:
+        item = k[0]
+        dtype = model.items[item].dtype
+        coords = dict(zip(model.items[item].dims, k[1]))
+        if k not in stored:
+            kinds[k] = ("item",) if model.items[item].formula is not None else ("none",)
+            continue
+        raw = stored[k]
+        if isinstance(raw, dict):
+            text = json.dumps(raw, sort_keys=True)
+            f = d.formulas.get(text)
+            if f is None:
+                try:
+                    f = tm.model._value_from_data(raw)   # parsed and compiled by the guarded compiler
+                except errors.TraceModelError as e:
+                    kinds[k] = ("refused", f"{type(e).__name__}: {e}")
+                    continue
+                if len(d.formulas) > _FORMULAS:
+                    d.formulas.clear()
+                d.formulas[text] = f
+            kinds[k] = ("formula", f)
+            model.seed(entered=[(item, coords, f)])
+        else:
+            v = NIL if raw is NIL else _decode(dtype, raw, f"{item}{coords}")
+            kinds[k] = ("entered", v)
+            model.seed(entered=[(item, coords, v)])
+
+
+def _calc_rows(reader: StateReader, d: Definition, keys: set[Key]) -> list[tuple[Key, str, Any]]:
+    """The stored calculated value of each cell: (key, state, value ready to seed). No row is a missing cell."""
+    model = d.model
+    stored = reader.calculated(keys)
+    out = []
+    for k in keys:
+        row = stored.get(k)
+        if row is None or row[0] in ("missing", "entered"):
+            out.append((k, "missing", None))
+        elif row[0] == "error":
+            out.append((k, "error", None))
+        elif row[0] == "nil":
+            out.append((k, "nil", NIL))
+        else:
+            out.append((k, "value", _decode(model.items[k[0]].dtype, row[1], k[0])))
+    return out
+
+
+def cell_writes(reader: StateReader, commit: int, results: dict[Key, tuple[str, Any]], reads: dict[Key, list[Key]],
+                fresh: bool, formula_changed: Iterable[Key]) -> CellWrites:
+    """The calculated values that changed, and the dependency edges of the cells with a formula of their own that
+    changed; a batch writes every edge, a change only those, because the others do not change."""
+    prior = {} if fresh else reader.calculated(list(results))
+    rows = []
+    for k, (state, value) in results.items():
+        before = prior.get(k)
+        if state in ("missing", "entered"):
+            if before is None or before[0] in ("missing", "entered"):
+                continue   # no calculated value, and none was kept
+        elif before is not None and before[0] == state and before[1] == value:
+            continue
+        rows.append({"item": k[0], "ckey": ckey(k[1]), "state": state, "value": value if state == "value" else None,
+                     "err": value if state == "error" else None, "commit_id": commit})
+    formula_changed = set(formula_changed)
+    written = [k for k in results if fresh or k in formula_changed]
+    edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "cell", "dst_item": k[0], "dst_key": ckey(k[1])}
+             for k in written for s in reads.get(k, ())]
+    return CellWrites(rows, edges, set() if fresh else formula_changed)
+
+
+def run_writes(reader: StateReader, commit: int, results: dict[tuple[str, str], Any], reads: dict[tuple[str, str], list[Key]],
+               fresh: bool) -> RunWrites:
+    """The check results that changed, and (for a batch) the edges from the cells each run reads."""
+    prior = {} if fresh else reader.check_runs(list(results))
+    rows = []
+    for (cid, rk), failure in results.items():
+        before = prior.get((cid, rk))
+        if failure is None:
+            if before is not None and not before[0]:
+                rows.append({"check_id": cid, "run_key": rk, "passed": True, "why": None, "cells": None, "commit_id": commit})
+        else:
+            why, cells = failure
+            text = json.dumps(cells)
+            if before is None or before[0] or before[1] != why or before[2] != text:
+                rows.append({"check_id": cid, "run_key": rk, "passed": False, "why": why, "cells": text, "commit_id": commit})
+    edges = []
+    if fresh:
+        edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "check", "dst_item": cid, "dst_key": rk}
+                 for (cid, rk), rr in reads.items() for s in rr]
+    return RunWrites(rows, edges)
+
+
+def refuse_loops(results: dict[Key, tuple[str, Any]], formula_cells: set[Key]) -> None:
+    """A cell formula that reads itself through other cells is a mistake in what was written: refuse the write, as
+    `set_value` refuses it in a model."""
+    for k in formula_cells:
+        state = results.get(k)
+        if state is not None and state[0] == "error" and "circular formula" in str(state[1]):
+            raise errors.DefinitionError(str(state[1]).split(": ", 1)[-1])
+
+
+def _plain(v: Any) -> Any:
+    return v.isoformat() if isinstance(v, (date, datetime)) else v
+
+
+def _decode(dtype: type, v: Any, where: str) -> Any:
+    """A stored value as the model holds it: a date or datetime item's text becomes a date again."""
+    if v is not None and dtype in dates.TEMPORAL:
+        return dates.coerce(dtype, v, where)
+    return v
+
+
+def _why(r: Any) -> str:
+    """Why a failing check run fails, in a sentence."""
+    if r.error:
+        return r.error
+    if r.missing:
+        return "; ".join(f"{c.item} {', '.join(f'{d}={v}' for d, v in c.coords.items())} has no value" for c in r.missing)
+    if r.lhs is not None and r.rhs is not None:
+        return f"{r.lhs:g} against {r.rhs:g}" if isinstance(r.lhs, (int, float)) else f"{r.lhs} against {r.rhs}"
+    return "the rule does not hold"
+
+
+def formula_text(f: Any) -> str | None:
+    if isinstance(f, dict):
+        return f.get("python") or f.get("source")
+    return f
+
+
+def item_order(model: tm.Model) -> list[str]:
+    """Items with the ones a formula reads first, as far as the formulas say; any order is correct, this keeps a
+    batch from calculating items out of turn."""
+    deps: dict[str, set[str]] = {}
+    for name, item in model.items.items():
+        reads: set[str] = set()
+        if item.formula is not None:
+            try:
+                template = model._template(item.formula, item)
+            except errors.TraceModelError:
+                template = None
+            reads = {c.item.name for c in template.cells} if template is not None else set()
+        deps[name] = reads - {name}
+    order: list[str] = []
+    seen: set[str] = set()
+    for root in model.items:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(sorted(deps[root])))]
+        while stack:
+            node, it = stack[-1]
+            for nxt in it:
+                if nxt in deps and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append((nxt, iter(sorted(deps[nxt]))))
+                    break
+            else:
+                order.append(node)
+                stack.pop()
+    return order
+

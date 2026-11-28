@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file, behind a `Store` interface that other engines can fill in (`Store.capabilities` says what an engine answers; `tests/test_store_contract.py` is the suite it must pass). A write recalculates only the cells it reaches, so reading never calculates; `read_cells` takes `where`, `after` and `limit`, so a page of a large model is a seek. Each write is also appended to a log beside the file (`keep_log`, on by default), from which the file can be rebuilt. Nothing needs installing.
+
 ## 0.3.0 — 2026-11-23
 
 - **Yes/no items:** `add_item(..., dtype=bool)` (or `"bool"`) holds `True` or `False`. `set_value` rejects anything

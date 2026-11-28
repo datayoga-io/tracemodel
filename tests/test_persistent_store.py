@@ -1,0 +1,815 @@
+"""The SQLite store: models kept in a file, written like Excel, read back as repos, with a log that can rebuild the file."""
+
+import json
+import sqlite3
+import threading
+from datetime import date
+
+import pytest
+
+import tracemodel as tm
+from tracemodel.store import NotCalculated, Store, UnknownModel
+from tracemodel.store.persistent import LogProblem, PersistentStore
+
+
+def build():
+    """A small model with a formula and a check, made up for these tests."""
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2", "Q3"])
+    m.add_item("sales", ("t",), description="Sales")
+    m.add_item("cost", ("t",))
+    m.add_item("margin", ("t",), formula=lambda x: x["sales"] - x["cost"])
+    m.add_check("margin_positive", lambda x: x["margin"] > 0, coords={"t": "Q1"}, description="margin stays above zero")
+    for t, sales, cost in (("Q1", 100, 60), ("Q2", 120, 70), ("Q3", 90, 95)):
+        m.set_value("sales", {"t": t}, sales, {"document": "Report", "page": 3})
+        m.set_value("cost", {"t": t}, cost, {"document": "Report"})
+    return m
+
+
+def parts(model, tmp_path, name="m"):
+    """A model as the two files `tm` writes: its definition, and one row per value."""
+    model.to_jsonl(tmp_path / f"{name}.jsonl")
+    rows = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+    return model.to_dict(), rows
+
+
+def values_of(model, tmp_path):
+    model.to_jsonl(tmp_path / "v.jsonl")
+    return {(r["line_item"], r["coords"]["t"]): r["value"] for r in (json.loads(x) for x in (tmp_path / "v.jsonl").read_text().splitlines())}
+
+
+def sort_rows(rows):
+    return sorted(rows, key=lambda r: json.dumps([r["line_item"], r["coords"]]))
+
+
+@pytest.fixture
+def store(tmp_path):
+    with PersistentStore(tmp_path / "models.sqlite", write=True) as s:
+        yield s
+
+
+def sql(store, text, *args):
+    """A query on the file, from outside the store."""
+    con = sqlite3.connect(store.path)
+    try:
+        return con.execute(text, args).fetchall()
+    finally:
+        con.close()
+
+
+# == a model goes in and comes out as the same model ==
+def test_a_model_comes_back_the_same(store, tmp_path):
+    original = build()
+    definition, rows = parts(original, tmp_path)
+    assert store.import_model("built", definition, rows) == len(rows)
+    back = store.repo("built").model
+    assert back.to_dict() == definition
+    back.to_jsonl(tmp_path / "back.jsonl")
+    again = [json.loads(line) for line in (tmp_path / "back.jsonl").read_text().splitlines()]
+    assert sort_rows(again) == sort_rows(rows)
+
+
+def test_calculated_cells_follow_through_the_store(store, tmp_path):
+    original = build()
+    store.import_model("built", *parts(original, tmp_path))
+    back = store.repo("built").model
+    assert back.get("margin", t="Q2") == original.get("margin", t="Q2") == 50
+    assert [f.check.id for f in back.check().failures] == [f.check.id for f in original.check().failures]
+
+
+def test_nil_missing_and_every_kind_of_value(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B", "C", "D"])
+    for name, dtype in (("n", float), ("count", int), ("s", str), ("d", "date")):
+        m.add_item(name, ("t",), dtype=dtype)
+    src = {"document": "Doc"}
+    m.set_value("n", {"t": "A"}, 1.5, src)
+    m.set_value("n", {"t": "B"}, tm.NIL, src)
+    m.set_value("count", {"t": "A"}, 4_000_000_000_000, src)
+    m.set_value("s", {"t": "A"}, "text", src)
+    m.set_value("d", {"t": "A"}, date(2026, 1, 31), src)
+    store.import_model("kinds", *parts(m, tmp_path))
+    back = store.repo("kinds").model
+    got = values_of(back, tmp_path)
+    assert got[("n", "A")] == 1.5 and got[("n", "B")] is None and ("n", "C") not in got
+    assert back.get("count", t="A") == 4_000_000_000_000 and back.get("s", t="A") == "text"
+    assert back.get("d", t="A") == date(2026, 1, 31)
+
+
+def test_a_missing_cell_is_not_a_nil_cell(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, tm.NIL, {"document": "Doc"})
+    store.import_model("m", *parts(m, tmp_path))
+    assert values_of(store.repo("m").model, tmp_path) == {("n", "A"): None}
+    assert store.read_cells("m", ["n"]) == [{"item": "n", "coords": {"t": "A"}, "v": None, "nil": True}]
+
+
+# == the file ==
+def test_a_later_commit_wins_and_the_earlier_value_stays(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, 1, {"document": "Doc"})
+    store.import_model("m", *parts(m, tmp_path))
+    store.append("m", [{"line_item": "n", "coords": {"t": "A"}, "value": 2, "source": {"document": "Doc"}}])
+    assert store.repo("m").model.get("n", t="A") == 2
+    assert sql(store, "SELECT count(*) FROM version")[0][0] == 2     # nothing was overwritten
+    assert sql(store, "SELECT count(*) FROM cell")[0][0] == 1        # and the current value is one row
+
+
+def test_models_are_listed_and_reimporting_replaces(store, tmp_path):
+    store.import_model("first", *parts(build(), tmp_path, "a"), title="First model")
+    small = tm.Model()
+    small.add_dimension("t", ["A"])
+    small.add_item("n", ("t",))
+    small.set_value("n", {"t": "A"}, 1, {"document": "Doc"})
+    store.import_model("second", *parts(small, tmp_path, "b"))
+    listed = store.models()
+    assert [m["name"] for m in listed] == ["first", "second"] and listed[0]["title"] == "First model"
+    assert listed[1] == {"name": "second", "title": "second", "dimensions": 1, "items": 1, "checks": 0, "cells": 1}
+    store.import_model("first", *parts(small, tmp_path, "c"))
+    assert [(m["name"], m["cells"]) for m in store.models()] == [("first", 1), ("second", 1)]
+    assert sql(store, "SELECT count(*) FROM dimension WHERE model = 'first'")[0][0] == 1
+
+
+def test_a_model_that_is_not_there(store):
+    with pytest.raises(UnknownModel):
+        store.repo("nope")
+
+
+def test_a_folder_of_a_run_is_imported_under_its_name(store, tmp_path):
+    run = tmp_path / "run42"
+    run.mkdir()
+    definition, rows = parts(build(), tmp_path)
+    (run / "model.json").write_text(json.dumps(definition))
+    (run / "values.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert store.import_run(run) == "run42"
+    assert store.models()[0]["cells"] == len(rows)
+
+
+def test_a_file_opened_to_read_cannot_be_changed(store, tmp_path):
+    path = store.path
+    store.import_model("m", *parts(build(), tmp_path))
+    store.close()
+    reader = PersistentStore(path)
+    with pytest.raises(PermissionError):
+        reader.append("m", [])
+    with pytest.raises(PermissionError):
+        reader.import_model("x", build().to_dict(), [])
+    with pytest.raises(sqlite3.OperationalError), reader._read() as con:
+        con.execute("DELETE FROM cell")
+    assert reader.models()[0]["name"] == "m" and reader.keep_log
+
+
+def test_other_files_are_refused(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        PersistentStore(tmp_path / "missing.sqlite")
+    other = tmp_path / "other.sqlite"
+    c = sqlite3.connect(other)
+    c.execute("CREATE TABLE x(a INT)")
+    c.commit()
+    c.close()
+    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+        PersistentStore(other)
+    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+        PersistentStore(other, write=True)
+    text = tmp_path / "text.sqlite"
+    text.write_text("not a database at all" * 50)
+    with pytest.raises(ValueError, match="not a tracemodel SQLite file"):
+        PersistentStore(text)
+
+
+def test_a_definition_in_another_format_is_refused(store):
+    with pytest.raises(ValueError, match="not a tracemodel definition"):
+        store.import_model("m", {"format": "other", "dimensions": [], "items": [], "checks": []}, [])
+
+
+# == commits ==
+def test_each_commit_is_kept_and_a_restated_cell_has_history(store, tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["A", "B"])
+    m.add_item("n", ("t",))
+    m.set_value("n", {"t": "A"}, 1, {"document": "r1"})
+    m.set_value("n", {"t": "B"}, 5, {"document": "r1"})
+    definition, rows = parts(m, tmp_path)
+    for r in rows:
+        r["commit"] = 1
+    rows.append({"line_item": "n", "coords": {"t": "A"}, "value": 2, "source": {"document": "r2"}, "commit": 2})
+    store.import_model("m", definition, rows, commits=["Report 1", "Report 2"])
+    assert store.commits("m") == [(1, "Report 1"), (2, "Report 2")]
+    repo = store.repo("m")
+    assert [c.message for c in repo.log()] == ["Report 2", "Report 1"]
+    assert repo.model.get("n", t="A") == 2 and repo.model.get("n", t="B") == 5
+    assert sorted(v.value["value"] for v in repo.history("n", t="A")) == [1, 2]
+    assert len(store.cells("m")) == 2 and len(store.cells("m", commit=1)) == 2 and len(store.cells("m", commit=2)) == 1
+    assert {c["source"]["document"] for c in store.cells("m")} == {"r1", "r2"}      # the current row carries its latest source
+
+
+def test_the_sqlite_store_is_a_store(store):
+    assert isinstance(store, Store)
+
+
+# == asking without loading the model ==
+def small_model():
+    """sales and cost by quarter, margin calculated, and a check that margin stays above zero in Q2 (it does not)."""
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("sales", ("t",))
+    m.add_item("cost", ("t",))
+    m.add_item("margin", ("t",), formula='lambda x: x["sales"] - x["cost"]')
+    m.add_check("margin_positive", 'lambda x: x["margin"] > 0', coords={"t": "Q2"})
+    for name, (a, x, b, y) in {"sales": ("Q1", 10, "Q2", 3), "cost": ("Q1", 4, "Q2", 9)}.items():
+        m.set_value(name, {"t": a}, x, {"document": "Report"})
+        m.set_value(name, {"t": b}, y, {"document": "Report"})
+    return m
+
+
+def test_calculated_values_are_kept_and_read_without_the_model(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}
+    assert got == {("sales", "Q1"): 10, ("sales", "Q2"): 3, ("margin", "Q1"): 6, ("margin", "Q2"): -6}
+    assert all(c["item"] == "cost" for c in store.read_cells("m", ["cost"]))
+    assert store.read_cells("m", []) == []
+
+
+def test_a_cell_says_what_is_behind_it(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    calc = store.read_cell("m", "margin", {"t": "Q1"})
+    assert calc["kind"] == "calc" and calc["v"] == 6 and calc["formula"] == "lambda x: x['sales'] - x['cost']"
+    assert sorted((r["item"], r["v"]) for r in calc["reads"]) == [("cost", 4), ("sales", 10)]
+    entered = store.read_cell("m", "sales", {"t": "Q2"})
+    assert entered["kind"] == "entered" and entered["v"] == 3 and entered["formula"] is None
+    assert entered["source"] == {"document": "Report"} and [h["value"] for h in entered["history"]] == [3]
+    with pytest.raises(UnknownModel):
+        store.read_cell("m", "nope", {})
+    with pytest.raises(ValueError, match="takes coords"):
+        store.read_cell("m", "sales", {"x": "Q1"})
+
+
+def test_failing_checks_are_kept(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "margin_positive" and failure["at"] == {"t": "Q2"} and failure["why"] == "-6 against 0"
+
+
+def test_reimporting_replaces_what_was_worked_out(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    fixed = small_model()
+    fixed.set_value("sales", {"t": "Q2"}, 30, {"document": "Report"})
+    store.import_model("m", *parts(fixed, tmp_path, "again"))
+    assert store.check_failures("m") == []
+    assert {c["coords"]["t"]: c["v"] for c in store.read_cells("m", ["margin"])} == {"Q1": 6, "Q2": 21}
+
+
+# == a write works out what it touches, so a read only reads ==
+def row(item, t, value):
+    return {"line_item": item, "coords": {"t": t}, "value": value, "source": {"document": "Update"}}
+
+
+def test_a_write_recalculates_what_it_touches_and_a_read_finds_it(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    assert store.append("m", [row("cost", "Q2", 1)], "Q2 cost corrected") == 2
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["margin"])}
+    assert got == {("margin", "Q1"): 6, ("margin", "Q2"): 2}
+    assert store.check_failures("m") == []
+    assert store.commits("m")[-1] == (2, "Q2 cost corrected")
+
+
+def test_a_write_works_out_only_the_cells_it_touches(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("cost", "Q2", 1)])
+    new = sql(store, "SELECT item, ckey FROM calc WHERE model = 'm' AND commit_id = 2")
+    assert [(i, json.loads(c)) for i, c in new] == [("margin", ["Q2"])]
+
+
+def test_a_new_failure_is_kept(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("sales", "Q2", 0)])
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "margin_positive" and failure["at"] == {"t": "Q2"}
+
+
+def test_what_a_write_stored_is_what_the_model_works_out(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("sales", "Q1", 50), row("cost", "Q2", 2)])
+    model = store.repo("m").model
+    got = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "cost", "margin"])}
+    assert got == {(i, t): model.get(i, t=t) for i in ("sales", "cost", "margin") for t in ("Q1", "Q2")}
+
+
+def test_a_calculated_cell_shows_its_new_inputs(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    store.append("m", [row("cost", "Q1", 1)])
+    d = store.read_cell("m", "margin", {"t": "Q1"})
+    assert d["v"] == 9 and {(r["item"], r["v"]) for r in d["reads"]} == {("sales", 10), ("cost", 1)}
+
+
+def test_a_read_of_a_model_not_current_is_refused(store, tmp_path):
+    store.import_model("m", *parts(small_model(), tmp_path))
+    sql_con = sqlite3.connect(store.path)
+    sql_con.execute("UPDATE model SET calc_commit = 0 WHERE name = 'm'")
+    sql_con.commit()
+    sql_con.close()
+    with pytest.raises(NotCalculated):
+        store.read_cells("m", ["margin"])
+
+
+# == the write path ==
+def chain_model():
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: 10 / x["a"]')   # missing when a is 0
+    m.add_item("c", ("t",), formula='lambda x: x["b"] + 1')
+    m.add_item("d", ("t",), formula='lambda x: x["a"] * 2')
+    return m.to_dict()
+
+
+def r(item, t, value, **extra):
+    return {"line_item": item, "coords": {"t": t}, "value": value, "source": {"d": "w"}, **extra}
+
+
+def got(store, *items):
+    return {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", items or ["a", "b", "c", "d"])}
+
+
+@pytest.fixture
+def loaded(store):
+    store.import_model("m", chain_model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
+    return store
+
+
+def test_a_cell_that_becomes_missing_leaves_no_stale_value_and_its_dependents_follow(loaded):
+    assert got(loaded)[("c", "Q1")] == 6
+    loaded.append("m", [r("a", "Q1", 0)])
+    now = got(loaded)
+    assert ("b", "Q1") not in now and ("c", "Q1") not in now
+    assert now[("d", "Q1")] == 0 and now[("b", "Q2")] == 2
+    loaded.append("m", [r("a", "Q1", 5)])
+    assert got(loaded)[("c", "Q1")] == 3
+
+
+def test_an_appended_cell_formula_is_calculated_and_its_dependents_follow(loaded):
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {"d": "w"}}])
+    now = got(loaded)
+    assert now[("b", "Q1")] == 100 and now[("c", "Q1")] == 101
+    loaded.append("m", [r("a", "Q1", 1)])
+    assert got(loaded)[("b", "Q1")] == 100
+
+
+def test_a_cell_formula_replaced_by_a_value_stops_being_calculated(loaded):
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {}}])
+    loaded.append("m", [r("b", "Q1", 7)])
+    cells = [c for c in loaded.read_cells("m", ["b"]) if c["coords"] == {"t": "Q1"}]
+    assert [c["v"] for c in cells] == [7]
+    loaded.append("m", [r("a", "Q1", 1)])
+    assert got(loaded)[("b", "Q1")] == 7 and got(loaded)[("c", "Q1")] == 8
+
+
+def test_an_entered_value_over_a_formula_is_listed_once(loaded):
+    loaded.append("m", [r("d", "Q1", 99)])
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [99]
+    loaded.append("m", [r("a", "Q1", 4)])
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [99]
+
+
+def test_two_rows_for_one_cell_in_a_write_take_the_last(loaded):
+    loaded.append("m", [r("a", "Q1", 4), r("a", "Q1", 9)])
+    assert got(loaded)[("a", "Q1")] == 9 and got(loaded)[("d", "Q1")] == 18
+
+
+def test_a_bad_row_leaves_the_file_and_the_log_as_they_were(loaded):
+    before, size = got(loaded), loaded.log_path.stat().st_size
+    with pytest.raises(tm.errors.TraceModelError):
+        loaded.append("m", [r("a", "Q1", 3), r("a", "Q9", 1)])
+    assert got(loaded) == before and loaded.commits("m") == [(1, "")] and loaded.log_path.stat().st_size == size
+
+
+def test_a_write_to_an_unknown_model_is_refused(store):
+    with pytest.raises(UnknownModel):
+        store.append("nope", [r("a", "Q1", 1)])
+
+
+def test_names_with_dots_and_quotes_are_just_names(store):
+    m = tm.Model()
+    m.add_dimension("a.b", ["it's", "x y"])
+    m.add_item("n", ("a.b",))
+    m.add_item("twice", ("a.b",), formula='lambda x: x["n"] * 2')
+    store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {"a.b": "it's"}, "value": 3, "source": {}}])
+    store.append("m", [{"line_item": "n", "coords": {"a.b": "x y"}, "value": 4, "source": {}}])
+    cell = store.read_cell("m", "twice", {"a.b": "x y"})
+    assert cell["v"] == 8 and cell["reads"][0]["v"] == 4
+    assert store.read_cell("m", "n", {"a.b": "it's"})["history"][0]["value"] == 3
+    assert [c["v"] for c in store.read_cells("m", ["n"], where={"a.b": ["it's"]})] == [3]
+
+
+def test_a_dimension_name_with_a_quote_cannot_be_asked_about(store):
+    m = tm.Model()
+    m.add_dimension('a"b', ["x"])
+    m.add_item("n", ('a"b',))
+    store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {'a"b': "x"}, "value": 3, "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["n"])] == [3]
+    with pytest.raises(ValueError, match="cannot be used in a query"):
+        store.read_cells("m", ["n"], where={'a"b': ["x"]})
+
+
+def test_a_date_item_calculates_from_its_stored_text(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("start", ("t",), dtype=date)
+    m.add_item("end", ("t",), dtype=date, formula='lambda x: x["start"] + timedelta(days=30)')
+    store.import_model("m", m.to_dict(), [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-01-01", "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["end"])] == ["2026-01-31"]
+    store.append("m", [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-03-01", "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["end"])] == ["2026-03-31"]
+
+
+def test_two_stores_on_one_file_never_share_a_commit_number(tmp_path):
+    path = tmp_path / "shared.sqlite"
+    with PersistentStore(path, write=True) as one:
+        one.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        two = PersistentStore(path, write=True)
+        numbers, errors = [], []
+
+        def write(s, v):
+            try:
+                numbers.append(s.append("m", [r("a", "Q1", v)]))
+            except Exception as e:   # noqa: BLE001
+                errors.append(e)
+
+        threads = [threading.Thread(target=write, args=(s, v)) for s, v in ((one, 3), (two, 4), (one, 5), (two, 6))]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        assert not errors and sorted(numbers) == [2, 3, 4, 5]
+        two.close()
+        assert len(sql(one, "SELECT 1 FROM commit_info")) == 5   # the import's commit and four writes
+    assert PersistentStore.rebuild(path).commits("m")[-1][0] == 5      # and the log replays to the same
+
+
+def test_a_failed_load_keeps_the_model_it_would_have_replaced(store):
+    store.import_model("m", chain_model(), [r("a", "Q1", 2)])
+    size = store.log_path.stat().st_size
+    with pytest.raises(ValueError):
+        store.import_model("m", chain_model(), [{"line_item": "a", "coords": {"nope": "Q1"}, "value": 1, "source": {}}])
+    assert got(store)[("a", "Q1")] == 2 and store.log_path.stat().st_size == size
+
+
+def test_a_write_does_not_load_the_model(loaded, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("a write replayed the model")
+    monkeypatch.setattr(PersistentStore, "repo", boom)
+    monkeypatch.setattr(PersistentStore, "cells", boom)
+    loaded.append("m", [r("a", "Q1", 3)])
+    assert got(loaded)[("c", "Q1")] == 10 / 3 + 1
+
+
+def test_a_check_goes_from_passing_to_failing_and_back(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: x["a"] * 2')
+    m.add_check("small", 'lambda x: x["b"] < 10', coords={"t": "Q1"})
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
+    assert store.check_failures("m") == []
+    store.append("m", [r("a", "Q1", 9)])
+    (failure,) = store.check_failures("m")
+    assert failure["check_id"] == "small" and failure["at"] == {"t": "Q1"} and "18" in failure["why"]
+    store.append("m", [r("a", "Q1", 2)])
+    assert store.check_failures("m") == []
+
+
+def test_an_item_over_the_size_cap_is_refused_rather_than_left_untracked(store, monkeypatch):
+    from tracemodel.store import persistent
+    monkeypatch.setattr(persistent, "MAX_CALC_CELLS", 1)
+    with pytest.raises(ValueError, match="over the limit"):
+        store.import_model("m", chain_model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
+    assert store.models() == []
+
+
+def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path, monkeypatch):
+    """The cells a one-cell write classifies and the calculated rows it adds do not grow with the model."""
+    seen, edge_deletes = [], []
+    from tracemodel.store import calc
+    original, apply = calc._classify, PersistentStore._apply
+
+    def count(reader, d, keys, kinds):
+        seen.append(len(keys))
+        return original(reader, d, keys, kinds)
+
+    def watch(self, name, d, w):
+        if isinstance(w, calc.CellWrites):
+            edge_deletes.append(len(w.drop_edges_to))
+        return apply(self, name, d, w)
+
+    monkeypatch.setattr(calc, "_classify", count)
+    monkeypatch.setattr(PersistentStore, "_apply", watch)
+    sizes = {}
+    for companies in (4, 40):
+        m = tm.Model()
+        m.add_dimension("t", ["Q1", "Q2", "Q3"])
+        m.add_dimension("s", [f"c{i}" for i in range(companies)])
+        m.add_item("a", ("t", "s"))
+        m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
+        m.add_item("c", ("t", "s"), formula='lambda x: x["b"].lag("t") + 1')
+        rows = [{"line_item": "a", "coords": {"t": t, "s": f"c{i}"}, "value": 1, "source": {}} for t in ("Q1", "Q2", "Q3") for i in range(companies)]
+        with PersistentStore(tmp_path / f"{companies}.sqlite", write=True) as s:
+            s.import_model("m", m.to_dict(), rows)
+            seen.clear()
+            edge_deletes.clear()
+            s.append("m", [{"line_item": "a", "coords": {"t": "Q1", "s": "c0"}, "value": 5, "source": {}}])
+            written = sql(s, "SELECT count(*) FROM calc WHERE model = 'm' AND commit_id = 2")[0][0]
+            sizes[companies] = (sum(seen), written)
+    assert sizes[4] == sizes[40]
+    assert set(edge_deletes) == {0}      # a plain value write never rewrites edges
+
+
+def test_a_second_connection_that_replaced_the_model_is_seen_by_the_first(tmp_path):
+    path = tmp_path / "v.sqlite"
+    with PersistentStore(path, write=True) as a:
+        a.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        a.append("m", [r("a", "Q1", 3)])
+        b = PersistentStore(path, write=True)
+        redefined = tm.Model()
+        redefined.add_dimension("t", ["Q1", "Q2"])
+        redefined.add_item("a", ("t",))
+        redefined.add_item("d", ("t",), formula='lambda x: x["a"] * 100')
+        b.import_model("m", redefined.to_dict(), [r("a", "Q1", 1)])
+        a.append("m", [r("a", "Q1", 3)])
+        assert [c["v"] for c in a.read_cells("m", ["d"])] == [300]
+        b.close()
+
+
+def test_more_commit_messages_than_commits_with_cells_still_reads(store):
+    store.import_model("m", chain_model(), [r("a", "Q1", 2)], commits=["one", "two", "three"])
+    assert got(store, "a") == {("a", "Q1"): 2} and store.commits("m")[-1] == (3, "three")
+    store.append("m", [r("a", "Q1", 4)])
+    assert got(store, "d")[("d", "Q1")] == 8
+
+
+def test_a_loop_through_cell_formulas_is_refused(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("p", ("t",))
+    m.add_item("q", ("t",))
+    store.import_model("m", m.to_dict(), [r("p", "Q1", 1)])
+    store.append("m", [{"line_item": "p", "coords": {"t": "Q1"}, "formula": 'lambda x: x["q"]', "source": {}}])
+    with pytest.raises(tm.errors.DefinitionError, match="circular"):
+        store.append("m", [{"line_item": "q", "coords": {"t": "Q1"}, "formula": 'lambda x: x["p"]', "source": {}}])
+    assert store.repo("m") and store.commits("m") == [(1, ""), (2, "")]
+
+
+def test_read_cell_of_a_formula_cell_with_no_value_says_calculated(loaded):
+    loaded.append("m", [r("a", "Q1", 0)])
+    cell = loaded.read_cell("m", "b", {"t": "Q1"})
+    assert cell["kind"] == "calc" and cell["v"] is None and cell["reads"][0]["item"] == "a"
+
+
+def test_any_error_in_a_formula_is_that_cells_error_not_the_writes(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: [1, 2][int(x["a"])]')
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
+    store.append("m", [r("a", "Q1", 5)])
+    (cell,) = store.read_cells("m", ["b"])
+    assert "IndexError" in cell["err"]
+
+
+def test_a_batch_writes_each_cell_once_even_when_an_input_errors(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("e", ("t",), formula='lambda x: [1][int(x["a"])]')
+    m.add_item("z", ("t",), formula='lambda x: x["e"] + 1')
+    store.import_model("m", m.to_dict(), [r("a", "Q1", 5), r("a", "Q2", 0)])
+    rows = sql(store, "SELECT item, ckey, state FROM calc WHERE model = 'm'")
+    assert len(rows) == len({(i, k) for i, k, _ in rows})                              # one current row for each cell
+    assert {(i, tuple(json.loads(k)), st) for i, k, st in rows if i == "e"} == {("e", ("Q1",), "error"), ("e", ("Q2",), "value")}
+
+
+# == reading while writing ==
+def test_readers_in_other_threads_always_see_a_whole_commit(loaded, tmp_path):
+    """A reader that opens the file itself is never made to wait, and never sees half a write: a is 1 more than d / 2 in no commit."""
+    stop, bad, reads = threading.Event(), [], []
+
+    def read():
+        reader = PersistentStore(loaded.path)
+        while not stop.is_set():
+            cells = {(c["item"], c["coords"]["t"]): c["v"] for c in reader.read_cells("m", ["a", "d"])}
+            reads.append(1)
+            if cells[("d", "Q1")] != cells[("a", "Q1")] * 2:
+                bad.append(cells)
+
+    threads = [threading.Thread(target=read) for _ in range(3)]
+    [t.start() for t in threads]
+    try:
+        for v in range(1, 60):
+            loaded.append("m", [r("a", "Q1", v)])
+    finally:
+        stop.set()
+        [t.join() for t in threads]
+    assert not bad and len(reads) > 3
+    assert got(loaded)[("d", "Q1")] == 118
+
+
+def test_reading_a_cell_while_writing_does_not_disturb_the_write(loaded):
+    stop = threading.Event()
+
+    def read():
+        while not stop.is_set():
+            loaded.read_cell("m", "c", {"t": "Q2"})
+
+    t = threading.Thread(target=read)
+    t.start()
+    try:
+        for v in range(1, 40):
+            loaded.append("m", [r("a", "Q1", v)])
+    finally:
+        stop.set()
+        t.join()
+    assert [c["v"] for c in loaded.read_cells("m", ["d"]) if c["coords"] == {"t": "Q1"}] == [78]
+
+
+# == a page, and a filter ==
+def wide_model(companies=6, columns=5):
+    m = tm.Model()
+    m.add_dimension("company", [f"co{i}" for i in range(companies)])
+    m.add_dimension("column", [f"col{i}" for i in range(columns)])
+    m.add_item("amount", ("company", "column"))
+    m.add_item("double", ("company", "column"), formula='lambda x: x["amount"] * 2')
+    m.add_item("other", ("company",))
+    rows = [{"line_item": "amount", "coords": {"company": f"co{i}", "column": f"col{j}"}, "value": i * 10 + j, "source": {"p": 1}}
+            for i in range(companies) for j in range(columns) if (i + j) % 3]
+    rows += [{"line_item": "other", "coords": {"company": f"co{i}"}, "value": i, "source": {}} for i in range(companies)]
+    return m.to_dict(), rows
+
+
+def test_a_filter_keeps_the_cells_with_those_labels_entered_and_calculated(store):
+    store.import_model("w", *wide_model())
+    every = store.read_cells("w", ["amount", "double"])
+    mine = store.read_cells("w", ["amount", "double"], where={"company": ["co1", "co4"], "column": ["col3"]})
+    assert mine and {(c["coords"]["company"], c["coords"]["column"]) for c in mine} <= {(a, "col3") for a in ("co1", "co4")}
+    assert mine == [c for c in every if c["coords"]["company"] in ("co1", "co4") and c["coords"]["column"] == "col3"]
+    assert {c["item"] for c in mine} == {"amount", "double"}
+    assert store.read_cells("w", ["other"], where={"column": ["col1"]}) == []      # an item without the dimension does not match
+
+
+def test_pages_follow_one_another_and_cover_everything_once(store):
+    store.import_model("w", *wide_model())
+    every = store.read_cells("w", ["amount", "double", "other"])
+    assert every == sorted(every, key=lambda c: (c["item"], json.dumps(list(c["coords"].values()), separators=(",", ":"))))
+    pages, after = [], None
+    while True:
+        page = store.read_cells("w", ["amount", "double", "other"], after=after, limit=7)
+        if not page:
+            break
+        assert len(page) <= 7
+        pages.append(page)
+        after = store.cursor(page[-1])
+    assert [c for p in pages for c in p] == every and len(pages) > 2
+
+
+def test_a_dimension_filter_is_a_seek_not_a_scan(store):
+    store.import_model("w", *wide_model())
+    plan = sql(store, "EXPLAIN QUERY PLAN SELECT item, ckey FROM cell WHERE model = 'w' AND item = 'amount' "
+                      "AND json_extract(coords, '$.\"company\"') = 'co1'")
+    assert any("cell_by_" in row[3] for row in plan), plan
+    assert {r[0] for r in sql(store, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'calc_by_%'")}
+
+
+def test_which_dimensions_get_an_index_can_be_chosen(tmp_path):
+    with PersistentStore(tmp_path / "x.sqlite", write=True, index_dimensions=["company"]) as s:
+        s.import_model("w", *wide_model())
+        names = {r[0] for r in sql(s, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'cell_by_%'")}
+        assert len(names) == 1
+        assert s.read_cells("w", ["amount"], where={"column": ["col3"]})      # an unindexed dimension is still asked about, by a scan
+
+
+# == the log ==
+def lines(store):
+    return [json.loads(x) for x in store.log_path.read_text().splitlines()]
+
+
+def test_the_log_is_kept_by_default_and_holds_every_write(tmp_path):
+    with PersistentStore(tmp_path / "k.sqlite", write=True) as s:
+        assert s.keep_log and s.log_path.name == "k.sqlite.log"
+        s.import_model("m", chain_model(), [r("a", "Q1", 2), r("a", "Q2", 5)], title="Chain", commits=["load"])
+        s.append("m", [r("a", "Q1", 4)], "fix a")
+        ls = lines(s)
+        assert ls[0] == {"format": "tracemodel-sqlite-log/1"}
+        assert [(x["op"], x.get("message") or x.get("title")) for x in ls[1:] if x["op"] in ("import", "append")] == [("import", "Chain"), ("append", "fix a")]
+        assert [x["op"] for x in ls[1:]].count("end") == 2
+    with PersistentStore(tmp_path / "k.sqlite") as reader:
+        assert reader.keep_log
+
+
+def test_the_file_can_be_dropped_and_rebuilt_from_the_log(tmp_path):
+    path = tmp_path / "r.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(small_model(), tmp_path), title="Small")
+        s.import_model("w", *wide_model())
+        s.append("m", [row("cost", "Q2", 1)], "Q2 cost corrected")
+        before = {n: (s.read_cells(n, [i["name"] for i in s.definition(n)["items"]]), s.cells(n), s.commits(n), s.check_failures(n)) for n in ("m", "w")}
+        models = s.models()
+    path.unlink()
+    for suffix in ("-wal", "-shm"):
+        (tmp_path / f"r.sqlite{suffix}").unlink(missing_ok=True)
+    with PersistentStore.rebuild(path) as s:
+        assert s.models() == models
+        for n in ("m", "w"):
+            assert (s.read_cells(n, [i["name"] for i in s.definition(n)["items"]]), s.cells(n), s.commits(n), s.check_failures(n)) == before[n]
+        assert s.append("m", [row("cost", "Q1", 1)]) == 3                      # and it goes on as before
+
+
+def test_a_rebuild_keeps_the_old_file_beside_it(tmp_path):
+    path = tmp_path / "b.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+    PersistentStore.rebuild(path).close()
+    assert (tmp_path / "b.sqlite.before-rebuild").is_file() and PersistentStore(path).models()[0]["name"] == "m"
+
+
+def test_a_group_cut_short_is_dropped_and_the_next_write_goes_on_from_the_last_whole_one(tmp_path):
+    path = tmp_path / "c.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        good = s.log_path.stat().st_size
+        log = s.log_path
+    with open(log, "ab") as f:      # a writer that died inside its group
+        f.write(json.dumps({"tx": 9, "op": "append", "model": "m", "message": "never", "at": "2026-01-01T00:00:00Z"}).encode() + b"\n")
+        f.write(b'{"tx": 9, "op": "rows", "rows": [{"line_it')
+    with PersistentStore(path, write=True) as s:
+        assert log.stat().st_size == good                       # cut back to the last whole group
+        assert s.commits("m") == [(1, "")]
+        assert s.append("m", [r("a", "Q1", 3)]) == 2
+    with PersistentStore(path) as reader:
+        assert [c["v"] for c in reader.read_cells("m", ["a"]) if c["coords"] == {"t": "Q1"}] == [3]
+
+
+def test_a_write_that_reached_the_log_but_not_the_file_is_applied_when_the_store_opens(tmp_path):
+    path = tmp_path / "d.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2), r("a", "Q2", 5)])
+        d = s._definition("m")
+        entered = s._validated(d, [r("a", "Q1", 8)])
+        log = s.log_path
+    with open(log, "ab") as f:      # a whole group in the log, and the crash before the file took it
+        f.write(json.dumps({"tx": 2, "op": "append", "model": "m", "message": "late", "at": "2026-01-01T00:00:00Z"}).encode() + b"\n")
+        f.write(json.dumps({"tx": 2, "op": "rows", "rows": list(entered.values())}).encode() + b"\n")
+        f.write(json.dumps({"tx": 2, "op": "end", "cells": 1}).encode() + b"\n")
+    with PersistentStore(path) as reader:                           # a reader sees the file as it is
+        assert reader.commits("m") == [(1, "")]
+    with PersistentStore(path, write=True) as s:                    # a writer repairs it first
+        assert s.commits("m") == [(1, ""), (2, "late")]
+        assert got(s)[("d", "Q1")] == 16 and got(s)[("c", "Q1")] == 10 / 8 + 1
+
+
+def test_a_log_shorter_than_what_the_file_has_applied_is_refused(tmp_path):
+    path = tmp_path / "e.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        log = s.log_path
+    log.write_bytes(log.read_bytes()[:30])
+    with pytest.raises(LogProblem, match="shorter"):
+        PersistentStore(path, write=True)
+
+
+def test_a_store_without_a_log_has_none_and_the_file_is_the_record(tmp_path):
+    path = tmp_path / "n.sqlite"
+    with PersistentStore(path, write=True, keep_log=False) as s:
+        assert not s.keep_log
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        s.append("m", [r("a", "Q1", 3)])
+        assert not s.log_path.exists() and got(s)[("d", "Q1")] == 6
+    with PersistentStore(path, write=True) as s:                    # reopened: it stays without one
+        assert not s.keep_log
+        s.append("m", [r("a", "Q1", 4)])
+    assert not (tmp_path / "n.sqlite.log").exists()
+    with pytest.raises(ValueError, match="without a log"):
+        PersistentStore(path, write=True, keep_log=True)
+    with pytest.raises(LogProblem, match="nothing to rebuild"):
+        PersistentStore.rebuild(path)
+
+
+def test_the_log_can_be_turned_off_later_and_never_back_on(tmp_path):
+    path = tmp_path / "t.sqlite"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+    with PersistentStore(path, write=True, keep_log=False) as s:
+        s.append("m", [r("a", "Q1", 3)])
+    size = (tmp_path / "t.sqlite.log").stat().st_size
+    with PersistentStore(path, write=True) as s:
+        s.append("m", [r("a", "Q1", 4)])
+    assert (tmp_path / "t.sqlite.log").stat().st_size == size            # nothing more was written to it
+    with pytest.raises(ValueError, match="without a log"):
+        PersistentStore(path, write=True, keep_log=True)
+
+
+def test_a_store_made_with_a_log_refuses_to_open_without_it(tmp_path):
+    path = tmp_path / "m.sqlite"
+    PersistentStore(path, write=True).close()
+    (tmp_path / "m.sqlite.log").unlink()
+    with pytest.raises(LogProblem, match="is missing"):
+        PersistentStore(path, write=True)

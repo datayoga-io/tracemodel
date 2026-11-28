@@ -1066,6 +1066,49 @@ class Model:
                 raise
         self._emit("value.clear", {"item": line_item, "coords": full}, _value_data(previous), None)
 
+    def seed(self, entered: Iterable[tuple[str, Mapping[str, str], Any]] = (),
+             calculated: Iterable[tuple[str, Mapping[str, str], Any]] = (), replace: bool = False) -> None:
+        """Load values into this model without recording them, checking them as a change, or recalculating:
+        plumbing for a store that holds a model's values and calculates only some cells from the ones they read.
+
+        `entered` are `(item, coords, value)` for cells with an entered value (a `Formula` for a cell that has a
+        formula of its own, `tm.NIL` for nil); they have no source or history. `calculated` are `(item, coords,
+        value)` for cells whose calculated value is already known, `None` for one that is missing: they are trusted
+        as given and not calculated here, which is what lets a cell be calculated when the cells it reads are not
+        loaded. The labels must exist; a value is not otherwise validated. `replace` first forgets every value and
+        calculation the model holds (its definition stays, and what it worked out about formulas)."""
+        if replace:
+            self._entries.clear()
+            self._cache.clear()
+            self._deps.clear()
+            self._dependents.clear()
+            self._runs.clear()
+            self._run_dependents.clear()
+        for item, coords, value in entered:
+            key, full = self._key(item, coords)
+            self._entries[key] = Entry(item, full, value, {})
+        for item, coords, value in calculated:
+            key, _ = self._key(item, coords)
+            self._cache[key] = value
+
+    def cell_reads(self, line_item: str, **coords: str) -> list[tuple[str, tuple[str, ...]]]:
+        """The cells a cell's formula can read, as `(item, labels)` with the labels in the item's dim order: what
+        `precedents` shows, without building a trace. From the formula's source, so it needs no values and is the
+        same whatever they are; an entered cell reads nothing."""
+        key, _ = self._key(line_item, coords)
+        return list(dict.fromkeys(self._cell_reads(key)))
+
+    def check_reads(self, check_id: str, at: Mapping[str, str]) -> list[tuple[str, tuple[str, ...]]]:
+        """The cells one run of a check can read, as `(item, labels)`."""
+        out: list[tuple[str, tuple[str, ...]]] = []
+        for c in self._precedent_cells(self.checks[check_id].expect, None, at):
+            out.extend(_read_keys(c, at))
+        return list(dict.fromkeys(out))
+
+    def run_check(self, check_id: str, at: Mapping[str, str]) -> CheckResult:
+        """One run of a check, against the values the model holds."""
+        return self._cached_run(self.checks[check_id], dict(at))
+
     def get(self, line_item: str, **coords: str) -> float:
         """The cell's value; a nil cell gives 0 (its entry keeps tm.NIL), a nil date tm.NIL."""
         item = self.item(line_item)
