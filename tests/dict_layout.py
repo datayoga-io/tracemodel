@@ -108,6 +108,14 @@ class DictLayout(Layout):
     def history(self, tx: Any, version: int, key: Key) -> list[tuple[int, str | None, str | None]]:
         return [(c, v, s) for c, (v, s) in sorted(self.models[version].history.get(key, {}).items())]
 
+    def cleared(self, tx: Any, version: int) -> list[Key]:
+        m = self.models[version]
+        return sorted(k for k in m.history if k not in m.cell)
+
+    def entered_commit(self, tx: Any, version: int, key: Key) -> int | None:
+        cell = self.models[version].cell.get(key)
+        return None if cell is None else cell[1]
+
     def current(self, tx: Any, version: int, key: Key) -> dict[str, Any]:
         m = self.models[version]
         cell = m.cell.get(key)
@@ -127,6 +135,8 @@ class DictLayout(Layout):
         out = []
         for key in sorted(m.history, key=m.order.__getitem__):
             if commit is None:
+                if key not in m.cell:   # cleared: it has history, and no value now
+                    continue
                 c = m.cell[key][1]
                 out.append((key, m.cell[key][0], m.history[key][c][1]))
             elif commit in m.history[key]:
@@ -163,6 +173,19 @@ class _State(LayoutState):
             if had is None or e.commit >= had[1]:
                 m.cell[e.key] = (e.value, e.commit)
         return new
+
+    def clear(self, keys: Iterable[Key], track: bool) -> int:
+        removed = 0
+        for k in keys:
+            had = self.m.cell.pop(k, None)
+            if had is None:
+                continue
+            removed += 1
+            if track:
+                self.changed.add(k)
+                if _is_formula(had[0]):
+                    self.own.add(k)
+        return removed
 
     def apply(self, w: CellWrites | RunWrites) -> None:
         m = self.m

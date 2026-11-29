@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Change a stored model:** `Store.apply(name, ops, message)` makes any change a `Model` can (values, labels, dimensions, items, formulas, checks; the `Op`s a model records) to a model in a store, as one commit that is all or nothing, with the library's own errors. Values are recalculated only where they reach; a change of the definition carries the entered values and their history over and calculates the model again. A new layout implements `LayoutState.clear`, `entered_commit` and `cleared`.
+
 ## 0.4.0 — 2026-11-29
 
 - **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A write recalculates only the cells it reaches, so a page of a large model is a seek, and each write is also logged so the file can be rebuilt. The cells sit behind a `Layout` interface that another arrangement can fill in (it uses orjson, now a dependency, for fast loads; `pip install --no-deps pytracemodel restrictedpython` runs without it, with the same results). See the saving guide.

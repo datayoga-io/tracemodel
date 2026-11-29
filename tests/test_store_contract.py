@@ -104,10 +104,10 @@ def test_a_commit_of_a_model_without_commits_is_the_first(store):
 
 def test_capabilities_are_what_the_engine_can_do(store):
     claimed = store.capabilities
-    assert claimed <= {"append", "read_cells", "read_cell", "check_failures"}
-    for name in {"append", "read_cells", "read_cell", "check_failures"} - claimed:
+    assert claimed <= {"append", "apply", "read_cells", "read_cell", "check_failures"}
+    for name in {"append", "apply", "read_cells", "read_cell", "check_failures"} - claimed:
         with pytest.raises(NotImplementedError):
-            {"append": lambda: store.append("m", []), "read_cells": lambda: store.read_cells("m", ["sales"]),
+            {"append": lambda: store.append("m", []), "apply": lambda: store.apply("m", []), "read_cells": lambda: store.read_cells("m", ["sales"]),
              "read_cell": lambda: store.read_cell("m", "sales", {"t": "Q1"}), "check_failures": lambda: store.check_failures("m")}[name]()
 
 

@@ -46,7 +46,9 @@ from typing import Any
 import tracemodel as tm
 
 from .. import dates
-from ..errors import InvalidValue
+from ..errors import InvalidValue, MissingValue
+from ..ops import Op
+from ..ops import apply as apply_op
 from ..values import NIL
 from . import NotCalculated, Store, UnknownModel, calc, fastjson, layouts
 from .layouts import Entry, Layout
@@ -176,7 +178,7 @@ class _Log:
                         raise LogProblem(f"{self.path}: a line at byte {f.tell() - len(line)} is not JSON and more follows it") from None
                     break   # a cut-short last line is the same as no line
                 op = obj.get("op")
-                if op in ("import", "append"):
+                if op in ("import", "append", "apply"):
                     open_group = True
                 elif op == "end" and open_group:
                     open_group = False
@@ -406,6 +408,10 @@ class PersistentStore(Store):
             name = head["model"]
             if head["op"] == "import":
                 self._do_import(name, head["definition"], head["title"], head["commits"], rows, head["at"])
+            elif head["op"] == "apply":
+                for _ in rows:   # an apply group has no rows: reading on to its end marker tells where the group ends
+                    pass
+                self._do_apply(name, [Op.from_data(o) for o in head["ops"]], head["message"], head["at"])
             else:
                 d = self._definition_in_txn(name)
                 self._do_append(name, d, ({self._key_of(d, r): r for r in batch} for batch in fastjson.batches(rows, BATCH)),
@@ -713,6 +719,160 @@ class PersistentStore(Store):
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
         return commit, n
 
+    def apply(self, name: str, ops: Iterable[Any], message: str = "") -> int:
+        """Change a stored model with `ops` (any of the kinds in `tracemodel.ops.KINDS`, as `Op`s or their data, in order, each seeing
+        the ones before it) as one commit, and return its number. All or nothing: what `Model` refuses for these ops it refuses here,
+        with the file and its log as they were.
+
+        Values (`value.set`, `value.clear`) cost what `append` costs: the cells reached are recalculated and nothing else. A change of
+        the definition (dimensions, labels, items, formulas, checks) makes a new version of the model: its entered values, with their
+        commits and history, are carried over (those of a removed item or label are not) and every formula and check is calculated
+        again, which costs the size of the model. The log records the ops, so a rebuild repeats the change."""
+        parsed = [o if isinstance(o, Op) else Op.from_data(o) for o in ops]
+        if not parsed:
+            raise ValueError("apply needs at least one op")
+        c = self._need_write()
+        with self._lock:
+            try:
+                c.execute("BEGIN IMMEDIATE")
+                self._layout.begin()
+                self._sync_log()
+                at = _now()
+                if self._log is not None:
+                    seq = self._next_seq()
+                    self._log.begin()
+                    self._log.write({"tx": seq, "op": "apply", "model": name, "message": message, "ops": [o.to_data() for o in parsed], "at": at})
+                commit, n = self._do_apply(name, parsed, message, at)
+                if self._log is not None:
+                    self._log.write({"tx": seq, "op": "end", "cells": n})
+                    self._set_meta(c, "log_offset", str(self._log.commit()))
+                c.execute("COMMIT")
+                if self._log is not None:
+                    self._log.release()
+                self._layout.release()
+            except BaseException:
+                self._abort(name)
+                raise
+        return commit
+
+    def _do_apply(self, name: str, ops: list[Op], message: str, at: str) -> tuple[int, int]:
+        """Check `ops` on the model's definition (a `Model` with no values: the library's own rules decide), then write them as one
+        commit. Returns (the commit's number, the cells written)."""
+        c = self.con
+        d = self._definition_in_txn(name)
+        values_only = all(o.kind in ("value.set", "value.clear") for o in ops)
+        # Values are checked on the model this store keeps for the definition (built once, with no values, as `append` does); a change of the
+        # definition is made on a copy, since the model is kept as it was if the change is refused.
+        old = None if values_only else self._definition_data(c, name)
+        scratch = d.model if values_only else tm.Model.from_dict(old)
+        state = self._layout.state(c, d)
+        rows: dict[Key, dict[str, Any]] = {}      # what the ops enter, by cell (the last of several for one cell)
+        cleared: set[Key] = set()                 # the cells the ops clear (a stored cell, or one entered earlier in the same call)
+        gone_items: set[str] = set()
+        gone_labels: set[tuple[str, str]] = set()
+        tx = scratch.transaction()
+        try:
+            for op in ops:
+                before = None if values_only else ({i for i in scratch.items}, {x: set(dim.coords) for x, dim in scratch.dimensions.items()})
+                if op.kind == "value.clear":
+                    key, full = scratch._key(op.key["item"], op.key["coords"])
+                    if key in scratch._entries:
+                        apply_op(scratch, op)
+                    elif key in cleared or key[0] not in d.dims or not state.entered([key]):
+                        raise MissingValue(f"{key[0]}{[full[x] for x in d.dims.get(key[0], [])]!r} has no value to clear")
+                    cleared.add(key)
+                    rows.pop(key, None)
+                    continue
+                apply_op(scratch, op)
+                if op.kind == "value.set":
+                    key, _full = scratch._key(op.key["item"], op.key["coords"])
+                    cleared.discard(key)
+                    rows[key] = {}
+                if before is not None:
+                    gone_items |= before[0] - set(scratch.items)
+                    for x, labels in before[1].items():
+                        if x in scratch.dimensions:   # a removed dimension has no cells
+                            gone_labels |= {(x, label) for label in labels - set(scratch.dimensions[x].coords)}
+            if values_only:
+                for name_, starts in list(tx._pending):   # what needs the whole picture, as `_validated` checks it
+                    if starts is not None and name_ in scratch.items:
+                        scratch._check_reads(name_, starts)
+            else:
+                tx.commit()
+            for key in rows:
+                e = scratch._entries.get(key)
+                if e is None:     # entered and then removed with its item or label in the same call
+                    continue
+                full = dict(zip(scratch.items[key[0]].dims, key[1], strict=True))
+                data = e.value.to_data() if isinstance(e.value, tm.formula.FormulaBase) else {"value": None if e.value is NIL else dates.to_json(e.value)}
+                rows[key] = {"line_item": key[0], "coords": full, "source": e.source, **data}
+            new = None if values_only else scratch.to_dict()
+        finally:
+            if tx.open:
+                tx.rollback()
+            if values_only:
+                scratch.seed(replace=True)   # what the ops entered was only for checking
+        rows = {k: r for k, r in rows.items() if r}
+        commit = c.execute("SELECT coalesce(max(commit_id), 0) + 1 FROM commit_info WHERE model = ?", [name]).fetchone()[0]
+        c.execute("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [name, commit, message, at])   # the key refuses a taken number
+        if new is None or new == old:
+            self._write_values(name, d, state, rows, cleared, commit)
+        else:
+            self._write_definition(name, d, new, rows, cleared, gone_items, gone_labels, commit)
+        return commit, len(rows) + len(cleared)
+
+    def _write_values(self, name: str, d: calc.Definition, state: Any, rows: dict[Key, dict[str, Any]], cleared: set[Key], commit: int) -> None:
+        """The values of a call that left the definition as it was: stored as `append` stores them, then the cells they reach recalculated."""
+        c = self.con
+        state.begin_write()
+        added = state.put((self._entry(d.dims, row, commit) for row in rows.values()), track=True)
+        removed = state.clear(sorted(cleared), track=True)
+        c.execute("UPDATE model SET cell_count = cell_count + ? WHERE name = ?", [added - removed, name])
+        for w in calc.recalculate(state, commit):
+            state.apply(w)   # stored before the next chunk, which reads it
+        c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
+
+    def _write_definition(self, name: str, d: calc.Definition, new: dict[str, Any], rows: dict[Key, dict[str, Any]], cleared: set[Key],
+                          gone_items: set[str], gone_labels: set[tuple[str, str]], commit: int) -> None:
+        """A call that changed the definition: the model gets a new version, the entered values (every commit's, with their sources) that
+        still have a cell are carried over, this call's values are entered as its commit, and everything is calculated again."""
+        c = self.con
+        version = int(self._meta(c, "def_seq") or 0) + 1   # never reused
+        self._set_meta(c, "def_seq", str(version))
+        for t in ("dimension", "item", "check_def"):
+            c.execute(f"DELETE FROM {t} WHERE model = ?", [name])
+        for table, key, parts in (("dimension", "name", new["dimensions"]), ("item", "name", new["items"]), ("check_def", "id", new["checks"])):
+            c.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", [(name, i, p[key], fastjson.dumps(p)) for i, p in enumerate(parts)])
+        c.execute("UPDATE model SET def_version = ?, calc_commit = NULL WHERE name = ?", [version, name])
+        self._defs.pop(name, None)
+        fresh = self._definition_in_txn(name)
+        self._layout.create_model(c, fresh)
+        state = self._layout.state(c, fresh)
+        labels = {x: {str(label) for label in dim.coords} for x, dim in fresh.model.dimensions.items()}
+
+        def alive(key: Key) -> bool:
+            item, at = key
+            if item not in fresh.dims or item in gone_items:
+                return False
+            return all(label in labels[x] and (x, label) not in gone_labels for x, label in zip(fresh.dims[item], at, strict=True))
+
+        def carried() -> Iterator[Entry]:
+            for (commit_id,) in c.execute("SELECT commit_id FROM commit_info WHERE model = ? AND commit_id < ? ORDER BY commit_id", [name, commit]).fetchall():
+                for key, value, source in self._layout.entries(c, d.version, commit_id):
+                    if alive(key):
+                        yield Entry(key, value, source, commit_id)
+            for row in rows.values():
+                yield self._entry(fresh.dims, row, commit)
+
+        state.put(carried(), track=False)
+        earlier = [k for k in self._layout.cleared(c, d.version) if k not in rows]   # cleared before this call, and not entered again in it
+        state.clear([k for k in sorted(cleared | set(earlier)) if alive(k)], track=False)
+        self._layout.drop_model(c, d.version)
+        c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [self._layout.cell_count(c, fresh.version), name])
+        calc.load(state, state.apply, commit, name, MAX_CALC_CELLS)
+        c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
+        self._layout.finish_model(c, fresh, self._index_dimensions)
+
     @staticmethod
     def _entry(dims: dict[str, list[str]], row: Mapping[str, Any], commit: int) -> Entry:
         """A value row as the layout stores it: its cell, its value and source as JSON text, and its commit."""
@@ -891,7 +1051,8 @@ class PersistentStore(Store):
             history = [{"commit": c, "message": messages.get(c) or "", "value": None if v is None else fastjson.loads(v), "nil": v is None,
                         "source": fastjson.loads(src) if src else None}
                        for c, v, src in self._layout.history(cur, version, key)]
-            last = history[-1] if history else None
+            held = self._layout.entered_commit(cur, version, key)   # a cleared cell keeps its history but has no value now
+            last = next((h for h in history if h["commit"] == held), None)
             own = last["value"] if last and isinstance(last["value"], dict) else None
             out: dict[str, Any] = {"item": item, "coords": coords, "history": history,
                                    "formula": calc.formula_text(own["formula"]) if own else calc.formula_text(definition.get("formula"))}

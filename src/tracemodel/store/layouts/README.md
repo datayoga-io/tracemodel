@@ -33,7 +33,8 @@ dependency list, and a stray import fails a test.
 
 1. Make a folder (or, for a plugin, a package) with a manifest in its `__init__.py`: `NAME`, `SUMMARY`, `REQUIRES`, `IMPORTS`,
    `layout_class()`.
-2. Implement `Layout` and `LayoutState` (`base.py` has the contract: one writer at a time; `begin`/`release`/`abort`/`recover` for a
+2. Implement `Layout` and `LayoutState` (`base.py` has the contract, including `LayoutState.clear` (a cell loses its current value and keeps its
+   history) and the reads `entered_commit` and `cleared` that tell a cleared cell from one never entered: one writer at a time; `begin`/`release`/`abort`/`recover` for a
    layout that keeps data outside the store file; reads named by the definition's version; a layout's own stable order).
 3. Register it: a layout that ships goes in `BUILTIN` in `registry.py`; a plugin package declares an entry point
    `[project.entry-points."tracemodel.layouts"] name = "its_module"`.
