@@ -76,3 +76,46 @@ model.to_excel("apple.xlsx", title="Apple FY2024-FY2025 (Form 10-K)", sections={
   status, a legend and links.
 
 The workbook is a report: it holds values, not Excel formulas, and isn't read back.
+
+## The persistent store
+
+A persistent store is one file of named models that a write updates like a spreadsheet: a write recalculates only what it
+reaches, readers in any process never wait for the writer, and a page of a large model costs the page. It needs nothing
+installed (`pytracemodel[fast]` adds orjson, which makes loads faster and changes no result). It sits behind the `Store` interface, so the engine can change without changing the code that uses it.
+
+```python
+import tracemodel.store as ts
+
+with ts.open_store("models.store", write=True) as store:          # keep_log=True by default
+    store.import_model("retail", model.to_dict(), rows)
+    store.append("retail", [{"line_item": "sales", "coords": {"t": "Q2"}, "value": 120, "source": {}}], "Q2 corrected")
+
+with ts.open_store("models.store") as store:                      # read-only unless write=True
+    store.read_cells("retail", ["sales"], where={"company": ["acme"]}, limit=100)   # a page: a seek and 100 rows
+    store.read_cells("retail", ["sales"], after=store.cursor(last_cell), limit=100)  # the next page
+```
+
+- **Labels are stored once.** Each dimension keeps its labels in a dictionary, each distinct set of labels is stored once however
+  many measures share it, and a cell is a number beside a reference to it. By default every dimension is indexed (`index_dimensions` narrows that), so `where` (the cells
+  whose dimension has one of some labels) and a page of an item are seeks, not scans. The current value of each cell is one
+  row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values. Cells come
+  back in the order they were first stored, a page at a time.
+- **The layout is replaceable.** The store keeps its file, log, commits and definitions itself and keeps the cells through a
+  `Layout`. Each layout is a folder of its own under `tracemodel/store/layouts/` with a manifest that names its dependencies; the one that
+  ships (`sqlite/`) keeps them in the same file and needs nothing installed. Another arrangement (a columnar file, a sparse-array engine) is
+  a new folder, or an installed plugin, that passes the same tests, and a file is opened by the layout that made it
+  (`layout="name"` chooses one for a new store).
+- **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
+  written. The file is then derived: `PersistentStore.rebuild("models.store")` makes it again from the log, which is how
+  a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
+  applied when the store is next opened for writing. Without the log (`keep_log=False`) the file is the only record. The
+  setting is made when the store is created; it can be turned off later, not back on.
+- **Errors.** `UnknownModel` (no model of that name), `NotCalculated` (a read of a model whose calculated values are behind its latest
+  commit), `LogProblem` (a log and its file disagree beyond repair, and the message says which), `PermissionError` (a write to a store
+  opened read-only), `tm.InvalidValue` (a value a store cannot keep, such as a NaN) and `ValueError` (an argument that is not valid: a
+  cursor that is not this store's, a bad `limit`, an imported row that does not fit its model). A write that fails changes nothing.
+- **Limits.** One machine and a local disk (WAL needs shared memory), one writer at a time, and a file several times the size
+  of the same data in Parquet (4.2 million cells of a wide fact table: 295 MB, against 12 MB). Back up the file together with
+  its `-wal`, or copy the log.
+- It has no branches, hashes or review: a model has one line of commits.
+- **Other engines.** `Store.capabilities` says which of `append`, `read_cells`, `read_cell` and `check_failures` an engine fills in; `tests/test_store_contract.py` is the suite a new engine must pass.

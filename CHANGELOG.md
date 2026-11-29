@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A write recalculates only the cells it reaches, so a page of a large model is a seek, and each write is also logged so the file can be rebuilt. The cells sit behind a `Layout` interface that another arrangement can fill in (`pip install pytracemodel[fast]` adds orjson). See the saving guide.
+
 ## 0.3.0 — 2026-11-23
 
 - **Yes/no items:** `add_item(..., dtype=bool)` (or `"bool"`) holds `True` or `False`. `set_value` rejects anything
