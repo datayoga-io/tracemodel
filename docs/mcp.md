@@ -17,6 +17,29 @@ claude mcp add tracemodel -- tracemodel-mcp --repo ./model-repo --author agent
 
 Any MCP client takes the same command and arguments.
 
+## A model in a persistent store
+
+The server can serve one model of a [persistent store](guide/saving.md) instead of a repo. The model is never loaded: the agent reads
+through the store's queries (a page of cells, one cell, the failing checks) and writes through `Store.apply`, so a model of
+137,000 cells answers a read in milliseconds and the server holds about 200 MB.
+
+```bash
+tracemodel-mcp --store ./models.store --model retail --author agent        # --model may be left out for a store of one model
+```
+
+The tools are the same, with these differences:
+
+- `apply` is `Store.apply` with the batch as one commit, refused as a whole if an op is invalid, the policy denies one, or a
+  check that passed would fail. A change of values takes milliseconds; a change of dimensions, items, formulas or checks calculates the whole
+  model again (about 5 seconds on 137,000 cells).
+- `query` `table` and `evaluate` need every value, so they work on a store of up to 200,000 cells and say so beyond that; `slice` and
+  `cell` work at any size.
+- `log` lists a store's commits (a store has no branches), `show` gives the values a commit entered, and `history` one cell's values;
+  `diff` is not available.
+- `check` counts and lists the failing check runs.
+
+Another process may write to the store; each call reads its latest commit. `--read-only` opens the store read-only.
+
 ## The tools
 
 | Tool | What it does |
@@ -83,6 +106,8 @@ looks at failing runs; removing or redefining a check is a change the policy has
 Until then, point the server at a repo you are happy for the agent to change, or use `--read-only`.
 
 ## From Python
+
+For a store, `build_store_server(open_store("models.store", write=True), "retail", "agent")` takes the same options.
 
 ```python
 import tracemodel as tm

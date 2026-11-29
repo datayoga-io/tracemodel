@@ -48,6 +48,11 @@ class Session:
         self.id = uuid.uuid4().hex[:12]
         self.intent: str | None = None
 
+    @property
+    def actor(self) -> str:
+        """Who the calls are by (the commits' author and the usage log's actor)."""
+        return self.repo.author
+
     def _size(self) -> int | None:
         if self.path is None:
             return None
@@ -96,7 +101,7 @@ class Session:
             if given:
                 self.intent = intent.strip()[:INTENT_CHARS]
             arguments = dict(zip(sig.parameters, args, strict=False)) | kwargs
-            record: dict[str, Any] = {"session": self.id, "actor": self.repo.author, "tool": fn.__name__,
+            record: dict[str, Any] = {"session": self.id, "actor": self.actor, "tool": fn.__name__,
                                       "arguments": arguments}
             if self.options.intent:
                 record |= {"intent": self.intent, "intent_inherited": self.intent is not None and not given}
@@ -127,3 +132,68 @@ class Session:
         call.__annotations__ = {p.name: p.annotation for p in params if p.annotation is not p.empty} | (
             {"return": sig.return_annotation} if sig.return_annotation is not sig.empty else {})
         return call
+
+
+class StoreSession(Session):
+    """The same session over one model of a persistent store: nothing is held but the store and the model's name. Reads go through the
+    store's queries (a page of cells, one cell) and writes through `Store.apply`, so a large model is never loaded."""
+
+    def __init__(self, store: Any, name: str, author: str, options: Options, authorize: Authorize, read_only: bool = False):
+        self.store, self.name, self.author, self.read_only = store, name, author, read_only
+        self.options, self.authorize = options, authorize
+        self.path = None
+        self._seen = None
+        self._lock = threading.RLock()
+        self.usage = UsageLog(options.log, options.log_values)
+        self.id = uuid.uuid4().hex[:12]
+        self.intent: str | None = None
+        self._definition: tuple[int, Any] | None = None   # (head commit, the definition as a Model with no values)
+        self._whole: tuple[int, Any] | None = None        # (head commit, the whole model in memory), only for what needs it
+
+    @property
+    def actor(self) -> str:
+        return self.author
+
+    @property
+    def repo(self) -> Any:  # type: ignore[override]
+        raise AttributeError("a store session has no repo: use `store`")
+
+    def refresh(self) -> None:
+        """A store is read fresh by every call (a read sees the commits made so far, by any process)."""
+
+    def invalidate(self) -> None:
+        self._definition = self._whole = None
+
+    def synced(self) -> None:
+        pass
+
+    def values_changed(self, commit: int) -> None:
+        """This session just made `commit`, which changed values only: the definition it holds is still the model's."""
+        if self._definition is not None:
+            self._definition = (commit, self._definition[1])
+        self._whole = None
+
+    def head(self) -> int:
+        """The number of the model's latest commit."""
+        commits = self.store.commits(self.name)
+        return commits[-1][0] if commits else 0
+
+    def model(self) -> Any:
+        """The model's definition as a `Model` with no values, kept until the model's head moves (a definition changes only with a commit)."""
+        import tracemodel as tm
+        head = self.head()
+        if self._definition is None or self._definition[0] != head:
+            self._definition = (head, tm.Model.from_dict(self.store.definition(self.name)))
+        return self._definition[1]
+
+    def whole(self, limit: int) -> Any:
+        """The whole model in memory, for the few reads that need every value (a grid, a formula over the model): refused for a store
+        that holds more than `limit` cells."""
+        head = self.head()
+        if self._whole is None or self._whole[0] != head:
+            cells = next(m["cells"] for m in self.store.models() if m["name"] == self.name)
+            if cells > limit:
+                raise TraceModelError(f"this needs the whole model in memory, and the store holds {cells:,} cells here (the limit is {limit:,}): "
+                                      "read cells with query(what='slice') or what='cell' instead")
+            self._whole = (head, self.store.repo(self.name, self.author).model)
+        return self._whole[1]
