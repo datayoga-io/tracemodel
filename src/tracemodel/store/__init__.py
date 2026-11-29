@@ -101,10 +101,11 @@ class Store(ABC):
         raise NotImplementedError(f"{type(self).__name__} cannot add a commit to a stored model")
 
     # == asking without loading the model (a backend that can, fills these in) ==
-    def apply(self, name: str, ops: Iterable[Any], message: str = "") -> int:
+    def apply(self, name: str, ops: Iterable[Any], message: str = "", *, keep_passing: bool = False) -> int:
         """Change a stored model with `ops` (`tracemodel.ops.Op` objects or their data: any of the kinds in `ops.KINDS`, in order, each
         seeing the ones before it) as one commit, and return its number. All or nothing; what the library refuses for an in-memory
-        model it refuses here. Optional: `capabilities` says whether an engine has it."""
+        model it refuses here. With `keep_passing` a call that makes a check fail that passed before (and still exists) is refused too, as
+        a whole. Optional: `capabilities` says whether an engine has it."""
         raise NotImplementedError(f"{type(self).__name__} cannot apply changes: use repo()")
 
     def read_cells(self, name: str, items: Iterable[str], *, where: Mapping[str, Iterable[str]] | None = None,

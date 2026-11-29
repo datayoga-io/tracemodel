@@ -46,7 +46,7 @@ from typing import Any
 import tracemodel as tm
 
 from .. import dates
-from ..errors import InvalidValue, MissingValue
+from ..errors import DefinitionError, InvalidValue, MissingValue
 from ..ops import Op
 from ..ops import apply as apply_op
 from ..values import NIL
@@ -719,7 +719,7 @@ class PersistentStore(Store):
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
         return commit, n
 
-    def apply(self, name: str, ops: Iterable[Any], message: str = "") -> int:
+    def apply(self, name: str, ops: Iterable[Any], message: str = "", *, keep_passing: bool = False) -> int:
         """Change a stored model with `ops` (any of the kinds in `tracemodel.ops.KINDS`, as `Op`s or their data, in order, each seeing
         the ones before it) as one commit, and return its number. All or nothing: what `Model` refuses for these ops it refuses here,
         with the file and its log as they were.
@@ -727,7 +727,8 @@ class PersistentStore(Store):
         Values (`value.set`, `value.clear`) cost what `append` costs: the cells reached are recalculated and nothing else. A change of
         the definition (dimensions, labels, items, formulas, checks) makes a new version of the model: its entered values, with their
         commits and history, are carried over (those of a removed item or label are not) and every formula and check is calculated
-        again, which costs the size of the model. The log records the ops, so a rebuild repeats the change."""
+        again, which costs the size of the model. The log records the ops, so a rebuild repeats the change. With `keep_passing` the call is
+        refused, with nothing changed, when it makes a check run fail that passed before (of a check the model already had)."""
         parsed = [o if isinstance(o, Op) else Op.from_data(o) for o in ops]
         if not parsed:
             raise ValueError("apply needs at least one op")
@@ -742,7 +743,7 @@ class PersistentStore(Store):
                     seq = self._next_seq()
                     self._log.begin()
                     self._log.write({"tx": seq, "op": "apply", "model": name, "message": message, "ops": [o.to_data() for o in parsed], "at": at})
-                commit, n = self._do_apply(name, parsed, message, at)
+                commit, n = self._do_apply(name, parsed, message, at, keep_passing)
                 if self._log is not None:
                     self._log.write({"tx": seq, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
@@ -755,11 +756,13 @@ class PersistentStore(Store):
                 raise
         return commit
 
-    def _do_apply(self, name: str, ops: list[Op], message: str, at: str) -> tuple[int, int]:
+    def _do_apply(self, name: str, ops: list[Op], message: str, at: str, keep_passing: bool = False) -> tuple[int, int]:
         """Check `ops` on the model's definition (a `Model` with no values: the library's own rules decide), then write them as one
         commit. Returns (the commit's number, the cells written)."""
         c = self.con
         d = self._definition_in_txn(name)
+        failing = {(cid, rk) for cid, rk, _why, _cells in self._layout.check_failures(c, d.version)} if keep_passing else set()
+        had = set(d.model.checks) if keep_passing else set()
         values_only = all(o.kind in ("value.set", "value.clear") for o in ops)
         # Values are checked on the model this store keeps for the definition (built once, with no values, as `append` does); a change of the
         # definition is made on a copy, since the model is kept as it was if the change is refused.
@@ -815,13 +818,20 @@ class PersistentStore(Store):
         rows = {k: r for k, r in rows.items() if r}
         commit = c.execute("SELECT coalesce(max(commit_id), 0) + 1 FROM commit_info WHERE model = ?", [name]).fetchone()[0]
         c.execute("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [name, commit, message, at])   # the key refuses a taken number
+        newly_failing: set[tuple[str, str]] = set()   # the check runs this write calculated, that fail
         if new is None or new == old:
-            self._write_values(name, d, state, rows, cleared, commit)
+            self._write_values(name, d, state, rows, cleared, commit, newly_failing)
         else:
-            self._write_definition(name, d, new, rows, cleared, gone_items, gone_labels, commit)
+            self._write_definition(name, d, new, rows, cleared, gone_items, gone_labels, commit, newly_failing)
+        if keep_passing:
+            broken = sorted(run for run in newly_failing if run[0] in had and run not in failing)
+            if broken:
+                runs = "; ".join(f"{cid}{dict(fastjson.loads(rk))}" for cid, rk in broken[:10])
+                raise DefinitionError(f"this batch makes checks fail that passed before: {runs}")
         return commit, len(rows) + len(cleared)
 
-    def _write_values(self, name: str, d: calc.Definition, state: Any, rows: dict[Key, dict[str, Any]], cleared: set[Key], commit: int) -> None:
+    def _write_values(self, name: str, d: calc.Definition, state: Any, rows: dict[Key, dict[str, Any]], cleared: set[Key], commit: int,
+                      failed: set[tuple[str, str]]) -> None:
         """The values of a call that left the definition as it was: stored as `append` stores them, then the cells they reach recalculated."""
         c = self.con
         state.begin_write()
@@ -830,10 +840,12 @@ class PersistentStore(Store):
         c.execute("UPDATE model SET cell_count = cell_count + ? WHERE name = ?", [added - removed, name])
         for w in calc.recalculate(state, commit):
             state.apply(w)   # stored before the next chunk, which reads it
+            failed.update((r["check_id"], r["run_key"]) for r in getattr(w, "rows", ()) if "check_id" in r and not r["passed"])
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
 
     def _write_definition(self, name: str, d: calc.Definition, new: dict[str, Any], rows: dict[Key, dict[str, Any]], cleared: set[Key],
-                          gone_items: set[str], gone_labels: set[tuple[str, str]], commit: int) -> None:
+                          gone_items: set[str], gone_labels: set[tuple[str, str]], commit: int,
+                          failed: set[tuple[str, str]]) -> None:
         """A call that changed the definition: the model gets a new version, the entered values (every commit's, with their sources) that
         still have a cell are carried over, this call's values are entered as its commit, and everything is calculated again."""
         c = self.con
@@ -869,7 +881,11 @@ class PersistentStore(Store):
         state.clear([k for k in sorted(cleared | set(earlier)) if alive(k)], track=False)
         self._layout.drop_model(c, d.version)
         c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [self._layout.cell_count(c, fresh.version), name])
-        calc.load(state, state.apply, commit, name, MAX_CALC_CELLS)
+        def store(w: Any) -> None:
+            state.apply(w)
+            failed.update((r["check_id"], r["run_key"]) for r in getattr(w, "rows", ()) if "check_id" in r and not r["passed"])
+
+        calc.load(state, store, commit, name, MAX_CALC_CELLS)
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
         self._layout.finish_model(c, fresh, self._index_dimensions)
 
