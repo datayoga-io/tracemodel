@@ -64,6 +64,10 @@ shows which numbers broke a rule ([Data quality](https://datayoga-io.github.io/t
 | AI agent writes values | free-form | free-form | validated against a fixed definition |
 | Output to Excel | — | yes | yes: `to_excel()` |
 
+**Keeping models.** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A page of a large model is a
+seek, a write recalculates only the cells it reaches, and a log lets you rebuild the file. See
+[Saving and loading](https://datayoga-io.github.io/tracemodel/guide/saving/).
+
 ## Documentation
 
 **[datayoga-io.github.io/tracemodel](https://datayoga-io.github.io/tracemodel/)**: [Concepts](https://datayoga-io.github.io/tracemodel/concepts/), [Example](https://datayoga-io.github.io/tracemodel/example/),
