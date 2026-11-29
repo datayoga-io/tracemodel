@@ -11,6 +11,7 @@ formula the guard refuses, or that fails when run, is that cell's error.
 
 from __future__ import annotations
 
+import itertools
 import json
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -31,7 +32,7 @@ _FORMULAS = 5000   # parsed cell formulas kept per definition
 
 
 def ckey(labels: Iterable[str]) -> str:
-    """A cell's labels as the text stored in `ckey`."""
+    """A cell's labels as text (a JSON list): what a paging cursor holds."""
     return fastjson.dumps([str(x) for x in labels])
 
 
@@ -49,7 +50,7 @@ class Dirty(Protocol):
     """The cells a write reaches, and which of them have been calculated yet. Asked in chunks: nothing here is the whole set."""
 
     def next(self, n: int) -> set[Key]:
-        """Up to `n` cells not yet settled, in key order."""
+        """Up to `n` cells not yet settled, in the backend's own stable order."""
 
     def unsettled(self, key: Key) -> bool:
         """Is this cell reached by the write and not yet calculated?"""
@@ -85,13 +86,38 @@ class StateReader(Protocol):
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
         """The latest result of each check run, by (check id, run key): (passed, why, cells as JSON text)."""
 
+    # -- what `load` asks, to calculate a model just loaded --
+    def begin_load(self) -> None:
+        """A batch calculation starts: forget what an earlier one calculated early."""
+
+    def has_formulas(self, item: str) -> bool:
+        """Does any cell of this item hold a formula of its own?"""
+
+    def is_formula(self, key: Key) -> bool:
+        """Does this cell hold a formula of its own?"""
+
+    def formula_cells(self, item: str) -> Iterator[Key]:
+        """The cells of this item that hold a formula of their own, a chunk at a time."""
+
+    def early(self, keys: Collection[Key]) -> set[Key]:
+        """Of these cells (of one item), those already calculated early, as something's input."""
+
+    def is_early(self, key: Key) -> bool:
+        """Was this cell calculated early?"""
+
+    def mark_early(self, keys: Iterable[Key]) -> None:
+        """These cells were calculated (early, as an input, or in their turn): do not calculate them again."""
+
+    def clear_early(self, item: str) -> None:
+        """This item is done: its early marks are no longer needed."""
+
 
 @dataclass
 class CellWrites:
     """Calculated-value rows to add and the dependency edges to change, for a set of cells."""
 
-    rows: list[dict[str, Any]]    # item, ckey, state, value, err, commit_id
-    edges: list[dict[str, Any]]   # src_item, src_key, dst_kind, dst_item, dst_key
+    rows: list[dict[str, Any]]    # key, state, value, err, commit_id
+    edges: list[tuple[Key, Key]]  # (a cell that is read, the cell that reads it)
     drop_edges_to: set[Key]       # cells whose stored edges are replaced by `edges`
 
 
@@ -100,7 +126,7 @@ class RunWrites:
     """Check-result rows to add, and the edges from the cells each run reads (for a batch)."""
 
     rows: list[dict[str, Any]]    # check_id, run_key, passed, why, cells, commit_id
-    edges: list[dict[str, Any]]
+    edges: list[tuple[Key, str, str]]   # (a cell that is read, the check id, the run's key)
 
 
 def recalculate(reader: StateReader, commit: int) -> Iterator[CellWrites | RunWrites]:
@@ -124,6 +150,61 @@ def recalculate(reader: StateReader, commit: int) -> Iterator[CellWrites | RunWr
     for runs in dirty.runs(CHUNK):
         _, run_results, _, run_reads = compute(reader, d, set(), runs, dirty.unsettled)
         yield run_writes(reader, commit, run_results, run_reads, fresh=False)
+
+
+def load(reader: StateReader, apply: Callable[[CellWrites | RunWrites], None], commit: int, name: str, max_cells: int) -> None:
+    """Calculate a model just loaded: every formula cell and every check run, in chunks. Items go in dependency order where that is
+    known, but any order is correct: a chunk calculates what it reads and has not been calculated yet. `apply` stores what a chunk
+    returns, before the next one is asked for."""
+    d = reader.definition()
+    model = d.model
+    done: set[str] = set()
+    reader.begin_load()
+
+    def settled(k: Key) -> bool:
+        return k[0] in done or reader.is_early(k)
+
+    def cells_of(item: str) -> Iterator[Key]:
+        it = model.items[item]
+        if it.formula is not None:
+            labels = [model.dimensions[x].coords for x in it.dims]
+            total = 1
+            for x in labels:
+                total *= len(x)
+            if total > max_cells:
+                raise ValueError(f"{name}: {item} has {total:,} cells to calculate, over the limit of {max_cells:,} "
+                                 "(raise tracemodel.store.persistent.MAX_CALC_CELLS): a cell that is not tracked would leave "
+                                 "the cells that read it wrong")
+            for combo in itertools.product(*labels):
+                yield item, tuple(str(x) for x in combo)
+        yield from reader.formula_cells(item)
+
+    for item in item_order(model):
+        if model.items[item].formula is None and not reader.has_formulas(item):
+            done.add(item)
+            continue
+        todo = iter(cells_of(item))
+        while True:
+            batch = list(itertools.islice(todo, CHUNK))
+            if not batch:
+                break
+            early = reader.early(batch)
+            chunk = [k for k in batch if k not in early]   # not already calculated as something's input
+            if not chunk:
+                continue
+            cell_results, _, reads, _ = compute(reader, d, set(chunk), [], lambda k: not settled(k))
+            cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
+            refuse_loops(cell_results, reader.is_formula)
+            reader.mark_early(cell_results)
+            apply(cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
+        done.add(item)
+        reader.clear_early(item)
+
+    for check in model.checks.values():
+        runs = [(check.id, at) for at in check.runs()]
+        for i in range(0, len(runs), CHUNK):
+            _, run_results, _, run_reads = compute(reader, d, set(), runs[i:i + CHUNK], lambda k: False)
+            apply(run_writes(reader, commit, run_results, run_reads, fresh=True))
 
 
 def compute(reader: StateReader, d: Definition, cells: set[Key], runs: list[Run], unsettled: Callable[[Key], bool]):
@@ -286,12 +367,11 @@ def cell_writes(reader: StateReader, commit: int, results: dict[Key, tuple[str, 
                 continue   # no calculated value, and none was kept
         elif before is not None and before[0] == state and before[1] == value:
             continue
-        rows.append({"item": k[0], "ckey": ckey(k[1]), "state": state, "value": value if state == "value" else None,
+        rows.append({"key": k, "state": state, "value": value if state == "value" else None,
                      "err": value if state == "error" else None, "commit_id": commit})
     formula_changed = set(formula_changed)
     written = [k for k in results if fresh or k in formula_changed]
-    edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "cell", "dst_item": k[0], "dst_key": ckey(k[1])}
-             for k in written for s in reads.get(k, ())]
+    edges = [(s, k) for k in written for s in reads.get(k, ())]
     return CellWrites(rows, edges, set() if fresh else formula_changed)
 
 
@@ -312,8 +392,7 @@ def run_writes(reader: StateReader, commit: int, results: dict[tuple[str, str], 
                 rows.append({"check_id": cid, "run_key": rk, "passed": False, "why": why, "cells": text, "commit_id": commit})
     edges = []
     if fresh:
-        edges = [{"src_item": s[0], "src_key": ckey(s[1]), "dst_kind": "check", "dst_item": cid, "dst_key": rk}
-                 for (cid, rk), rr in reads.items() for s in rr]
+        edges = [(s, cid, rk) for (cid, rk), rr in reads.items() for s in rr]
     return RunWrites(rows, edges)
 
 

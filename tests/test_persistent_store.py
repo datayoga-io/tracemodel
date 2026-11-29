@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import date
 
 import pytest
@@ -53,6 +54,41 @@ def sql(store, text, *args):
     con = sqlite3.connect(store.path)
     try:
         return con.execute(text, args).fetchall()
+    finally:
+        con.close()
+
+
+def version_of(store, name):
+    """The id the layout keys a model's cells by."""
+    return sql(store, "SELECT def_version FROM model WHERE name = ?", name)[0][0]
+
+
+def keys_of(store, name, rows):
+    """(item id, coordinate id) rows of the layout's tables as (item, labels), for tests that look at what a write stored."""
+    with store._read() as cur:
+        d = store._definition(name, cur)
+        return store._layout._keys(cur, store._layout._shape(cur, d.version), list(rows), writer=False)
+
+
+def read_plan(store, *args, **kwargs):
+    """The query plans of the statements a `read_cells` runs on the cell tables."""
+    seen: list[str] = []
+    real = store._read
+
+    @contextmanager
+    def spying():
+        with real() as cur:
+            cur.set_trace_callback(seen.append)
+            yield cur
+
+    store._read = spying
+    try:
+        got = store.read_cells(*args, **kwargs)
+    finally:
+        store._read = real
+    con = sqlite3.connect(store.path)
+    try:
+        return got, [" ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + x)) for x in seen if "FROM coord_" in x and "cell e" in x]
     finally:
         con.close()
 
@@ -280,8 +316,8 @@ def test_a_write_recalculates_what_it_touches_and_a_read_finds_it(store, tmp_pat
 def test_a_write_works_out_only_the_cells_it_touches(store, tmp_path):
     store.import_model("m", *parts(small_model(), tmp_path))
     store.append("m", [row("cost", "Q2", 1)])
-    new = sql(store, "SELECT item, ckey FROM calc WHERE model = 'm' AND commit_id = 2")
-    assert [(i, json.loads(c)) for i, c in new] == [("margin", ["Q2"])]
+    new = sql(store, "SELECT item, coord_id FROM calc WHERE mv = ? AND commit_id = 2", version_of(store, "m"))
+    assert [(i, list(k)) for i, k in keys_of(store, "m", new)] == [("margin", ["Q2"])]
 
 
 def test_a_new_failure_is_kept(store, tmp_path):
@@ -405,14 +441,15 @@ def test_names_with_dots_and_quotes_are_just_names(store):
     assert [c["v"] for c in store.read_cells("m", ["n"], where={"a.b": ["it's"]})] == [3]
 
 
-def test_a_dimension_name_with_a_quote_cannot_be_asked_about(store):
+def test_a_dimension_name_with_a_quote_can_be_asked_about(store):
+    """Dimensions are columns of integers, not paths in JSON text, so a name needs no escaping."""
     m = tm.Model()
-    m.add_dimension('a"b', ["x"])
-    m.add_item("n", ('a"b',))
-    store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {'a"b': "x"}, "value": 3, "source": {}}])
-    assert [c["v"] for c in store.read_cells("m", ["n"])] == [3]
-    with pytest.raises(ValueError, match="cannot be used in a query"):
-        store.read_cells("m", ["n"], where={'a"b': ["x"]})
+    m.add_dimension('a"b\\c', ["x", "it's"])
+    m.add_item("n", ('a"b\\c',))
+    store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {'a"b\\c': "x"}, "value": 3, "source": {}},
+                                          {"line_item": "n", "coords": {'a"b\\c': "it's"}, "value": 4, "source": {}}])
+    assert [c["v"] for c in store.read_cells("m", ["n"])] == [3, 4]
+    assert [c["v"] for c in store.read_cells("m", ["n"], where={'a"b\\c': ["it's"]})] == [4]
 
 
 def test_a_date_item_calculates_from_its_stored_text(store):
@@ -492,19 +529,20 @@ def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path
     """The cells a one-cell write classifies and the calculated rows it adds do not grow with the model."""
     seen, edge_deletes = [], []
     from tracemodel.store import calc
-    original, apply = calc._classify, PersistentStore._apply
+    from tracemodel.store.sqlite_layout import _State
+    original, apply = calc._classify, _State.apply
 
     def count(reader, d, keys, kinds):
         seen.append(len(keys))
         return original(reader, d, keys, kinds)
 
-    def watch(self, name, d, w):
+    def watch(self, w):
         if isinstance(w, calc.CellWrites):
             edge_deletes.append(len(w.drop_edges_to))
-        return apply(self, name, d, w)
+        return apply(self, w)
 
     monkeypatch.setattr(calc, "_classify", count)
-    monkeypatch.setattr(PersistentStore, "_apply", watch)
+    monkeypatch.setattr(_State, "apply", watch)
     sizes = {}
     for companies in (4, 40):
         m = tm.Model()
@@ -519,7 +557,7 @@ def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path
             seen.clear()
             edge_deletes.clear()
             s.append("m", [{"line_item": "a", "coords": {"t": "Q1", "s": "c0"}, "value": 5, "source": {}}])
-            written = sql(s, "SELECT count(*) FROM calc WHERE model = 'm' AND commit_id = 2")[0][0]
+            written = sql(s, "SELECT count(*) FROM calc WHERE mv = ? AND commit_id = 2", version_of(s, "m"))[0][0]
             sizes[companies] = (sum(seen), written)
     assert sizes[4] == sizes[40]
     assert set(edge_deletes) == {0}      # a plain value write never rewrites edges
@@ -584,9 +622,10 @@ def test_a_batch_writes_each_cell_once_even_when_an_input_errors(store):
     m.add_item("e", ("t",), formula='lambda x: [1][int(x["a"])]')
     m.add_item("z", ("t",), formula='lambda x: x["e"] + 1')
     store.import_model("m", m.to_dict(), [r("a", "Q1", 5), r("a", "Q2", 0)])
-    rows = sql(store, "SELECT item, ckey, state FROM calc WHERE model = 'm'")
-    assert len(rows) == len({(i, k) for i, k, _ in rows})                              # one current row for each cell
-    assert {(i, tuple(json.loads(k)), st) for i, k, st in rows if i == "e"} == {("e", ("Q1",), "error"), ("e", ("Q2",), "value")}
+    rows = sql(store, "SELECT item, coord_id, state FROM calc WHERE mv = ?", version_of(store, "m"))
+    assert len(rows) == len({(i, c) for i, c, _ in rows})                              # one current row for each cell
+    named = [(*k, st) for k, (_i, _c, st) in zip(keys_of(store, "m", [(i, c) for i, c, _ in rows]), rows, strict=True)]
+    assert {(i, k, st) for i, k, st in named if i == "e"} == {("e", ("Q1",), "error"), ("e", ("Q2",), "value")}
 
 
 # == reading while writing ==
@@ -659,7 +698,7 @@ def test_a_filter_keeps_the_cells_with_those_labels_entered_and_calculated(store
 def test_pages_follow_one_another_and_cover_everything_once(store):
     store.import_model("w", *wide_model())
     every = store.read_cells("w", ["amount", "double", "other"])
-    assert every == sorted(every, key=lambda c: (c["item"], json.dumps(list(c["coords"].values()), separators=(",", ":"))))
+    assert [c["item"] for c in every] == sorted(c["item"] for c in every)        # item by item
     pages, after = [], None
     while True:
         page = store.read_cells("w", ["amount", "double", "other"], after=after, limit=7)
@@ -673,16 +712,15 @@ def test_pages_follow_one_another_and_cover_everything_once(store):
 
 def test_a_dimension_filter_is_a_seek_not_a_scan(store):
     store.import_model("w", *wide_model())
-    plan = sql(store, "EXPLAIN QUERY PLAN SELECT item, ckey FROM cell WHERE model = 'w' AND item = 'amount' "
-                      "AND json_extract(coords, '$.\"company\"') = 'co1'")
-    assert any("cell_by_" in row[3] for row in plan), plan
-    assert {r[0] for r in sql(store, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'calc_by_%'")}
+    got, plans = read_plan(store, "w", ["amount"], where={"company": ["co1"]})
+    assert got and plans and all("coord_" in p and "_x" in p and "SCAN" not in p for p in plans), plans
+    assert len(sql(store, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'coord_%_x%'")) == 2   # one for each dimension
 
 
 def test_which_dimensions_get_an_index_can_be_chosen(tmp_path):
     with PersistentStore(tmp_path / "x.sqlite", write=True, index_dimensions=["company"]) as s:
         s.import_model("w", *wide_model())
-        names = {r[0] for r in sql(s, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'cell_by_%'")}
+        names = {r[0] for r in sql(s, "SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'coord_%_x%'")}
         assert len(names) == 1
         assert s.read_cells("w", ["amount"], where={"column": ["col3"]})      # an unindexed dimension is still asked about, by a scan
 
@@ -863,26 +901,9 @@ def test_a_filter_and_a_page_use_the_index_not_a_scan(tmp_path, where):
     path = tmp_path / "q.store"
     with PersistentStore(path, write=True) as s:
         s.import_model("m", m.to_dict(), rows)
-        seen: list[str] = []
-        real = s._read
-
-        from contextlib import contextmanager
-
-        @contextmanager
-        def spying():
-            with real() as cur:
-                cur.set_trace_callback(seen.append)
-                yield cur
-        s._read = spying
-        got = s.read_cells("m", ["a", "b"], where=where, limit=100)
+        got, plans = read_plan(s, "m", ["a", "b"], where=where, limit=100)
     assert got and all(c["coords"]["c"] in where.get("c", [c["coords"]["c"]]) for c in got)
-    sql = next(x for x in seen if "FROM cell" in x and "json_extract" in x)
-    con = sqlite3.connect(path)
-    try:
-        plan = " ".join(r[3] for r in con.execute("EXPLAIN QUERY PLAN " + sql))
-    finally:
-        con.close()
-    assert "USING INDEX cell_by_" in plan, plan
+    assert plans and all("_x" in p and "SCAN" not in p for p in plans), plans
 
 
 def test_a_page_across_items_continues_where_it_stopped(store, tmp_path):
@@ -894,7 +915,7 @@ def test_a_page_across_items_continues_where_it_stopped(store, tmp_path):
             break
         seen += [(c["item"], c["coords"]["t"]) for c in page]
         after = store.cursor(page[-1])
-    assert seen == sorted(seen) and len(seen) == 9 and len(set(seen)) == 9
+    assert [i for i, _ in seen] == sorted(i for i, _ in seen) and len(seen) == 9 and len(set(seen)) == 9
 
 
 def test_the_cell_count_of_models_follows_writes_without_counting_the_table(store, tmp_path):
@@ -911,7 +932,7 @@ def test_the_cell_count_of_models_follows_writes_without_counting_the_table(stor
     store.import_model("n", m.to_dict(), [{"line_item": "sales", "coords": {"t": "Q4"}, "value": 1}])
     store.append("n", [{"line_item": "sales", "coords": {"t": "Q4"}, "value": 2}, {"line_item": "sales", "coords": {"t": "Q2"}, "value": 3}])
     assert {x["name"]: x["cells"] for x in store.models()} == {"m": 6, "n": 2}
-    assert sql(store, "SELECT count(*) FROM cell WHERE model = 'n'") == [(2,)]
+    assert sql(store, "SELECT count(*) FROM cell WHERE mv = ?", version_of(store, "n")) == [(2,)]
 
 
 def test_a_commit_that_fails_after_the_log_was_written_leaves_nothing_behind(tmp_path, monkeypatch):

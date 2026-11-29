@@ -23,7 +23,12 @@ model, and a change costs what it reaches:
     read_cell(name, item, coords)     one cell with its history, or its formula and what it read
     check_failures(name)              the failing runs of the model's checks
 
-An engine that leaves these out still works: callers fall back to `repo()`, which loads the model. `capabilities` says
+An engine that leaves these out still works: callers fall back to `repo()`, which loads the model.
+
+Inside `PersistentStore` there is a second seam, `tracemodel.store.layout.Layout`: the engine keeps the file, the log, the commits and
+the definitions, and a layout keeps the cells (their values, history, calculated values and dependency edges). Cells are kept
+in whatever arrangement the layout likes and come back in its own stable order, so a columnar file or a sparse-array engine is
+one more `Layout`, not a new engine. `capabilities` says
 which an engine fills in. `tests/test_store_contract.py` is the suite any engine must pass: add it to `ENGINES` there.
 
 Security model of `PersistentStore`: it trusts the owner of the file and the processes that run as them; the file and

@@ -3,13 +3,16 @@
 import json
 
 import pytest
+from dict_layout import DictLayout
 
 import tracemodel as tm
 from tracemodel.store import UnknownModel, open_store
 
-# name -> a function that makes a writable store in a folder
+# name -> a function that makes a writable store in a folder. The second is the same engine over a second, very different layout of
+# the cells (plain dictionaries): what the engine promises must not depend on how the cells are kept.
 ENGINES = {
     "persistent": lambda tmp: open_store(tmp / "models.store", write=True),
+    "persistent over a dict layout": lambda tmp: open_store(tmp / "dict.store", write=True, layout=DictLayout()),
 }
 
 

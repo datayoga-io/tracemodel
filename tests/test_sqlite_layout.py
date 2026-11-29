@@ -1,0 +1,154 @@
+"""The SQLite layout: cells as small integers. What it stores, and what the engine may rely on."""
+
+import sqlite3
+
+import pytest
+from dict_layout import DictLayout
+
+import tracemodel as tm
+from tracemodel.store import calc
+from tracemodel.store.persistent import PersistentStore
+
+
+def sql(store, text, *args):
+    con = sqlite3.connect(store.path)
+    try:
+        return con.execute(text, args).fetchall()
+    finally:
+        con.close()
+
+
+def version_of(store, name):
+    return sql(store, "SELECT def_version FROM model WHERE name = ?", name)[0][0]
+
+
+@pytest.fixture
+def store(tmp_path):
+    with PersistentStore(tmp_path / "l.store", write=True) as s:
+        yield s
+
+
+def facts_model():
+    """Three measures that share their coordinates, a scalar, and an item that has only one of the dimensions."""
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2", "Q3", "Q4"])
+    m.add_dimension("co", ["acme", "bolt"])
+    for it in ("qty", "price", "cost"):
+        m.add_item(it, ("t", "co"))
+    m.add_item("rate", ("t",))
+    m.add_item("fee", ())
+    return m
+
+
+def fact(item, t=None, co=None, value=1):
+    coords = {k: v for k, v in (("t", t), ("co", co)) if v is not None}
+    return {"line_item": item, "coords": coords, "value": value, "source": {}}
+
+
+def test_items_that_share_a_coordinate_set_share_one_row_of_it(store):
+    rows = [fact(it, t, co) for it in ("qty", "price", "cost") for t in ("Q1", "Q2", "Q3") for co in ("acme", "bolt")]
+    store.import_model("m", facts_model().to_dict(), rows)
+    v = version_of(store, "m")
+    assert sql(store, "SELECT count(*) FROM cell WHERE mv = ?", v) == [(18,)]
+    assert sql(store, f"SELECT count(*) FROM coord_{v}") == [(6,)]                       # six combinations, however many measures
+
+
+def test_a_label_id_is_given_when_it_is_first_used_and_the_rank_keeps_the_dimensions_own_order(store):
+    store.import_model("m", facts_model().to_dict(), [fact("qty", "Q3", "acme"), fact("qty", "Q1", "acme"), fact("qty", "Q4", "bolt")])
+    v = version_of(store, "m")
+    got = {lab: (i, rank) for lab, i, rank in sql(store, "SELECT label, id, rank FROM label WHERE mv = ? AND dim = 0", v)}
+    assert got == {"Q3": (1, 3), "Q1": (2, 1), "Q4": (3, 4)}      # ids in the order seen, ranks in the dimension's order
+    # so a range is a join on rank, not a property of the ids
+    in_range = sql(store, f"SELECT l.label FROM label l JOIN coord_{v} c ON c.d0 = l.id WHERE l.mv = ? AND l.dim = 0 AND l.rank BETWEEN 1 AND 3 ORDER BY l.rank", v)
+    assert in_range == [("Q1",), ("Q3",)]
+
+
+def test_an_item_with_no_dimensions_and_one_with_some_are_kept_and_filtered(store):
+    store.import_model("m", facts_model().to_dict(), [fact("fee", value=9), fact("rate", "Q2", value=3), fact("qty", "Q2", "acme", 5)])
+    assert [c["v"] for c in store.read_cells("m", ["fee"])] == [9]
+    assert store.read_cells("m", ["rate"], where={"t": ["Q2"]})[0]["coords"] == {"t": "Q2"}
+    assert store.read_cells("m", ["rate"], where={"co": ["acme"]}) == []            # it has no such dimension
+    assert store.read_cell("m", "fee", {})["v"] == 9
+    store.append("m", [fact("fee", value=10), fact("rate", "Q3", value=4)])
+    assert sorted(c["v"] for c in store.read_cells("m", ["fee", "rate"])) == [3, 4, 10]
+
+
+def test_a_filter_on_a_label_nobody_used_or_a_dimension_the_model_lacks_keeps_nothing(store):
+    store.import_model("m", facts_model().to_dict(), [fact("qty", "Q1", "acme")])
+    assert store.read_cells("m", ["qty"], where={"t": ["Q4"]}) == []
+    assert store.read_cells("m", ["qty"], where={"nope": ["x"]}) == []
+    assert store.read_cells("m", ["qty"], where={"t": ["Q1", "Q4"]})[0]["coords"] == {"t": "Q1", "co": "acme"}
+
+
+def test_reading_never_builds_the_model(tmp_path, monkeypatch):
+    path = tmp_path / "r.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("qty", "Q1", "acme"), fact("fee", value=2)])
+    monkeypatch.setattr(PersistentStore, "_make_definition", staticmethod(lambda *a: pytest.fail("the model was built for a read")))
+    with PersistentStore(path) as s:
+        assert [c["v"] for c in s.read_cells("m", ["qty"], where={"t": ["Q1"]})] == [1]
+        assert s.read_cell("m", "qty", {"t": "Q1", "co": "acme"})["history"][0]["value"] == 1
+        assert len(s.cells("m")) == 2 and s.check_failures("m") == []
+
+
+def test_a_write_that_fails_after_it_gave_out_label_ids_leaves_none_behind(store, monkeypatch):
+    store.import_model("m", facts_model().to_dict(), [fact("qty", "Q1", "acme")])
+
+    def boom(*a, **k):
+        raise RuntimeError("stopped after the cells went in")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(calc, "recalculate", boom)
+        with pytest.raises(RuntimeError, match="stopped"):
+            store.append("m", [fact("qty", "Q3", "bolt")])
+    assert [c["coords"]["t"] for c in store.read_cells("m", ["qty"])] == ["Q1"]
+    store.append("m", [fact("qty", "Q4", "bolt", 7)])                                # the ids the failed write took are free again
+    store.append("m", [fact("qty", "Q3", "bolt", 9)])                                # and the label it tried to add is a new one now
+    got = {(c["coords"]["t"], c["coords"]["co"]): c["v"] for c in store.read_cells("m", ["qty"])}
+    assert got == {("Q1", "acme"): 1, ("Q4", "bolt"): 7, ("Q3", "bolt"): 9}
+
+
+def test_two_stores_on_one_file_give_out_label_ids_without_clashing(tmp_path):
+    path = tmp_path / "two.store"
+    with PersistentStore(path, write=True) as a:
+        a.import_model("m", facts_model().to_dict(), [fact("qty", "Q1", "acme")])
+        with PersistentStore(path, write=True) as b:
+            a.append("m", [fact("qty", "Q2", "acme", 2)])
+            b.append("m", [fact("qty", "Q3", "acme", 3)])
+            a.append("m", [fact("qty", "Q4", "bolt", 4)])
+            got = {c["coords"]["t"]: c["v"] for c in b.read_cells("m", ["qty"])}
+    assert got == {"Q1": 1, "Q2": 2, "Q3": 3, "Q4": 4}
+    v = version_of(a, "m")
+    ids = [i for (i,) in sql(a, "SELECT id FROM label WHERE mv = ? AND dim = 0", v)]
+    assert len(ids) == len(set(ids)) == 4
+
+
+def test_a_file_is_opened_by_the_layout_that_made_it(tmp_path):
+    path = tmp_path / "x.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("fee", value=1)])
+    assert sql(s, "SELECT value FROM meta WHERE key = 'layout'") == [("sqlite",)]
+    with pytest.raises(ValueError, match="'sqlite' layout"):
+        PersistentStore(path, layout=DictLayout())
+    with pytest.raises(ValueError, match="'sqlite' layout"):
+        PersistentStore(path, write=True, layout=DictLayout())
+
+
+def test_a_model_imported_again_drops_the_cells_of_the_old_one(store):
+    store.import_model("m", facts_model().to_dict(), [fact("qty", "Q1", "acme")])
+    old = version_of(store, "m")
+    store.import_model("m", facts_model().to_dict(), [fact("qty", "Q2", "bolt", 5)])
+    assert version_of(store, "m") != old
+    assert sql(store, "SELECT count(*) FROM cell WHERE mv = ?", old) == [(0,)] and sql(store, "SELECT count(*) FROM label WHERE mv = ?", old) == [(0,)]
+    assert not sql(store, "SELECT name FROM sqlite_master WHERE name = ?", f"coord_{old}")
+    assert [(c["coords"]["t"], c["v"]) for c in store.read_cells("m", ["qty"])] == [("Q2", 5)]
+
+
+def test_a_rebuilt_file_reads_the_same(tmp_path):
+    path = tmp_path / "rb.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("qty", "Q3", "acme", 3), fact("qty", "Q1", "bolt", 1), fact("fee", value=2)], commits=["load"])
+        s.append("m", [fact("qty", "Q3", "acme", 30), fact("rate", "Q2", value=8)], "restate")
+        before = (s.read_cells("m", ["qty", "rate", "fee"]), s.cells("m"), s.commits("m"))
+    with PersistentStore.rebuild(path) as s:
+        assert (s.read_cells("m", ["qty", "rate", "fee"]), s.cells("m"), s.commits("m")) == before

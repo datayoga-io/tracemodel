@@ -95,15 +95,21 @@ with ts.open_store("models.store") as store:                      # read-only un
     store.read_cells("retail", ["sales"], after=store.cursor(last_cell), limit=100)  # the next page
 ```
 
-- **The coordinates of a cell are kept as a JSON object** (JSONB), and each dimension is indexed, so `where` (the cells
-  whose dimension has one of some labels) and a page of an item are seeks, not scans. The current value of each cell is
-  one row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values.
+- **Labels are stored once.** Each dimension keeps its labels in a dictionary, each distinct set of labels is stored once however
+  many measures share it, and a cell is a number beside a reference to it. Every dimension is indexed, so `where` (the cells
+  whose dimension has one of some labels) and a page of an item are seeks, not scans. The current value of each cell is one
+  row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values. Cells come
+  back in the order they were first stored, a page at a time.
+- **The layout is replaceable.** The store keeps its file, log, commits and definitions itself and keeps the cells through a
+  `Layout` (`tracemodel.store.layout`). The one that ships keeps them in the same file; another arrangement (a columnar file, a
+  sparse-array engine) is a new `Layout` that passes the same tests, and a file is opened by the layout that made it.
 - **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
   written. The file is then derived: `PersistentStore.rebuild("models.store")` makes it again from the log, which is how
   a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
   applied when the store is next opened for writing. Without the log (`keep_log=False`) the file is the only record. The
   setting is made when the store is created; it can be turned off later, not back on.
 - **Limits.** One machine and a local disk (WAL needs shared memory), one writer at a time, and a file several times the size
-  of the same data in Parquet. Back up the file together with its `-wal`, or copy the log.
+  of the same data in Parquet (4.2 million cells of a wide fact table: 295 MB, against 12 MB). Back up the file together with
+  its `-wal`, or copy the log.
 - It has no branches, hashes or review: a model has one line of commits.
 - **Other engines.** `Store.capabilities` says which of `append`, `read_cells`, `read_cell` and `check_failures` an engine fills in; `tests/test_store_contract.py` is the suite a new engine must pass.

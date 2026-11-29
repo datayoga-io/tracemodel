@@ -1,35 +1,25 @@
-"""The persistent store: models kept in one file on disk, with calculated values kept beside the entered ones (built on SQLite).
+"""The persistent store: models kept in one file on disk, with calculated values kept beside the entered ones.
 
-A file holds any number of models. SQLite runs in WAL mode: any number of readers (in any process) never wait for the
-writer, and a writer appends while they read, so no buffer file stands beside the data. Each model is stored as its parts:
+A file holds any number of models, kept as SQLite in WAL mode: any number of readers (in any process) never wait for the writer, and
+a writer appends while they read, so no buffer file stands beside the data. The store is two parts with one seam between them.
+
+The engine (this module) keeps the file, its log, the commits, the definitions and the transactions, and decides how a write is
+checked, applied and recalculated:
 
     model(name, title, position, calc_commit, def_version, cell_count)
                                     one row per model; `calc_commit` is the commit its calculated values and failing
-                                    checks are current as of
+                                    checks are current as of; `def_version` is unique and never reused
     dimension / item / check_def    the definition, one row per part (`def` is JSON text)
     commit_info(model, commit_id, message, at)
                                     the commits, oldest first
-    cell(model, item, ckey, coords, value, commit_id)
-                                    the current entered value of each cell, one row each. `coords` is the cell's labels
-                                    as a JSON object ({dimension: label}, stored as JSONB), `ckey` the same labels as a
-                                    JSON list in the item's dimension order, which is the key and the paging order.
-                                    A missing cell has no row; a cell entered as nil has a row whose value is NULL; a
-                                    cell formula is a JSON object ({"formula": ...}).
-    version(model, item, ckey, commit_id, coords, value, source)
-                                    every value ever entered, append-only: a cell's history. Reading current values
-                                    never touches it.
-    calc(model, item, ckey, coords, state, value, err, commit_id)
-                                    the current calculated value of a formula cell. `state` is value, nil, error,
-                                    missing or entered (a tombstone: the cell has no calculated value now).
-    edge(model, src_*, dst_*)       which cell or check run reads which cell: the dependency graph
-    check_run(model, check_id, run_key, passed, why, cells, commit_id)
-                                    a check run's current result
 
-Dimensions are indexed (an expression index on `json_extract(coords, '$."<dimension>"')`, led by the model and item), so
-asking for the cells where a dimension has some labels is a seek, and a page of an item is a key range.
+The layout (`tracemodel.store.layout`, and `sqlite_layout` for the one that ships) keeps the cells: the current entered values, their
+history, the calculated values, the dependency edges and the check results, in whatever arrangement it likes, behind the `Layout`
+interface. The layout is chosen when a store is made and written into its file. A different arrangement (a columnar file, Parquet
+segments, a sparse-array engine) is a new `Layout`, not a change to this module.
 
-Writing works like Excel. A write adds a commit, finds the cells that read the changed ones through `edge`, calculates
-only those (from the stored values of what they read, never replaying commits), and stores their new values and the
+Writing works like Excel. A write adds a commit, finds the cells that read the changed ones through the stored dependency graph,
+calculates only those (from the stored values of what they read, never replaying commits), and stores their new values and the
 affected checks under the new commit, all in one transaction that also sets `calc_commit`. Loading a model is the same
 write run as a large batch onto an empty model. Reading never calculates.
 
@@ -38,17 +28,13 @@ The log. With `keep_log` (the default) every write is also appended, first, to a
 new storage format, and that repairs the file after a crash between the two. A write is a group of lines (a head, its
 rows in chunks, an end marker); a group without an end marker was cut short and is dropped. Without `keep_log` the
 file is the only record. The setting is made when the store is created; it can be turned off later, never back on.
-
-Needs SQLite 3.45 or newer for JSONB (older SQLite stores the coordinates as JSON text instead).
 """
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import json
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -63,6 +49,8 @@ import tracemodel as tm
 from .. import dates
 from ..values import NIL
 from . import NotCalculated, Store, UnknownModel, calc, fastjson
+from .layout import Entry, Layout
+from .sqlite_layout import SqliteLayout
 
 FORMAT = "tracemodel/2"                  # the definition's format
 FILE_FORMAT = "tracemodel-store/1"      # the file's schema
@@ -72,11 +60,6 @@ CHUNK = calc.CHUNK
 LOG_CHUNK = 1000             # rows to a log line
 BATCH = 5000                 # rows to an insert
 BUSY_MS = 30_000             # how long a writer waits for another before it gives up
-HINT_SHARE = 0.2             # a filter that keeps at most this share of a dimension's labels is read through that dimension's index
-
-_JSONB = sqlite3.sqlite_version_info >= (3, 45, 0)
-_COORDS_IN = "jsonb(?)" if _JSONB else "?"
-_FORMULA = "coalesce(json_type(value), '') = 'object'"   # a cell formula (as stored)
 
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID",
@@ -85,28 +68,14 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS item(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS check_def(model TEXT, position INT, id TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS commit_info(model TEXT, commit_id INT, message TEXT, at TEXT, PRIMARY KEY (model, commit_id)) WITHOUT ROWID",
-    # cell and calc are rowid tables: a dimension index then holds the 8-byte id, not the whole key (the key is 15 labels long in a
-    # wide model: 13 indexes took 1.7 KB of a 3.2 KB cell). Reading by key goes through the unique index, as paging does.
-    ("CREATE TABLE IF NOT EXISTS cell(id INTEGER PRIMARY KEY, model TEXT, item TEXT, ckey TEXT, coords BLOB, value TEXT, commit_id INT, "
-     "UNIQUE (model, item, ckey))"),
-    ("CREATE TABLE IF NOT EXISTS version(model TEXT, item TEXT, ckey TEXT, commit_id INT, coords BLOB, value TEXT, source TEXT, "
-     "PRIMARY KEY (model, item, ckey, commit_id)) WITHOUT ROWID"),
-    ("CREATE TABLE IF NOT EXISTS calc(id INTEGER PRIMARY KEY, model TEXT, item TEXT, ckey TEXT, coords BLOB, state TEXT, value TEXT, "
-     "err TEXT, commit_id INT, UNIQUE (model, item, ckey))"),
-    ("CREATE TABLE IF NOT EXISTS edge(model TEXT, src_item TEXT, src_key TEXT, dst_kind TEXT, dst_item TEXT, dst_key TEXT, "
-     "PRIMARY KEY (model, src_item, src_key, dst_kind, dst_item, dst_key)) WITHOUT ROWID"),
-    "CREATE INDEX IF NOT EXISTS edge_dst ON edge(model, dst_kind, dst_item, dst_key)",
-    ("CREATE TABLE IF NOT EXISTS check_run(model TEXT, check_id TEXT, run_key TEXT, passed INT, why TEXT, cells TEXT, commit_id INT, "
-     "PRIMARY KEY (model, check_id, run_key)) WITHOUT ROWID"),
 )
-TABLES = {"meta", "model", "dimension", "item", "check_def", "commit_info", "cell", "version", "calc", "edge", "check_run"}
-PER_MODEL = ("dimension", "item", "check_def", "cell", "version", "commit_info", "calc", "edge", "check_run")
+TABLES = {"meta", "model", "dimension", "item", "check_def", "commit_info"}
+PER_MODEL = ("dimension", "item", "check_def", "commit_info")
 
 Key = calc.Key
 ckey = calc.ckey
 
 _LOCKS: dict[str, threading.RLock] = {}
-_DIM_OK = re.compile(r"""[^"'\\\x00-\x1f]+\Z""")   # a dimension name that can sit in a quoted JSON path
 
 
 class LogProblem(tm.TraceModelError):
@@ -131,16 +100,6 @@ def _now() -> str:
 def _json(v: Any) -> str | None:
     """A value as stored: JSON text, or None (SQL NULL) for nil."""
     return None if v is None else fastjson.dumps(v)
-
-
-def _path(dim: str) -> str:
-    if not _DIM_OK.match(dim):
-        raise ValueError(f"dimension name {dim!r} cannot be used in a query (it holds a quote, a backslash or a control character)")
-    return f'$."{dim}"'
-
-
-def _index_name(table: str, dim: str) -> str:
-    return f"{table}_by_{hashlib.sha1(dim.encode()).hexdigest()[:12]}"
 
 
 # == the log ==================================================================================================
@@ -256,15 +215,16 @@ class PersistentStore(Store):
     """A file of models. Opened read-only unless `write=True`, which makes the file if it is missing.
 
     `keep_log` (a new file: True by default) keeps the JSONL log beside the file; see the module's text.
-    `index_dimensions` names the dimensions that get an index (default: every dimension of every model imported)."""
+    `index_dimensions` names the dimensions that get an index (default: every dimension of every model imported). `layout` is how the
+    cells are kept (default: `SqliteLayout`); a file is opened with the layout that made it."""
 
     def __init__(self, path: str | Path, *, write: bool = False, keep_log: bool | None = None,
-                 index_dimensions: Collection[str] | None = None):
+                 index_dimensions: Collection[str] | None = None, layout: Layout | None = None):
         self.path = Path(path)
         self.log_path = self.path.with_name(self.path.name + ".log")
         if not write and not self.path.is_file():
             raise FileNotFoundError(f"no store file at {self.path}")
-        self._setup(index_dimensions)
+        self._setup(index_dimensions, layout)
         if write:
             _private(self.path)
             self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
@@ -279,20 +239,27 @@ class PersistentStore(Store):
         try:
             with self._read() as cur:
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-                if not TABLES <= tables or self._meta(cur, "format") != FILE_FORMAT:
-                    raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(TABLES - tables)) or 'its format mark'})")
+                need = TABLES | self._layout.tables
+                if not need <= tables or self._meta(cur, "format") != FILE_FORMAT:
+                    raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(need - tables)) or 'its format mark'})")
+                self._check_layout(cur)
         except sqlite3.DatabaseError as e:
             raise ValueError(f"{self.path.name} is not a tracemodel store: {e}") from None
 
-    def _setup(self, index_dimensions: Collection[str] | None) -> None:
+    def _setup(self, index_dimensions: Collection[str] | None, layout: Layout | None = None) -> None:
         """The attributes a store has before it is opened, for `__init__` and for the store `rebuild` makes."""
         self._lock = _lock_for(self.path)
         self._defs: dict[str, calc.Definition] = {}
         self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
+        self._layout: Layout = layout if layout is not None else SqliteLayout()
         self._log: _Log | None = None
         self.con: sqlite3.Connection | None = None
         self.keep_log = True
-        self._label_counts: dict[tuple[str, int], dict[str, int]] = {}   # (model, definition version) -> labels per dimension
+
+    def _check_layout(self, cur: Any) -> None:
+        stored = self._meta(cur, "layout")
+        if stored is not None and stored != self._layout.name:
+            raise ValueError(f"{self.path.name} keeps its cells in the {stored!r} layout, not {self._layout.name!r}")
 
     def _enter_wal(self) -> None:
         """Switch the file to WAL. SQLite does not wait for a lock for this one, so another process doing its first open at the
@@ -317,13 +284,16 @@ class PersistentStore(Store):
         c.execute("BEGIN IMMEDIATE")
         try:
             existing = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
-            if existing and not TABLES <= existing:
-                raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(TABLES - existing))})")
+            need = TABLES | self._layout.tables
+            if existing and not need <= existing:
+                raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(need - existing))})")
             for sql in SCHEMA:
                 c.execute(sql)
+            self._layout.create(c)
             fresh = c.execute("SELECT 1 FROM meta WHERE key = 'format'").fetchone() is None
             if not fresh and self._meta(c, "format") != FILE_FORMAT:
                 raise ValueError(f"{self.path.name} is not a tracemodel store")
+            self._check_layout(c)
             stored = self._meta(c, "keep_log")
             if keep_log is None:
                 keep = True if stored is None else stored == "1"
@@ -335,6 +305,7 @@ class PersistentStore(Store):
             self.keep_log = keep
             if fresh:
                 self._set_meta(c, "format", FILE_FORMAT)
+                self._set_meta(c, "layout", self._layout.name)
                 self._set_meta(c, "log_offset", "0")
                 self._set_meta(c, "log_tx", "0")
                 if keep:
@@ -344,11 +315,15 @@ class PersistentStore(Store):
                 if not self.log_path.is_file():
                     raise LogProblem(f"{self.log_path.name} is missing: the store was made with a log")
                 self._log = _Log(self.log_path)
+                self._layout.recover(c, {n: cc or 0 for n, cc in c.execute("SELECT name, calc_commit FROM model")})
+                self._layout.begin()
                 self._sync_log()
             c.execute("COMMIT")
+            self._layout.release()
         except BaseException:
             if c.in_transaction:
                 c.execute("ROLLBACK")
+            self._layout.abort()
             raise
 
     @staticmethod
@@ -409,7 +384,7 @@ class PersistentStore(Store):
             self._set_meta(self.con, "log_tx", str(max(int(self._meta(self.con, "log_tx") or 0), head["tx"])))
 
     @classmethod
-    def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None) -> PersistentStore:
+    def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None, layout: Layout | None = None) -> PersistentStore:
         """Replace the store file with one made from its log, and return the store (opened for writing). The log is the record, so
         this is how a new schema or format is adopted: change the code, then rebuild. The old file is kept, with its -wal, as
         `<file>.before-rebuild` (or `.before-rebuild.1` and so on if that is taken). Other writers wait while it runs; close them first."""
@@ -424,20 +399,20 @@ class PersistentStore(Store):
             live = sqlite3.connect(path, isolation_level=None, timeout=BUSY_MS / 1000)
             live.execute("BEGIN IMMEDIATE")
         try:
-            return cls._rebuild_locked(path, log_path, log, index_dimensions)
+            return cls._rebuild_locked(path, log_path, log, index_dimensions, layout)
         finally:
             if live is not None:
                 live.close()
 
     @classmethod
-    def _rebuild_locked(cls, path: Path, log_path: Path, log: _Log, index_dimensions: Collection[str] | None) -> PersistentStore:
+    def _rebuild_locked(cls, path: Path, log_path: Path, log: _Log, index_dimensions: Collection[str] | None, layout: Layout | None) -> PersistentStore:
         end = log.scan(len(_Log.HEADER))
         tmp = path.with_name(path.name + ".rebuilding")
         for suffix in ("", "-wal", "-shm"):
             Path(str(tmp) + suffix).unlink(missing_ok=True)
         fresh = cls.__new__(cls)
         fresh.path, fresh.log_path = tmp, log_path
-        fresh._setup(index_dimensions)
+        fresh._setup(index_dimensions, layout)
         fresh._log = _Log(log_path)
         _private(tmp)
         fresh.con = sqlite3.connect(tmp, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
@@ -446,15 +421,19 @@ class PersistentStore(Store):
         c.execute("PRAGMA synchronous = OFF")   # a rebuild is thrown away if it fails
         for sql in SCHEMA:
             c.execute(sql)
+        fresh._layout.create(c)
         c.execute("BEGIN IMMEDIATE")
+        fresh._layout.begin()
         try:
             first = len(_Log.HEADER)
-            for k, v in (("format", FILE_FORMAT), ("keep_log", "1"), ("log_offset", str(first)), ("log_tx", "0")):
+            for k, v in (("format", FILE_FORMAT), ("layout", fresh._layout.name), ("keep_log", "1"), ("log_offset", str(first)), ("log_tx", "0")):
                 fresh._set_meta(c, k, v)
             fresh._replay(first, end)
             c.execute("COMMIT")
+            fresh._layout.release()
         except BaseException:
             c.execute("ROLLBACK")
+            fresh._layout.abort()
             c.close()
             for suffix in ("", "-wal", "-shm"):   # a failed rebuild leaves nothing behind
                 Path(str(tmp) + suffix).unlink(missing_ok=True)
@@ -475,19 +454,22 @@ class PersistentStore(Store):
         os.replace(tmp, path)
         for suffix in ("-wal", "-shm"):
             Path(str(tmp) + suffix).unlink(missing_ok=True)
-        return cls(path, write=True, index_dimensions=index_dimensions)
+        return cls(path, write=True, index_dimensions=index_dimensions, layout=layout)
 
     # == the definition, without values ==
-    def _definition(self, name: str) -> calc.Definition:
-        """The model's definition as a `Model` with no values, kept for this store. Raises `UnknownModel`."""
-        with self._read() as cur:
-            row = cur.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()
-            if row is None:
-                raise UnknownModel(name)
-            got = self._defs.get(name)
-            if got is None or got.version != row[0]:   # another connection may have replaced the model since
-                got = self._defs[name] = self._make_definition(self._definition_data(cur, name), row[0])
-            return got
+    def _definition(self, name: str, cur: Any = None) -> calc.Definition:
+        """The model's definition as a `Model` with no values, kept for this store (in the read `cur` is given, else in a read of its
+        own). Raises `UnknownModel`."""
+        if cur is None:
+            with self._read() as own:
+                return self._definition(name, own)
+        row = cur.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()
+        if row is None:
+            raise UnknownModel(name)
+        got = self._defs.get(name)
+        if got is None or got.version != row[0]:   # another connection may have replaced the model since
+            got = self._defs[name] = self._make_definition(self._definition_data(cur, name), row[0])
+        return got
 
     @staticmethod
     def _make_definition(data: dict[str, Any], version: int) -> calc.Definition:
@@ -530,6 +512,7 @@ class PersistentStore(Store):
         said = list(commits or [])
         with self._lock:
             c.execute("BEGIN IMMEDIATE")
+            self._layout.begin()
             try:
                 self._sync_log()
                 at = _now()
@@ -545,6 +528,7 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
+                self._layout.release()
                 if self._log is not None:
                     self._log.release()
             except BaseException:
@@ -558,6 +542,7 @@ class PersistentStore(Store):
                 self.con.execute("ROLLBACK")
         finally:
             self._defs.pop(name, None)
+            self._layout.abort()
             if self._log is not None:
                 self._log.rollback()
 
@@ -576,6 +561,8 @@ class PersistentStore(Store):
     def _do_import(self, name: str, definition: dict[str, Any], title: str, said: list[str], rows: Iterable[dict[str, Any]], at: str) -> int:
         c = self.con
         kept = c.execute("SELECT position, def_version FROM model WHERE name = ?", [name]).fetchall()   # a re-import keeps its place
+        if kept and kept[0][1] is not None:
+            self._layout.drop_model(c, kept[0][1])
         for t in PER_MODEL:
             c.execute(f"DELETE FROM {t} WHERE model = ?", [name])
         c.execute("DELETE FROM model WHERE name = ?", [name])
@@ -587,19 +574,26 @@ class PersistentStore(Store):
         for table, key, parts in (("dimension", "name", definition["dimensions"]), ("item", "name", definition["items"]),
                                   ("check_def", "id", definition["checks"])):
             c.executemany(f"INSERT INTO {table} VALUES (?, ?, ?, ?)", [(name, i, p[key], fastjson.dumps(p)) for i, p in enumerate(parts)])
-        dims = {i["name"]: list(i["dims"]) for i in definition["items"]}
-        n = self._cells(name, dims, rows, commit=None)
-        latest = c.execute("SELECT coalesce(max(commit_id), 1) FROM version WHERE model = ?", [name]).fetchone()[0]
-        latest = max(latest, len(said))
-        c.executemany("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [(name, i, said[i - 1] if i <= len(said) else "", at) for i in range(1, latest + 1)])
-        # the current value of each cell is its latest version
-        made = c.execute("INSERT INTO cell(model, item, ckey, coords, value, commit_id) SELECT model, item, ckey, coords, value, commit_id FROM version v WHERE model = ? AND commit_id = "
-                         "(SELECT max(commit_id) FROM version w WHERE w.model = v.model AND w.item = v.item AND w.ckey = v.ckey)", [name]).rowcount
-        c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [made, name])
         d = self._definition_in_txn(name)
-        self._load_calculated(name, d, latest)
+        self._layout.create_model(c, d)
+        state = self._layout.state(c, d)
+        n, top = 0, 1
+
+        def entries() -> Iterator[Entry]:
+            nonlocal n, top
+            for r in rows:
+                e = self._entry(d.dims, r, r.get("commit", 1))
+                n += 1
+                top = max(top, e.commit)
+                yield e
+
+        state.put(entries(), track=False)
+        latest = max(top, len(said))
+        c.executemany("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [(name, i, said[i - 1] if i <= len(said) else "", at) for i in range(1, latest + 1)])
+        c.execute("UPDATE model SET cell_count = ? WHERE name = ?", [self._layout.cell_count(c, d.version), name])
+        calc.load(state, state.apply, latest, name, MAX_CALC_CELLS)
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [latest, name])
-        self._index(definition)
+        self._layout.finish_model(c, d, self._index_dimensions)
         return n
 
     def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
@@ -612,6 +606,7 @@ class PersistentStore(Store):
         c = self._need_write()
         with self._lock:
             c.execute("BEGIN IMMEDIATE")
+            self._layout.begin()
             try:
                 self._sync_log()
                 d = self._definition_in_txn(name)
@@ -626,6 +621,7 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
+                self._layout.release()
                 if self._log is not None:
                     self._log.release()
             except BaseException:
@@ -649,21 +645,28 @@ class PersistentStore(Store):
         c = self.con
         commit = c.execute("SELECT coalesce(max(commit_id), 0) + 1 FROM commit_info WHERE model = ?", [name]).fetchone()[0]
         c.execute("INSERT INTO commit_info VALUES (?, ?, ?, ?)", [name, commit, message, at])   # the key refuses a taken number
-        state = _State(c, name, d)
+        state = self._layout.state(c, d)
         state.begin_write()
         n = 0
         for chunk in chunks:
-            keys = list(chunk)
-            # a cell that holds a formula of its own, before this chunk or now: its edges are rewritten
-            known, had_formula = self._known(name, keys)
-            state.note(keys, had_formula | {k for k, row in chunk.items() if "formula" in row})
-            self._cells(name, d.dims, chunk.values(), commit=commit)
-            c.execute("UPDATE model SET cell_count = cell_count + ? WHERE name = ?", [len(chunk) - known, name])   # the cells that are new
+            new = state.put((self._entry(d.dims, row, commit) for row in chunk.values()), track=True)
+            c.execute("UPDATE model SET cell_count = cell_count + ? WHERE name = ?", [new, name])   # the cells that are new
             n += len(chunk)
         for w in calc.recalculate(state, commit):
-            self._apply(name, d, w)   # stored before the next chunk, which reads it
+            state.apply(w)   # stored before the next chunk, which reads it
         c.execute("UPDATE model SET calc_commit = ? WHERE name = ?", [commit, name])
         return commit, n
+
+    @staticmethod
+    def _entry(dims: dict[str, list[str]], row: Mapping[str, Any], commit: int) -> Entry:
+        """A value row as the layout stores it: its cell, its value and source as JSON text, and its commit."""
+        item = row["line_item"]
+        try:
+            labels = tuple(str(row["coords"][x]) for x in dims[item])
+        except KeyError as e:
+            raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} do not match its dims {dims.get(item)}") from e
+        data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
+        return Entry((item, labels), _json(data if "formula" in data else data["value"]), _json(row.get("source")), commit)
 
     @staticmethod
     def _key_of(d: calc.Definition, row: Mapping[str, Any]) -> Key:
@@ -688,157 +691,7 @@ class PersistentStore(Store):
             model.seed(replace=True)   # what set_value recorded was only for checking
         return out
 
-    def _cells(self, name: str, dims: dict[str, list[str]], rows: Iterable[dict[str, Any]], commit: int | None) -> int:
-        """Insert version rows (and, for a commit, the cell's current row); `commit` None takes each row's own (`"commit"`, default 1)
-        and leaves the current rows to be made from the versions."""
-        c = self.con
-        n = 0
-        versions: list[tuple] = []
-        current: list[tuple] = []
-
-        def flush() -> None:
-            if versions:
-                c.executemany(f"INSERT OR REPLACE INTO version VALUES (?, ?, ?, ?, {_COORDS_IN}, ?, ?)", versions)
-                versions.clear()
-            if current:
-                c.executemany(f"INSERT INTO cell(model, item, ckey, coords, value, commit_id) VALUES (?, ?, ?, {_COORDS_IN}, ?, ?) "
-                              "ON CONFLICT(model, item, ckey) DO UPDATE SET coords = excluded.coords, value = excluded.value, "
-                              "commit_id = excluded.commit_id", current)
-                current.clear()
-
-        for row in rows:
-            item = row["line_item"]
-            try:
-                labels = [str(row["coords"][x]) for x in dims[item]]
-            except KeyError as e:
-                raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} do not match its dims {dims.get(item)}") from e
-            data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
-            value = _json(data if "formula" in data else data["value"])
-            k = ckey(labels)
-            coords = fastjson.dumps(dict(zip(dims[item], labels, strict=True)))
-            cid = commit if commit is not None else row.get("commit", 1)
-            versions.append((name, item, k, cid, coords, value, _json(row.get("source"))))
-            if commit is not None:
-                current.append((name, item, k, coords, value, cid))
-            n += 1
-            if len(versions) >= BATCH:
-                flush()
-        flush()
-        return n
-
-    def _index(self, definition: Mapping[str, Any]) -> None:
-        """An index on each dimension's label, for the entered and for the calculated cells, made once per dimension name; then
-        statistics, which the planner needs to use them."""
-        c = self.con
-        want = {d["name"] for d in definition["dimensions"]}
-        if self._index_dimensions is not None:
-            want &= self._index_dimensions
-        for dim in sorted(want):
-            if not _DIM_OK.match(dim):
-                continue
-            for table in ("cell", "calc"):
-                name = _index_name(table, dim)
-                if c.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?", [name]).fetchone() is None:
-                    c.execute(f"CREATE INDEX {name} ON {table}(model, item, json_extract(coords, '{_path(dim)}'))")
-        c.execute("PRAGMA analysis_limit = 2000")
-        c.execute("ANALYZE")
-
     # == calculating, as a batch and as a change ==
-    def _load_calculated(self, name: str, d: calc.Definition, commit: int) -> None:
-        """Calculate a model just loaded: every formula cell and every check run, in chunks. Items go in dependency
-        order where that is known, but any order is correct: a chunk calculates what it reads and has not been
-        calculated yet."""
-        c = self.con
-        reader = _State(c, name, d)
-        model = d.model
-        done: set[str] = set()
-        c.execute("DROP TABLE IF EXISTS temp._written")   # cells calculated early as something's input, of the item being worked on
-        c.execute("CREATE TEMP TABLE _written(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
-
-        def settled(k: Key) -> bool:
-            return k[0] in done or c.execute("SELECT 1 FROM _written WHERE item = ? AND ckey = ?", [k[0], ckey(k[1])]).fetchone() is not None
-
-        def has_own(item: str) -> bool:
-            return c.execute(f"SELECT 1 FROM cell WHERE model = ? AND item = ? AND {_FORMULA} LIMIT 1", [name, item]).fetchone() is not None
-
-        def is_own(k: Key) -> bool:
-            return c.execute(f"SELECT 1 FROM cell WHERE model = ? AND item = ? AND ckey = ? AND {_FORMULA}", [name, k[0], ckey(k[1])]).fetchone() is not None
-
-        def cells_of(item: str) -> Iterable[Key]:
-            it = model.items[item]
-            if it.formula is not None:
-                labels = [model.dimensions[x].coords for x in it.dims]
-                total = 1
-                for x in labels:
-                    total *= len(x)
-                if total > MAX_CALC_CELLS:
-                    raise ValueError(f"{name}: {item} has {total:,} cells to calculate, over the limit of {MAX_CALC_CELLS:,} "
-                                     "(raise tracemodel.store.persistent.MAX_CALC_CELLS): a cell that is not tracked would leave "
-                                     "the cells that read it wrong")
-                for combo in itertools.product(*labels):
-                    yield item, tuple(str(x) for x in combo)
-            for (k,) in c.execute(f"SELECT ckey FROM cell WHERE model = ? AND item = ? AND {_FORMULA} ORDER BY ckey", [name, item]):
-                yield item, tuple(fastjson.loads(k))
-
-        for item in calc.item_order(model):
-            if model.items[item].formula is None and not has_own(item):
-                done.add(item)
-                continue
-            todo = iter(cells_of(item))
-            while True:
-                batch = list(itertools.islice(todo, CHUNK))
-                if not batch:
-                    break
-                early = {kk for (kk,) in c.execute("SELECT ckey FROM _written WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                                                   [item, fastjson.dumps([ckey(k[1]) for k in batch])])}
-                chunk = [k for k in batch if ckey(k[1]) not in early]   # not already calculated as something's input
-                if not chunk:
-                    continue
-                cell_results, _, reads, _ = calc.compute(reader, d, set(chunk), [], lambda k: not settled(k))
-                cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
-                calc.refuse_loops(cell_results, is_own)
-                c.executemany("INSERT OR IGNORE INTO _written VALUES (?, ?)", [(k[0], ckey(k[1])) for k in cell_results])
-                self._apply(name, d, calc.cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
-            done.add(item)
-            c.execute("DELETE FROM _written WHERE item = ?", [item])
-
-        for check in model.checks.values():
-            runs = [(check.id, at) for at in check.runs()]
-            for i in range(0, len(runs), CHUNK):
-                _, run_results, _, run_reads = calc.compute(reader, d, set(), runs[i:i + CHUNK], lambda k: False)
-                self._apply(name, d, calc.run_writes(reader, commit, run_results, run_reads, fresh=True))
-
-    def _known(self, name: str, keys: list[Key]) -> tuple[int, set[Key]]:
-        """Of these cells: how many already have a value, and which of those hold a formula of their own (before the write)."""
-        known, formulas = 0, set()
-        for item, ks in _by_item(keys).items():
-            for kk, own in self.con.execute(
-                    f"SELECT ckey, {_FORMULA} FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                known += 1
-                if own:
-                    formulas.add((item, tuple(fastjson.loads(kk))))
-        return known, formulas
-
-    def _apply(self, name: str, d: calc.Definition, w: calc.CellWrites | calc.RunWrites) -> None:
-        """Store what the calculation returned for a chunk."""
-        c = self.con
-        if isinstance(w, calc.CellWrites):
-            c.executemany(
-                f"INSERT INTO calc(model, item, ckey, coords, state, value, err, commit_id) VALUES (?, ?, ?, {_COORDS_IN}, ?, ?, ?, ?) "
-                "ON CONFLICT(model, item, ckey) DO UPDATE SET coords = excluded.coords, state = excluded.state, value = excluded.value, "
-                "err = excluded.err, commit_id = excluded.commit_id",
-                [(name, r["item"], r["ckey"], fastjson.dumps(dict(zip(d.dims[r["item"]], fastjson.loads(r["ckey"]), strict=True))),
-                  r["state"], _json(r["value"]), r["err"], r["commit_id"]) for r in w.rows])
-            if w.drop_edges_to:
-                c.executemany("DELETE FROM edge WHERE model = ? AND dst_kind = 'cell' AND dst_item = ? AND dst_key = ?",
-                              [(name, k[0], ckey(k[1])) for k in w.drop_edges_to])
-        else:
-            c.executemany("INSERT OR REPLACE INTO check_run VALUES (?, ?, ?, ?, ?, ?, ?)",
-                          [(name, r["check_id"], r["run_key"], int(r["passed"]), r["why"], r["cells"], r["commit_id"]) for r in w.rows])
-        c.executemany("INSERT OR IGNORE INTO edge VALUES (?, ?, ?, ?, ?, ?)",
-                      [(name, e["src_item"], e["src_key"], e["dst_kind"], e["dst_item"], e["dst_key"]) for e in w.edges])
-
     # == reading ==
     def models(self) -> list[dict[str, Any]]:
         """The models in the file: name, title and how big each is."""
@@ -877,19 +730,13 @@ class PersistentStore(Store):
     def cells(self, name: str, commit: int | None = None) -> list[dict[str, Any]]:
         """The latest value of each cell, as the rows of a values file; or the cells entered in one commit."""
         with self._read() as cur:
-            if cur.execute("SELECT 1 FROM model WHERE name = ?", [name]).fetchone() is None:
-                raise UnknownModel(name)
+            version = self._current_version(cur, name)
             dims = self._dims(cur, name)
-            if commit is not None:
-                rows = cur.execute("SELECT item, ckey, value, source FROM version WHERE model = ? AND commit_id = ?", [name, commit]).fetchall()
-            else:
-                rows = cur.execute("SELECT c.item, c.ckey, c.value, v.source FROM cell c JOIN version v "
-                                   "ON v.model = c.model AND v.item = c.item AND v.ckey = c.ckey AND v.commit_id = c.commit_id "
-                                   "WHERE c.model = ?", [name]).fetchall()
+            found = self._layout.entries(cur, version, commit)
         out = []
-        for item, k, value, source in rows:
+        for (item, labels), value, source in found:
             v = None if value is None else fastjson.loads(value)
-            row = {"line_item": item, "coords": dict(zip(dims[item], fastjson.loads(k), strict=True)), "source": fastjson.loads(source) if source else None}
+            row = {"line_item": item, "coords": dict(zip(dims[item], labels, strict=True)), "source": fastjson.loads(source) if source else None}
             out.append(row | (v if isinstance(v, dict) else {"value": v}))
         return out
 
@@ -903,94 +750,44 @@ class PersistentStore(Store):
 
     # == asking, without loading the model ==
     @staticmethod
-    def _current(cur: Any, name: str) -> None:
-        """Refuse a model whose calculated values are not current as of its latest commit."""
-        row = cur.execute("SELECT calc_commit, (SELECT max(commit_id) FROM commit_info c WHERE c.model = m.name) "
+    def _current_version(cur: Any, name: str) -> int:
+        """The definition version the model's cells are keyed by. Raises `UnknownModel`."""
+        row = cur.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()
+        if row is None:
+            raise UnknownModel(name)
+        return row[0]
+
+    @staticmethod
+    def _current(cur: Any, name: str) -> int:
+        """Refuse a model whose calculated values are not current as of its latest commit; else its definition version."""
+        row = cur.execute("SELECT calc_commit, (SELECT max(commit_id) FROM commit_info c WHERE c.model = m.name), def_version "
                           "FROM model m WHERE name = ?", [name]).fetchone()
         if row is None:
             raise UnknownModel(name)
         if row[0] is None or (row[1] is not None and row[0] < row[1]):
             raise NotCalculated(f"{name}: calculated values are current as of commit {row[0]}, the latest is {row[1]}")
+        return row[2]
 
     def read_cells(self, name: str, items: Iterable[str], *, where: Mapping[str, Iterable[str]] | None = None,
                    after: str | None = None, limit: int | None = None) -> list[dict[str, Any]]:
         """The cells of `items`, entered and calculated, each as `{item, coords, v}` (and `nil` for a cell entered or
-        calculated as nil, `err` for a formula that could not be worked out), in the order of (item, ckey).
+        calculated as nil, `err` for a formula that could not be worked out), item by item and, within an item, in a stable order
+        (the order its coordinates were first stored).
 
         `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a cell with no such
-        dimension is left out; a dimension whose name holds a quote, a backslash or a control character cannot be filtered on: ValueError).
-        `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
+        dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
         page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
-        wanted = sorted(set(items))
-        start: tuple[str, str] | None = None
+        start: Key | None = None
         if after is not None:
             try:
                 item_, key_ = fastjson.loads(after)
-                start = (str(item_), str(key_))
+                start = (str(item_), tuple(str(x) for x in fastjson.loads(key_)))
             except (ValueError, TypeError, IndexError, KeyError):
                 raise ValueError(f"{after!r} is not a cursor from this store") from None
+        wanted_where = {dim: [str(x) for x in labels] for dim, labels in (where or {}).items()}
         with self._read() as cur:
-            self._current(cur, name)
-            flt, fargs = "", {}
-            wanted_where = {dim: [str(x) for x in labels] for dim, labels in (where or {}).items()}
-            for i, (dim, labels) in enumerate(wanted_where.items()):
-                flt += f" AND json_extract(coords, '{_path(dim)}') IN (SELECT value FROM json_each(:w{i}))"
-                fargs[f"w{i}"] = fastjson.dumps(labels)
-            hint_cell, hint_calc = self._index_hints(cur, name, wanted_where)
-            rows: list[Any] = []
-            # One statement per item, with the item a single bound value: that is what lets the planner seek the dimension's
-            # index (an item list as a subquery makes it scan the item), and a page is a key range of each item in turn.
-            for item in wanted:
-                if start and item < start[0]:
-                    continue
-                left = None if limit is None else limit - len(rows)
-                if left is not None and left <= 0:
-                    break
-                args = {**fargs, "m": name, "i": item, "limit": left}
-                page = ""
-                if start and item == start[0]:
-                    page, args["a_key"] = " AND ckey > :a_key", start[1]
-                order = " ORDER BY ckey LIMIT :limit" if left is not None else ""
-                # The entered cells and the calculated ones are two statements, merged here: one statement over both with an outer
-                # ORDER BY makes the planner read the item in key order instead of seeking the dimension's index.
-                entered = cur.execute(
-                    f"SELECT item, ckey, json(coords), value, value IS NULL, NULL FROM cell{hint_cell} "
-                    f"WHERE model = :m AND item = :i AND NOT {_FORMULA}{flt}{page}{order}", args).fetchall()
-                calculated = cur.execute(
-                    f"SELECT item, ckey, json(coords), value, state = 'nil', CASE WHEN state = 'error' THEN err END FROM calc c{hint_calc} "
-                    "WHERE model = :m AND item = :i AND state NOT IN ('missing', 'entered')"
-                    " AND NOT EXISTS (SELECT 1 FROM cell e WHERE e.model = c.model AND e.item = c.item AND e.ckey = c.ckey "
-                    f"AND NOT coalesce(json_type(e.value), '') = 'object'){flt}{page}{order}", args).fetchall()
-                merged = sorted(entered + calculated, key=lambda r: r[1])
-                rows += merged if left is None else merged[:left]
-        return [{"item": item, "coords": fastjson.loads(c), "v": fastjson.loads(v) if v is not None else None,
-                 **({"nil": True} if nil else {}), **({"err": err} if err is not None else {})} for item, _k, c, v, nil, err in rows]
-
-    def _index_hints(self, cur: Any, name: str, where: Mapping[str, list[str]]) -> tuple[str, str]:
-        """`INDEXED BY` clauses for the cell and the calculated-cell tables, naming the index of the most selective filter.
-
-        With one filter the planner seeks the dimension's index, but with two or more it falls back to reading the whole item (it
-        cannot size an `IN` over a subquery): 243 ms instead of 7 ms at 4M cells. So the store chooses: the dimension whose labels
-        keep the smallest share of its labels, if that is a small share and the dimension has an index."""
-        if not where:
-            return "", ""
-        version = cur.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()[0]
-        sizes = self._label_counts.get((name, version))
-        if sizes is None:
-            sizes = self._label_counts[(name, version)] = dict(cur.execute(
-                "SELECT name, json_array_length(def, '$.coords') FROM dimension WHERE model = ?", [name]).fetchall())
-        best: tuple[float, str] | None = None
-        for dim, labels in where.items():
-            n = sizes.get(dim)
-            if n and _DIM_OK.match(dim):
-                share = len(set(labels)) / n
-                if share <= HINT_SHARE and (best is None or share < best[0]):
-                    best = (share, dim)
-        if best is None:
-            return "", ""
-        names = [_index_name("cell", best[1]), _index_name("calc", best[1])]
-        have = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (?, ?)", names)}
-        return (f" INDEXED BY {names[0]}" if names[0] in have else "", f" INDEXED BY {names[1]}" if names[1] in have else "")
+            version = self._current(cur, name)
+            return self._layout.read_cells(cur, version, list(items), wanted_where, start, limit)
 
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
@@ -1001,174 +798,55 @@ class PersistentStore(Store):
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),
         or, when calculated, its formula and the cells it reads with their current values."""
         with self._read() as cur:
-            self._current(cur, name)
+            version = self._current(cur, name)
             row = cur.execute("SELECT def FROM item WHERE model = ? AND name = ?", [name, item]).fetchone()
             if row is None:
                 raise tm.UnknownItem(f"{name}: no item {item!r}")
             definition = fastjson.loads(row[0])
             if set(coords) != set(definition["dims"]):
                 raise ValueError(f"{item} takes coords for ({', '.join(definition['dims'])}), got ({', '.join(coords)})")
-            k = ckey(str(coords[x]) for x in definition["dims"])
+            key: Key = (item, tuple(str(coords[x]) for x in definition["dims"]))
             messages = dict(cur.execute("SELECT commit_id, message FROM commit_info WHERE model = ?", [name]).fetchall())
             history = [{"commit": c, "message": messages.get(c) or "", "value": None if v is None else fastjson.loads(v), "nil": v is None,
                         "source": fastjson.loads(src) if src else None}
-                       for c, v, src in cur.execute("SELECT commit_id, value, source FROM version WHERE model = ? AND item = ? AND ckey = ? "
-                                                    "ORDER BY commit_id", [name, item, k]).fetchall()]
+                       for c, v, src in self._layout.history(cur, version, key)]
             last = history[-1] if history else None
             own = last["value"] if last and isinstance(last["value"], dict) else None
             out: dict[str, Any] = {"item": item, "coords": coords, "history": history,
                                    "formula": calc.formula_text(own["formula"]) if own else calc.formula_text(definition.get("formula"))}
             if own is not None or (last is None and definition.get("formula") is not None):   # calculated: by its own formula or the item's
-                got = cur.execute("SELECT state, value, err FROM calc WHERE model = ? AND item = ? AND ckey = ?", [name, item, k]).fetchone()
+                got = self._layout.calc_state(cur, version, key)
                 state, value, err = got if got else ("missing", None, None)
                 out |= {"kind": "calc", "v": fastjson.loads(value) if value else None, "err": err, "reads": [],
                         **({"nil": True} if state == "nil" else {})}
                 with self._lock:   # the definition model is shared with the writer
-                    model = self._definition(name).model
+                    model = self._definition(name, cur).model
                     model.seed(replace=True)
                     if own is not None:
                         model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])
                     reads = model.cell_reads(item, **{x: str(coords[x]) for x in definition["dims"]})
                     model.seed(replace=True)
-                    sources = [(s_item, dict(zip(model.items[s_item].dims, s_labels, strict=True)), s_labels) for s_item, s_labels in reads]
+                    sources = [(s_item, dict(zip(model.items[s_item].dims, s_labels, strict=True)), tuple(str(x) for x in s_labels))
+                               for s_item, s_labels in reads]
                 for s_item, s_coords, s_labels in sources:
-                    out["reads"].append({"item": s_item, "coords": s_coords, **self._latest(cur, name, s_item, ckey(s_labels))})
+                    out["reads"].append({"item": s_item, "coords": s_coords, **self._layout.current(cur, version, (s_item, s_labels))})
                 return out
         out |= {"kind": "entered", "v": last["value"] if last else None, **({"nil": True} if last and last["nil"] else {}),
                 "source": last["source"] if last else None}
         return out
 
-    @staticmethod
-    def _latest(cur: Any, name: str, item: str, k: str) -> dict[str, Any]:
-        """The current value of one cell, entered or calculated: {"v": ...}."""
-        r = cur.execute("SELECT value, coalesce(json_type(value), '') = 'object' FROM cell WHERE model = ? AND item = ? AND ckey = ?",
-                        [name, item, k]).fetchone()
-        if r and not r[1]:
-            return {"v": None if r[0] is None else fastjson.loads(r[0]), **({"nil": True} if r[0] is None else {})}
-        c = cur.execute("SELECT state, value, err FROM calc WHERE model = ? AND item = ? AND ckey = ?", [name, item, k]).fetchone()
-        if c and c[0] not in ("missing", "entered"):
-            return {"v": fastjson.loads(c[1]) if c[1] else None, **({"err": c[2]} if c[0] == "error" else {})}
-        return {"v": None}
-
     def check_failures(self, name: str) -> list[dict[str, Any]]:
         """The failing runs of the model's checks as of its latest commit: `{check_id, at, why, cells}`."""
         with self._read() as cur:
-            self._current(cur, name)
-            rows = cur.execute("SELECT check_id, run_key, why, cells FROM check_run WHERE model = ? AND NOT passed", [name]).fetchall()
+            rows = self._layout.check_failures(cur, self._current(cur, name))
         return [{"check_id": c, "at": dict(fastjson.loads(rk)), "why": why, "cells": fastjson.loads(cells)} for c, rk, why, cells in rows]
 
-
-class _Dirty:
-    """The cells a write reaches, kept in a temporary table and handed out a chunk at a time."""
-
-    def __init__(self, con: sqlite3.Connection):
-        self.con = con
-        self._after = ("", "")
-
-    def next(self, n: int) -> set[Key]:
-        rows = self.con.execute("SELECT item, ckey FROM _dirty WHERE done = 0 AND (item, ckey) > (?, ?) ORDER BY item, ckey LIMIT ?",
-                                [*self._after, n]).fetchall()
-        if rows:
-            self._after = rows[-1]
-        return {(i, tuple(fastjson.loads(k))) for i, k in rows}
-
-    def unsettled(self, key: Key) -> bool:
-        return self.con.execute("SELECT 1 FROM _dirty WHERE item = ? AND ckey = ? AND done = 0", [key[0], ckey(key[1])]).fetchone() is not None
-
-    def settle(self, keys: Iterable[Key]) -> None:
-        self.con.executemany("UPDATE _dirty SET done = 1 WHERE item = ? AND ckey = ?", [(k[0], ckey(k[1])) for k in keys])
-
-    def own(self, keys: Collection[Key]) -> set[Key]:
-        out: set[Key] = set()
-        for item, ks in _by_item(keys).items():
-            for (kk,) in self.con.execute("SELECT ckey FROM _own WHERE item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                                          [item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out.add((item, tuple(fastjson.loads(kk))))
-        return out
-
-    def runs(self, n: int) -> Iterator[list[calc.Run]]:
-        last = 0
-        while rows := self.con.execute("SELECT id, check_id, run_key FROM _runs WHERE id > ? ORDER BY id LIMIT ?", [last, n]).fetchall():
-            last = rows[-1][0]
-            yield [(cid, dict(fastjson.loads(rk))) for _i, cid, rk in rows]
 
 
 def _batches(rows: Iterable[Any], n: int) -> Iterator[list[Any]]:
     it = iter(rows)
     while batch := list(itertools.islice(it, n)):
         yield batch
-
-
-def _by_item(keys: Iterable[Key]) -> dict[str, list[Key]]:
-    by_item: dict[str, list[Key]] = {}
-    for k in keys:
-        by_item.setdefault(k[0], []).append(k)
-    return by_item
-
-
-class _State:
-    """The calculation's view of a model's stored state: queries over the tables of the writer's connection."""
-
-    def __init__(self, con: sqlite3.Connection, name: str, d: calc.Definition):
-        self.con, self.name, self.d = con, name, d
-
-    def definition(self) -> calc.Definition:
-        return self.d
-
-    def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
-        out: dict[Key, Any] = {}
-        for item, ks in _by_item(keys).items():
-            for kk, text, obj in self.con.execute(
-                    f"SELECT ckey, value, {_FORMULA} FROM cell WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [self.name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out[(item, tuple(fastjson.loads(kk)))] = NIL if text is None and not obj else fastjson.loads(text)
-        return out
-
-    def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
-        out: dict[Key, tuple[str, Any]] = {}
-        for item, ks in _by_item(keys).items():
-            for kk, state, v, err in self.con.execute(
-                    "SELECT ckey, state, value, err FROM calc WHERE model = ? AND item = ? AND ckey IN (SELECT value FROM json_each(?))",
-                    [self.name, item, fastjson.dumps([ckey(k[1]) for k in ks])]).fetchall():
-                out[(item, tuple(fastjson.loads(kk)))] = (state, err if state == "error" else (fastjson.loads(v) if v else None))
-        return out
-
-    def begin_write(self) -> None:
-        """Start noting what a write changes (in temporary tables, not in memory)."""
-        c = self.con
-        for t in ("_changed", "_own", "_dirty", "_runs"):
-            c.execute(f"DROP TABLE IF EXISTS temp.{t}")
-        c.execute("CREATE TEMP TABLE _changed(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
-        c.execute("CREATE TEMP TABLE _own(item TEXT, ckey TEXT, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
-
-    def note(self, changed: Collection[Key], own: Collection[Key]) -> None:
-        """A chunk of the write's cells, and those of them with a formula of their own."""
-        self.con.executemany("INSERT OR IGNORE INTO _changed VALUES (?, ?)", [(k[0], ckey(k[1])) for k in changed])
-        self.con.executemany("INSERT OR IGNORE INTO _own VALUES (?, ?)", [(k[0], ckey(k[1])) for k in own])
-
-    def dirty(self) -> _Dirty:
-        c = self.con
-        c.execute("CREATE TEMP TABLE _dirty(item TEXT, ckey TEXT, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (item, ckey)) WITHOUT ROWID")
-        c.execute("INSERT INTO _dirty(item, ckey) WITH RECURSIVE d(item, ckey) AS ("
-                  "SELECT item, ckey FROM _changed UNION "
-                  "SELECT e.dst_item, e.dst_key FROM edge e JOIN d ON e.src_item = d.item AND e.src_key = d.ckey "
-                  "WHERE e.model = ? AND e.dst_kind = 'cell') SELECT item, ckey FROM d", [self.name])
-        c.execute("CREATE TEMP TABLE _runs(id INTEGER PRIMARY KEY, check_id TEXT, run_key TEXT)")
-        c.execute("INSERT INTO _runs(check_id, run_key) SELECT DISTINCT e.dst_item, e.dst_key FROM edge e JOIN _dirty d "
-                  "ON e.src_item = d.item AND e.src_key = d.ckey WHERE e.model = ? AND e.dst_kind = 'check'", [self.name])
-        return _Dirty(c)
-
-    def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
-        by_check: dict[str, list[str]] = {}
-        for cid, rk in keys:
-            by_check.setdefault(cid, []).append(rk)
-        out = {}
-        for cid, rks in by_check.items():
-            for rk, passed, why, cells in self.con.execute(
-                    "SELECT run_key, passed, why, cells FROM check_run WHERE model = ? AND check_id = ? "
-                    "AND run_key IN (SELECT value FROM json_each(?))", [self.name, cid, fastjson.dumps(rks)]).fetchall():
-                out[(cid, rk)] = (bool(passed), why, cells)
-        return out
 
 
 __all__ = ["LogProblem", "PersistentStore"]
