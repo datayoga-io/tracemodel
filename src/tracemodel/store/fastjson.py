@@ -1,4 +1,4 @@
-"""JSON for the store's hot paths: orjson when it is installed (also built into Pyodide), else the standard library writing the same text.
+"""JSON for the store's hot paths: orjson when it can be imported (a dependency; also built into Pyodide), else the standard library writing the same text.
 
 Both write compact JSON (UTF-8 as it is, no spaces), and what they read back is equal. Text of a float is not always the same (they
 may print a very small or large one differently), so nothing compares stored value text: only labels, which are always strings, are

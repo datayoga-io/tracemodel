@@ -1558,3 +1558,46 @@ def test_a_check_the_model_does_not_have_is_a_definition_error_to_read():
     from tracemodel.errors import DefinitionError
     with pytest.raises(DefinitionError, match="no check"):
         build().check_reads("nope", {"t": "Q1"})
+
+
+# orjson is a dependency, so the suite runs with it; this runs the standard-library path, which a `--no-deps` install uses.
+WITHOUT_ORJSON = """
+import json, sys
+sys.modules["orjson"] = None                  # `import orjson` now fails, as on an install without it
+from tracemodel.store import fastjson
+from tracemodel.store.persistent import PersistentStore
+assert fastjson.orjson is None
+path, mode, data = sys.argv[1:4]
+if mode == "write":
+    definition, rows = json.load(open(data))
+    with PersistentStore(path, write=True) as s:
+        s.import_model("built", definition, rows)
+else:
+    with PersistentStore(path) as s:
+        out = s.repo("built").model
+        out.to_jsonl(data)
+"""
+
+
+def run_without_orjson(*args):
+    import subprocess
+    import sys
+    done = subprocess.run([sys.executable, "-c", WITHOUT_ORJSON, *map(str, args)], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+def test_a_store_is_the_same_with_or_without_orjson(tmp_path):
+    pytest.importorskip("orjson")
+    definition, rows = parts(build(), tmp_path)
+    (tmp_path / "in.json").write_text(json.dumps([definition, rows]))
+    # written without orjson, read with it
+    run_without_orjson(tmp_path / "plain.sqlite", "write", tmp_path / "in.json")
+    with PersistentStore(tmp_path / "plain.sqlite") as s:
+        s.repo("built").model.to_jsonl(tmp_path / "a.jsonl")
+    # written with orjson, read without it
+    with PersistentStore(tmp_path / "fast.sqlite", write=True) as s:
+        s.import_model("built", definition, rows)
+    run_without_orjson(tmp_path / "fast.sqlite", "read", tmp_path / "b.jsonl")
+    for name in ("a", "b"):
+        got = [json.loads(line) for line in (tmp_path / f"{name}.jsonl").read_text().splitlines()]
+        assert sort_rows(got) == sort_rows(rows)
