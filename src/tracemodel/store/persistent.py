@@ -224,7 +224,11 @@ class PersistentStore(Store):
         if write:
             _private(self.path)
             self.con = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False, timeout=BUSY_MS / 1000)
-            self._init_writer(keep_log)
+            try:
+                self._init_writer(keep_log)
+            except BaseException:
+                self.close()
+                raise
         else:
             self._check_file()
             with self._read() as cur:
@@ -237,7 +241,8 @@ class PersistentStore(Store):
                 tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
                 need = TABLES | self._layout.tables
                 if not need <= tables or self._meta(cur, "format") != FILE_FORMAT:
-                    raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(need - tables)) or 'its format mark'})")
+                    raise ValueError(f"{self.path.name} is not a tracemodel store (missing {', '.join(sorted(need - tables)) or 'its format mark'}); "
+                                     "a file made by an earlier build is rebuilt from its log (`PersistentStore.rebuild`)")
                 self._check_layout(cur)
         except sqlite3.DatabaseError as e:
             raise ValueError(f"{self.path.name} is not a tracemodel store: {e}") from None
@@ -481,10 +486,10 @@ class PersistentStore(Store):
             raise PermissionError(f"{self.path.name} is open read-only")
         return self.con
 
-    def _next_tx(self) -> int:
-        tx = int(self._meta(self.con, "log_tx") or 0) + 1
-        self._set_meta(self.con, "log_tx", str(tx))
-        return tx
+    def _next_seq(self) -> int:
+        seq = int(self._meta(self.con, "log_tx") or 0) + 1
+        self._set_meta(self.con, "log_tx", str(seq))
+        return seq
 
     def import_model(self, name: str, definition: dict[str, Any], values: Iterable[dict[str, Any]], title: str | None = None,
                      commits: list[str] | None = None) -> int:
@@ -508,14 +513,14 @@ class PersistentStore(Store):
                 at = _now()
                 rows: Iterable[dict[str, Any]] = values
                 if self._log is not None:
-                    tx = self._next_tx()
+                    seq = self._next_seq()
                     self._log.begin()
-                    self._log.write({"tx": tx, "op": "import", "model": name, "title": title or name, "definition": definition,
+                    self._log.write({"tx": seq, "op": "import", "model": name, "title": title or name, "definition": definition,
                                      "commits": said, "at": at})
-                    rows = self._logged(values, tx)
+                    rows = self._logged(values, seq)
                 n = self._do_import(name, definition, title or name, said, rows, at)
                 if self._log is not None:
-                    self._log.write({"tx": tx, "op": "end", "cells": n})
+                    self._log.write({"tx": seq, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
                 if self._log is not None:
@@ -536,17 +541,17 @@ class PersistentStore(Store):
             if self._log is not None:
                 self._log.rollback()
 
-    def _logged(self, rows: Iterable[dict[str, Any]], tx: int) -> Iterator[dict[str, Any]]:
+    def _logged(self, rows: Iterable[dict[str, Any]], seq: int) -> Iterator[dict[str, Any]]:
         """The rows, written to the log in chunks as they are read."""
         chunk: list[dict[str, Any]] = []
         for r in rows:
             chunk.append(r)
             if len(chunk) >= LOG_CHUNK:
-                self._log.write({"tx": tx, "op": "rows", "rows": chunk})
+                self._log.write({"tx": seq, "op": "rows", "rows": chunk})
                 chunk = []
             yield r
         if chunk:
-            self._log.write({"tx": tx, "op": "rows", "rows": chunk})
+            self._log.write({"tx": seq, "op": "rows", "rows": chunk})
 
     def _do_import(self, name: str, definition: dict[str, Any], title: str, said: list[str], rows: Iterable[dict[str, Any]], at: str) -> int:
         c = self.con
@@ -601,14 +606,14 @@ class PersistentStore(Store):
                 self._sync_log()
                 d = self._definition_in_txn(name)
                 at = _now()
-                tx = 0
+                seq = 0
                 if self._log is not None:
-                    tx = self._next_tx()
+                    seq = self._next_seq()
                     self._log.begin()
-                    self._log.write({"tx": tx, "op": "append", "model": name, "message": message, "at": at})
-                commit, n = self._do_append(name, d, self._validated_chunks(d, values, tx), message, at)
+                    self._log.write({"tx": seq, "op": "append", "model": name, "message": message, "at": at})
+                commit, n = self._do_append(name, d, self._validated_chunks(d, values, seq), message, at)
                 if self._log is not None:
-                    self._log.write({"tx": tx, "op": "end", "cells": n})
+                    self._log.write({"tx": seq, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
                 if self._log is not None:
@@ -619,14 +624,14 @@ class PersistentStore(Store):
                 raise
         return commit
 
-    def _validated_chunks(self, d: calc.Definition, values: Iterable[dict[str, Any]], tx: int) -> Iterator[dict[Key, dict[str, Any]]]:
+    def _validated_chunks(self, d: calc.Definition, values: Iterable[dict[str, Any]], seq: int) -> Iterator[dict[Key, dict[str, Any]]]:
         """The rows, `BATCH` at a time: checked as `set_value` checks them, and written to the log as they go. Only a batch is held."""
         for batch in _batches(values, BATCH):
             entered = self._validated(d, batch)
             if self._log is not None:
                 vals = list(entered.values())
                 for i in range(0, len(vals), LOG_CHUNK):
-                    self._log.write({"tx": tx, "op": "rows", "rows": vals[i:i + LOG_CHUNK]})
+                    self._log.write({"tx": seq, "op": "rows", "rows": vals[i:i + LOG_CHUNK]})
             yield entered
 
     def _do_append(self, name: str, d: calc.Definition, chunks: Iterable[dict[Key, dict[str, Any]]], message: str, at: str) -> tuple[int, int]:
@@ -768,7 +773,7 @@ class PersistentStore(Store):
         page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
         start: Key | None = None
         if after is not None:
-            try:
+            try:   # the inverse of `cursor()`: [item, the labels as JSON text]
                 item_, key_ = fastjson.loads(after)
                 start = (str(item_), tuple(str(x) for x in fastjson.loads(key_)))
             except (ValueError, TypeError, IndexError, KeyError):
@@ -781,7 +786,7 @@ class PersistentStore(Store):
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
         """The `after` that continues a page from this cell (one `read_cells` returned). Opaque: pass it back, do not build one."""
-        return fastjson.dumps([cell["item"], calc.ckey(cell["coords"].values())])
+        return fastjson.dumps([cell["item"], fastjson.dumps([str(x) for x in cell["coords"].values()])])
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),

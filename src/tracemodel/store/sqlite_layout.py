@@ -36,10 +36,9 @@ from ..values import NIL
 from . import calc, fastjson
 from .calc import CellWrites, Definition, Key, RunWrites
 from .layout import Entry, Layout, LayoutState
+from .sqlite_coords import BATCH, Shape
 
-BATCH = 5000                 # rows to an insert
 HINT_SHARE = 0.2             # a filter that keeps at most this share of a dimension's labels is read through that dimension's index
-MAX_MEMO = 1_000_000         # label ids kept in memory per model
 IN_LITERALS = 2000           # a filter with more labels than this is passed as a JSON list
 
 SCHEMA = (
@@ -71,36 +70,6 @@ _batches = fastjson.batches
 _json = fastjson.dumps_or_none
 
 
-class _Shape:
-    """What a layout knows of one model (one definition version): the order of its dimensions and items, and the labels it has seen."""
-
-    def __init__(self, version: int, dims: list[str], items: list[str], item_dims: dict[str, list[str]], sizes: dict[str, int]):
-        self.version = version
-        self.model: Any = None          # the `Model`, known to a writer (it ranks the labels it gives ids to), never to a read
-        self.dims, self.items, self.sizes = dims, items, sizes
-        self.dim_pos = {n: i for i, n in enumerate(dims)}
-        self.item_id = {n: i + 1 for i, n in enumerate(items)}
-        self.item_name = {i: n for n, i in self.item_id.items()}
-        self.cols = {it: [self.dim_pos[x] for x in item_dims[it]] for it in items}
-        self.ncols = max(len(dims), 1)
-        self.table = f"coord_{version}"
-        self.select = f"SELECT id FROM {self.table} WHERE " + " AND ".join(f"d{i} = ?" for i in range(self.ncols))
-        self.insert = f"INSERT INTO {self.table}(" + ", ".join(f"d{i}" for i in range(self.ncols)) + ") VALUES (" + ", ".join("?" * self.ncols) + ")"
-        self.ids: dict[tuple[int, str], int] = {}          # (dimension, label) -> id, as committed
-        self.names: dict[tuple[int, int], str] = {}        # (dimension, id) -> label, as committed
-        self.new_ids: dict[tuple[int, str], int] = {}      # the same, made by the write in progress (until it commits)
-        self.new_names: dict[tuple[int, int], str] = {}
-        self.next_id: dict[int, int] = {}
-        self.ranks: dict[int, dict[str, int]] = {}
-        self.indexed: set[int] | None = None
-
-    def rank(self, pos: int, label: str) -> int:
-        r = self.ranks.get(pos)
-        if r is None:
-            r = self.ranks[pos] = {str(x): i + 1 for i, x in enumerate(self.model.dimensions[self.dims[pos]].coords)}
-        return r.get(label, len(r) + 1)
-
-
 class SqliteLayout(Layout):
     """Cells as integers in the store's SQLite file. See the module's text."""
 
@@ -108,7 +77,7 @@ class SqliteLayout(Layout):
     tables = TABLES
 
     def __init__(self) -> None:
-        self._shapes: dict[int, _Shape] = {}
+        self._shapes: dict[int, Shape] = {}
         self._made: list[int] = []   # the versions `create_model` registered in the transaction in progress
         self._lock = threading.RLock()
 
@@ -119,20 +88,12 @@ class SqliteLayout(Layout):
 
     def begin(self) -> None:
         for sh in list(self._shapes.values()):
-            sh.next_id.clear()   # another process may have given out ids since: read the next from the file
+            sh.begin()
 
     def release(self) -> None:
         self._made.clear()
         for sh in list(self._shapes.values()):
-            if sh.new_ids or sh.new_names:
-                if len(sh.ids) > MAX_MEMO:
-                    sh.ids.clear()
-                if len(sh.names) > MAX_MEMO:
-                    sh.names.clear()
-                sh.ids.update(sh.new_ids)
-                sh.names.update(sh.new_names)
-                sh.new_ids.clear()
-                sh.new_names.clear()
+            sh.commit()
 
     def abort(self) -> None:
         with self._lock:
@@ -140,15 +101,13 @@ class SqliteLayout(Layout):
                 self._shapes.pop(v, None)
             self._made.clear()
         for sh in list(self._shapes.values()):
-            sh.new_ids.clear()
-            sh.new_names.clear()
-            sh.next_id.clear()
+            sh.discard()
 
     # == a model's life ==
     def create_model(self, tx: Any, d: Definition) -> None:
         dims, items = list(d.model.dimensions), list(d.dims)
         sizes = {x: len(d.model.dimensions[x].coords) for x in dims}
-        sh = _Shape(d.version, dims, items, d.dims, sizes)
+        sh = Shape(d.version, dims, items, d.dims, sizes)
         sh.model = d.model
         tx.execute("INSERT OR REPLACE INTO lmodel VALUES (?, ?, ?, ?, ?)",
                    [d.version, fastjson.dumps(dims), fastjson.dumps(items), fastjson.dumps(d.dims), fastjson.dumps(sizes)])
@@ -165,7 +124,7 @@ class SqliteLayout(Layout):
         want = set(sh.dims) if index_dimensions is None else set(sh.dims) & set(index_dimensions)
         for pos in sorted(sh.dim_pos[x] for x in want):
             tx.execute(f"CREATE INDEX IF NOT EXISTS {sh.table}_x{pos} ON {sh.table}(d{pos})")
-        sh.indexed = None
+        sh.indexes_changed()
         tx.execute("PRAGMA analysis_limit = 2000")
         tx.execute("ANALYZE")
 
@@ -179,151 +138,20 @@ class SqliteLayout(Layout):
     def state(self, tx: Any, d: Definition) -> LayoutState:
         sh = self._shape(tx, d.version)
         sh.model = d.model
-        return _State(self, tx, d, sh)
+        return _State(tx, d, sh)
 
     def cell_count(self, tx: Any, version: int) -> int:
         return tx.execute("SELECT count(*) FROM cell WHERE mv = ?", [version]).fetchone()[0]
 
-    def _shape(self, tx: Any, version: int) -> _Shape:
+    def _shape(self, tx: Any, version: int) -> Shape:
         sh = self._shapes.get(version)
         if sh is None:
             row = tx.execute("SELECT dims, items, item_dims, sizes FROM lmodel WHERE mv = ?", [version]).fetchone()
             if row is None:
                 raise ValueError(f"the store holds no cells for a model of definition version {version}")
             with self._lock:
-                sh = self._shapes.setdefault(version, _Shape(version, *map(fastjson.loads, row)))
+                sh = self._shapes.setdefault(version, Shape(version, *map(fastjson.loads, row)))
         return sh
-
-    # == labels and coordinates ==
-    def _label_id(self, tx: Any, sh: _Shape, pos: int, label: str, create: bool, writer: bool = True) -> int | None:
-        k = (pos, label)
-        v = sh.ids.get(k) or sh.new_ids.get(k)
-        if v is not None:
-            return v
-        row = tx.execute("SELECT id FROM label WHERE mv = ? AND dim = ? AND label = ?", [sh.version, pos, label]).fetchone()
-        if row is not None:
-            if writer:
-                sh.new_ids[k] = row[0]   # as seen by a write: not known to be committed
-            else:
-                if len(sh.ids) > MAX_MEMO:
-                    sh.ids.clear()
-                sh.ids[k] = row[0]
-            return row[0]
-        if not create:
-            return None
-        nxt = sh.next_id.get(pos)
-        if nxt is None:
-            nxt = tx.execute("SELECT coalesce(max(id), 0) + 1 FROM label WHERE mv = ? AND dim = ?", [sh.version, pos]).fetchone()[0]
-        sh.next_id[pos] = nxt + 1
-        tx.execute("INSERT INTO label VALUES (?, ?, ?, ?, ?)", [sh.version, pos, nxt, label, sh.rank(pos, label)])
-        sh.new_ids[k] = nxt
-        sh.new_names[(pos, nxt)] = label
-        return nxt
-
-    def _tuple(self, tx: Any, sh: _Shape, key: Key, create: bool, writer: bool = True) -> tuple[int, ...] | None:
-        item, labels = key
-        cols = sh.cols.get(item)
-        if cols is None:
-            raise ValueError(f"no item {item!r}")
-        t = [0] * sh.ncols
-        for pos, label in zip(cols, labels, strict=True):
-            i = self._label_id(tx, sh, pos, label, create, writer)
-            if i is None:
-                return None
-            t[pos] = i
-        return tuple(t)
-
-    @staticmethod
-    def _coord(tx: Any, sh: _Shape, t: tuple[int, ...], create: bool, local: dict[tuple[int, ...], int]) -> int | None:
-        v = local.get(t)
-        if v is not None:
-            return v
-        row = tx.execute(sh.select, t).fetchone()
-        if row is not None:
-            v = row[0]
-        elif create:
-            v = tx.execute(sh.insert, t).lastrowid
-        else:
-            return None
-        local[t] = v
-        return v
-
-    def _resolve(self, tx: Any, sh: _Shape, keys: Iterable[Key], create: bool) -> list[tuple[Key, int, int]]:
-        """(key, item id, coordinate id) for each key that has a coordinate row (every one, with `create`)."""
-        local: dict[tuple[int, ...], int] = {}
-        out = []
-        for k in keys:
-            t = self._tuple(tx, sh, k, create)
-            if t is None:
-                continue
-            c = self._coord(tx, sh, t, create, local)
-            if c is not None:
-                out.append((k, sh.item_id[k[0]], c))
-        return out
-
-    def _names(self, tx: Any, sh: _Shape, need: dict[int, set[int]], writer: bool) -> dict[tuple[int, int], str]:
-        """The labels of these (dimension, id) pairs, from the memo or the file. The memo is a cache, so the answer is returned, never
-        read back from it."""
-        out: dict[tuple[int, int], str] = {}
-        for pos, ids in need.items():
-            miss = []
-            for i in ids:
-                v = sh.names.get((pos, i))
-                if v is None:
-                    v = sh.new_names.get((pos, i))
-                if v is None:
-                    miss.append(i)
-                else:
-                    out[(pos, i)] = v
-            for i in range(0, len(miss), BATCH):
-                part = miss[i:i + BATCH]
-                got = tx.execute("SELECT id, label FROM label WHERE mv = ? AND dim = ? AND id IN (SELECT value FROM json_each(?))",
-                                 [sh.version, pos, fastjson.dumps(part)]).fetchall()
-                found = {(pos, j): lab for j, lab in got}
-                out.update(found)
-                if writer:
-                    sh.new_names.update(found)
-                else:
-                    if len(sh.names) > MAX_MEMO:
-                        sh.names.clear()
-                    sh.names.update(found)
-        return out
-
-    def _keys(self, tx: Any, sh: _Shape, pairs: list[tuple[int, int]], writer: bool) -> list[Key]:
-        """The keys of (item id, coordinate id) pairs, in the same order."""
-        rows: dict[int, tuple[int, ...]] = {}
-        ids = sorted({c for _, c in pairs})
-        cols = ", ".join(f"d{i}" for i in range(sh.ncols))
-        for i in range(0, len(ids), BATCH):
-            for r in tx.execute(f"SELECT id, {cols} FROM {sh.table} WHERE id IN (SELECT value FROM json_each(?))", [fastjson.dumps(ids[i:i + BATCH])]):
-                rows[r[0]] = r[1:]
-        need: dict[int, set[int]] = {}
-        for item_id, c in pairs:
-            row = rows[c]
-            for pos in sh.cols[sh.item_name[item_id]]:
-                need.setdefault(pos, set()).add(row[pos])
-        names = self._names(tx, sh, need, writer)
-        out = []
-        for item_id, c in pairs:
-            item = sh.item_name[item_id]
-            row = rows[c]
-            out.append((item, tuple(names[(pos, row[pos])] for pos in sh.cols[item])))
-        return out
-
-    def _label_ids(self, tx: Any, sh: _Shape, pos: int, labels: Iterable[str]) -> list[int]:
-        """The ids of the labels of a dimension that have been used (an unused label has no cells)."""
-        labs = sorted(set(labels))
-        found: list[int] = []
-        for i in range(0, len(labs), BATCH):
-            found += [r[0] for r in tx.execute("SELECT id FROM label WHERE mv = ? AND dim = ? AND label IN (SELECT value FROM json_each(?))",
-                                               [sh.version, pos, fastjson.dumps(labs[i:i + BATCH])])]
-        return found
-
-    def _indexed(self, tx: Any, sh: _Shape) -> set[int]:
-        if sh.indexed is None:
-            names = {r[0] for r in tx.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE ?", [f"{sh.table}_x%"])}
-            sh.indexed = {int(n.rsplit("_x", 1)[1]) for n in names}
-        return sh.indexed
 
     # == reading ==
     def read_cells(self, tx: Any, version: int, items: Collection[str], where: Mapping[str, list[str]], after: Key | None,
@@ -338,20 +166,19 @@ class SqliteLayout(Layout):
             if pos is None:
                 empty = True
                 continue
-            ids = self._label_ids(tx, sh, pos, labels)
+            ids = sh.label_ids(tx, pos, labels)
             if not ids:
                 empty = True
             filters[pos] = ids
         start_item, start_coord = None, 0
         if after is not None:
-            t = self._tuple(tx, sh, after, create=False, writer=False) if after[0] in sh.cols else None
-            c = None if t is None else self._coord(tx, sh, t, False, {})
+            c = sh.find(tx, after)
             if c is None:
                 raise ValueError(f"{after!r} is not a cursor from this store")
             start_item, start_coord = after[0], c
         if empty:
             return []
-        indexed = self._indexed(tx, sh)
+        indexed = sh.indexed_dims(tx)
         hint = None
         if filters:
             best = None
@@ -406,7 +233,7 @@ class SqliteLayout(Layout):
         for item, r in rows:
             for pos, label_id in zip(sh.cols[item], r[4:], strict=True):
                 need.setdefault(pos, set()).add(label_id)
-        names = self._names(tx, sh, need, writer=False)
+        names = sh.names_of(tx, need, writer=False)
         out = []
         for item, r in rows:
             coords = {sh.dims[pos]: names[(pos, label_id)] for pos, label_id in zip(sh.cols[item], r[4:], strict=True)}
@@ -414,10 +241,9 @@ class SqliteLayout(Layout):
                         **({"nil": True} if r[2] else {}), **({"err": r[3]} if r[3] is not None else {})})
         return out
 
-    def _find(self, tx: Any, version: int, key: Key) -> tuple[_Shape, int, int] | None:
+    def _find(self, tx: Any, version: int, key: Key) -> tuple[Shape, int, int] | None:
         sh = self._shape(tx, version)
-        t = self._tuple(tx, sh, key, create=False, writer=False)
-        c = None if t is None else self._coord(tx, sh, t, False, {})
+        c = sh.find(tx, key)
         return None if c is None else (sh, sh.item_id[key[0]], c)
 
     def history(self, tx: Any, version: int, key: Key) -> list[tuple[int, str | None, str | None]]:
@@ -458,7 +284,7 @@ class SqliteLayout(Layout):
                               "AND v.coord_id = c.coord_id AND v.commit_id = c.commit_id WHERE c.mv = ? ORDER BY c.item, c.coord_id", [sh.version]).fetchall()
         out: list[tuple[Key, str | None, str | None]] = []
         for part in _batches(rows, BATCH):
-            keys = self._keys(tx, sh, [(i, c) for i, c, _v, _s in part], writer=False)
+            keys = sh.keys_of(tx, [(i, c) for i, c, _v, _s in part], writer=False)
             out += [(k, v, s) for k, (_i, _c, v, s) in zip(keys, part, strict=True)]
         return out
 
@@ -469,15 +295,15 @@ class SqliteLayout(Layout):
 class _State(LayoutState):
     """The calculation's view of a model, and the writer's: queries over the tables of the engine's write transaction."""
 
-    def __init__(self, layout: SqliteLayout, tx: Any, d: Definition, sh: _Shape):
-        self.L, self.tx, self.d, self.sh = layout, tx, d, sh
+    def __init__(self, tx: Any, d: Definition, sh: Shape):
+        self.tx, self.d, self.sh = tx, d, sh
 
     def definition(self) -> Definition:
         return self.d
 
     # -- the pieces --
     def _res(self, keys: Iterable[Key], create: bool = False) -> list[tuple[Key, int, int]]:
-        return self.L._resolve(self.tx, self.sh, keys, create)
+        return self.sh.resolve(self.tx, keys, create)
 
     def _by_item(self, keys: Iterable[Key]) -> dict[int, dict[int, Key]]:
         """{item id: {coordinate id: key}} of the keys that have a coordinate row."""
@@ -501,7 +327,7 @@ class _State(LayoutState):
             local: dict[tuple[int, ...], int] = {}
             rows: list[tuple[int, int, Entry]] = []
             for e in batch:
-                c = self.L._coord(tx, sh, self.L._tuple(tx, sh, e.key, True), True, local)
+                c = sh.coord_id(tx, sh.tuple_of(tx, e.key, True), True, local)
                 rows.append((sh.item_id[e.key[0]], c, e))
             if track:
                 known, formulas = self._prior(rows)
@@ -591,9 +417,10 @@ class _State(LayoutState):
         return out
 
     # -- what calc.load asks --
-    def begin_load(self) -> None:
+    def begin_load(self) -> calc.Marks:
         self.tx.execute("DROP TABLE IF EXISTS temp._written")   # cells calculated early as something's input, of the item being worked on
         self.tx.execute("CREATE TEMP TABLE _written(item INT, coord INT, PRIMARY KEY (item, coord)) WITHOUT ROWID")
+        return _Marks(self)
 
     def has_formulas(self, item: str) -> bool:
         iid = self.sh.item_id[item]
@@ -608,25 +435,32 @@ class _State(LayoutState):
         iid = self.sh.item_id[item]
         cur = self.tx.execute(f"SELECT coord_id FROM cell WHERE mv = ? AND item = ? AND {_formula()} ORDER BY coord_id", [self.sh.version, iid])
         while rows := cur.fetchmany(BATCH):
-            yield from self.L._keys(self.tx, self.sh, [(iid, c) for (c,) in rows], writer=True)
+            yield from self.sh.keys_of(self.tx, [(iid, c) for (c,) in rows], writer=True)
 
-    def early(self, keys: Collection[Key]) -> set[Key]:
+
+class _Marks(calc.Marks):
+    """The cells worked out early in a batch calculation: a temporary table, so the set is not held in memory."""
+
+    def __init__(self, st: _State):
+        self.st = st
+
+    def has(self, key: Key) -> bool:
+        got = self.st._res([key])
+        return bool(got) and self.st.tx.execute("SELECT 1 FROM _written WHERE item = ? AND coord = ?", [got[0][1], got[0][2]]).fetchone() is not None
+
+    def among(self, keys: Collection[Key]) -> set[Key]:
         out: set[Key] = set()
-        for iid, by_coord in self._by_item(keys).items():
-            for (c,) in self.tx.execute("SELECT coord FROM _written WHERE item = ? AND coord IN (SELECT value FROM json_each(?))",
-                                        [iid, fastjson.dumps(list(by_coord))]).fetchall():
+        for iid, by_coord in self.st._by_item(keys).items():
+            for (c,) in self.st.tx.execute("SELECT coord FROM _written WHERE item = ? AND coord IN (SELECT value FROM json_each(?))",
+                                           [iid, fastjson.dumps(list(by_coord))]).fetchall():
                 out.add(by_coord[c])
         return out
 
-    def is_early(self, key: Key) -> bool:
-        got = self._res([key])
-        return bool(got) and self.tx.execute("SELECT 1 FROM _written WHERE item = ? AND coord = ?", [got[0][1], got[0][2]]).fetchone() is not None
+    def add(self, keys: Iterable[Key]) -> None:
+        self.st.tx.executemany("INSERT OR IGNORE INTO _written VALUES (?, ?)", [(i, c) for _k, i, c in self.st._res(sorted(set(keys)), create=True)])
 
-    def mark_early(self, keys: Iterable[Key]) -> None:
-        self.tx.executemany("INSERT OR IGNORE INTO _written VALUES (?, ?)", [(i, c) for _k, i, c in self._res(sorted(set(keys)), create=True)])
-
-    def clear_early(self, item: str) -> None:
-        self.tx.execute("DELETE FROM _written WHERE item = ?", [self.sh.item_id[item]])
+    def clear(self, item: str) -> None:
+        self.st.tx.execute("DELETE FROM _written WHERE item = ?", [self.st.sh.item_id[item]])
 
 
 class _Dirty(calc.Dirty):
@@ -641,7 +475,7 @@ class _Dirty(calc.Dirty):
                                   [*self._after, n]).fetchall()
         if rows:
             self._after = rows[-1]
-        return set(self.st.L._keys(self.st.tx, self.st.sh, rows, writer=True))
+        return set(self.st.sh.keys_of(self.st.tx, rows, writer=True))
 
     def unsettled(self, key: Key) -> bool:
         got = self.st._res([key])

@@ -234,3 +234,48 @@ def test_a_cursor_that_names_no_cell_is_refused_even_when_the_filter_keeps_nothi
         store.read_cells("m", ["sales"], after=bad)
     with pytest.raises(ValueError, match="not a cursor"):
         store.read_cells("m", ["sales"], after=bad, where={"t": ["never used"]})
+
+
+# == text values, and names that are not friendly ==
+def test_text_values_of_every_shape_are_kept_and_never_taken_for_formulas(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2", "Q3", "Q4", "Q5"])
+    m.add_item("note", ("t",), dtype=str)
+    values = {"Q1": "שורה ראשונה\nשורה שנייה\t" + "x" * 300_000, "Q2": '{"formula": "lambda x: 1"}', "Q3": "lambda x: 1", "Q4": "", "Q5": "it's \"quoted\"; DROP TABLE cell; --"}
+    store.import_model("n", m.to_dict(), [{"line_item": "note", "coords": {"t": t}, "value": v, "source": {"page": i}} for i, (t, v) in enumerate(values.items())])
+    assert {c["coords"]["t"]: c["v"] for c in store.read_cells("n", ["note"])} == values
+    assert {r["coords"]["t"]: r["value"] for r in store.cells("n")} == values
+    store.append("n", [{"line_item": "note", "coords": {"t": "Q1"}, "value": "short"}], "restated")
+    assert store.read_cell("n", "note", {"t": "Q1"})["v"] == "short"
+    assert [h["value"] for h in store.read_cell("n", "note", {"t": "Q1"})["history"]] == [values["Q1"], "short"]
+    assert store.read_cell("n", "note", {"t": "Q2"})["kind"] == "entered"
+
+
+HOSTILE = ["it's", 'say "hi"', "a;b", "x -- y", "100%_", "back\\slash", "new\nline", "'); DROP TABLE cell; --", "]", "{\"a\": 1}", "é漢字"]
+
+
+def test_names_and_labels_with_quotes_and_sql_in_them_are_only_data(store):
+    m = tm.Model()
+    dim, item = "d'\"; DROP TABLE cell; --", "measure"
+    m.add_dimension(dim, HOSTILE)
+    m.add_dimension("plain", ["x"])
+    m.add_item(item, (dim, "plain"))
+    name = "m'\"; DROP TABLE model; --"
+    rows = [{"line_item": item, "coords": {dim: lab, "plain": "x"}, "value": i, "source": {}} for i, lab in enumerate(HOSTILE)]
+    store.import_model(name, m.to_dict(), rows)
+    store.append(name, [{"line_item": item, "coords": {dim: HOSTILE[0], "plain": "x"}, "value": 99}])
+    got = {c["coords"][dim]: c["v"] for c in store.read_cells(name, [item])}
+    assert got == {lab: (99 if i == 0 else i) for i, lab in enumerate(HOSTILE)}
+    for lab in HOSTILE:
+        assert [c["coords"][dim] for c in store.read_cells(name, [item], where={dim: [lab]})] == [lab]
+        assert store.read_cell(name, item, {dim: lab, "plain": "x"})["v"] == got[lab]
+    assert store.read_cells(name, [item], where={dim: ["not a label"]}) == []
+    seen, after = [], None
+    while page := store.read_cells(name, [item], limit=3, after=after):
+        seen += [c["coords"][dim] for c in page]
+        after = store.cursor(page[-1])
+    assert sorted(seen) == sorted(HOSTILE)
+    for forged in ('["a", "b"]', "not json", '[1, 2, 3]', json.dumps([item, "'); DROP TABLE cell; --"]), json.dumps(["x'", json.dumps(["y"])])):
+        with pytest.raises(ValueError, match="not a cursor"):
+            store.read_cells(name, [item], after=forged)
+    assert {x["name"]: x["cells"] for x in store.models()}[name] == len(HOSTILE)

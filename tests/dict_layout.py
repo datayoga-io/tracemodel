@@ -11,7 +11,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import Any
 
 from tracemodel.store import fastjson
-from tracemodel.store.calc import CellWrites, Definition, Dirty, Key, Run, RunWrites
+from tracemodel.store.calc import CellWrites, Definition, Dirty, Key, Marks, Run, RunWrites
 from tracemodel.store.layout import Entry, Layout, LayoutState
 from tracemodel.values import NIL
 
@@ -139,7 +139,6 @@ class _State(LayoutState):
         self.m, self.d = m, d
         self.changed: set[Key] = set()
         self.own: set[Key] = set()
-        self._early: set[Key] = set()
 
     def definition(self) -> Definition:
         return self.d
@@ -204,8 +203,8 @@ class _State(LayoutState):
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
         return {k: self.m.runs[k][:3] for k in keys if k in self.m.runs}
 
-    def begin_load(self) -> None:
-        self._early = set()
+    def begin_load(self) -> Marks:
+        return _Marks()
 
     def has_formulas(self, item: str) -> bool:
         return any(k[0] == item and _is_formula(v[0]) for k, v in self.m.cell.items())
@@ -216,17 +215,22 @@ class _State(LayoutState):
     def formula_cells(self, item: str) -> Iterator[Key]:
         yield from sorted((k for k, v in self.m.cell.items() if k[0] == item and _is_formula(v[0])), key=self.m.order.__getitem__)
 
-    def early(self, keys: Collection[Key]) -> set[Key]:
-        return {k for k in keys if k in self._early}
 
-    def is_early(self, key: Key) -> bool:
-        return key in self._early
+class _Marks:
+    def __init__(self) -> None:
+        self.marked: set[Key] = set()
 
-    def mark_early(self, keys: Iterable[Key]) -> None:
-        self._early.update(keys)
+    def has(self, key: Key) -> bool:
+        return key in self.marked
 
-    def clear_early(self, item: str) -> None:
-        self._early = {k for k in self._early if k[0] != item}
+    def among(self, keys: Collection[Key]) -> set[Key]:
+        return {k for k in keys if k in self.marked}
+
+    def add(self, keys: Iterable[Key]) -> None:
+        self.marked.update(keys)
+
+    def clear(self, item: str) -> None:
+        self.marked = {k for k in self.marked if k[0] != item}
 
 
 class _Dirty:

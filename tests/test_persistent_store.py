@@ -9,6 +9,7 @@ from datetime import date
 import pytest
 
 import tracemodel as tm
+from tracemodel.errors import DefinitionError
 from tracemodel.store import NotCalculated, Store, UnknownModel
 from tracemodel.store.persistent import LogProblem, PersistentStore
 
@@ -67,7 +68,7 @@ def keys_of(store, name, rows):
     """(item id, coordinate id) rows of the layout's tables as (item, labels), for tests that look at what a write stored."""
     with store._read() as cur:
         d = store._definition(name, cur)
-        return store._layout._keys(cur, store._layout._shape(cur, d.version), list(rows), writer=False)
+        return store._layout._shape(cur, d.version).keys_of(cur, list(rows), writer=False)
 
 
 def read_plan(store, *args, **kwargs):
@@ -1036,3 +1037,44 @@ def test_an_import_that_reached_the_log_but_not_the_file_is_applied_when_the_sto
     with PersistentStore(path, write=True) as s:
         assert [m["name"] for m in s.models()] == ["a", "b"]
         assert len(s.read_cells("b", ["margin"])) == 3
+
+
+# == the files are private, and a log is not trusted to hold a formula that runs ==
+def test_every_file_the_store_makes_is_private_to_its_owner(tmp_path):
+    import os
+    import stat
+    old = os.umask(0o022)
+    try:
+        path = tmp_path / "p.store"
+        with PersistentStore(path, write=True) as s:
+            s.import_model("m", *parts(build(), tmp_path))
+            s.append("m", [row("sales", "Q1", 5)])
+            PersistentStore.rebuild(path).close()
+            PersistentStore.rebuild(path).close()
+            files = [f for f in tmp_path.iterdir() if f.name.startswith("p.store")]
+            assert len(files) >= 4 and {f.name.split("p.store")[1] for f in files} >= {"", ".log", ".before-rebuild"}
+            for f in files:
+                assert stat.S_IMODE(f.stat().st_mode) == 0o600, (f.name, oct(f.stat().st_mode))
+    finally:
+        os.umask(old)
+
+
+def test_a_formula_in_a_log_is_run_only_through_the_guarded_compiler(tmp_path):
+    marker = tmp_path / "ran"
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula="lambda x: x['a'] + 1")
+    path = tmp_path / "g.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", m.to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
+    log = path.with_name(path.name + ".log")
+    hostile = f"lambda x: [open({str(marker)!r}, 'w').write('x'), 1][1]"
+    lines = log.read_text().splitlines()
+    head = json.loads(lines[1])
+    head["definition"]["items"][1]["formula"] = hostile
+    lines[1] = json.dumps(head)
+    log.write_text("\n".join(lines) + "\n")
+    with pytest.raises(DefinitionError, match="isn't a function a formula may call"):
+        PersistentStore.rebuild(path).close()
+    assert not marker.exists()

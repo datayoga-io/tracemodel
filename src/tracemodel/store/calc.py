@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import itertools
 import json
+from abc import abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -29,11 +30,6 @@ Run = tuple[str, dict[str, str]]    # (check id, the run's coordinates)
 
 CHUNK = 20_000   # cells calculated together: what bounds a batch's memory
 _FORMULAS = 5000   # parsed cell formulas kept per definition
-
-
-def ckey(labels: Iterable[str]) -> str:
-    """A cell's labels as text (a JSON list): what a paging cursor holds."""
-    return fastjson.dumps([str(x) for x in labels])
 
 
 @dataclass
@@ -65,51 +61,64 @@ class Dirty(Protocol):
         """The check runs that read a reached cell, `n` at a time."""
 
 
+class Marks(Protocol):
+    """The cells a batch calculation has worked out early, as something's input, so that it does not work them out again."""
+
+    def has(self, key: Key) -> bool:
+        """Was this cell calculated early?"""
+
+    def among(self, keys: Collection[Key]) -> set[Key]:
+        """Of these cells (of one item), those calculated early."""
+
+    def add(self, keys: Iterable[Key]) -> None:
+        """These cells were calculated (early, as an input, or in their turn)."""
+
+    def clear(self, item: str) -> None:
+        """This item is done: its marks are no longer needed."""
+
+
 class StateReader(Protocol):
     """What the calculation asks of a backend. Every method answers only for the keys it is given."""
 
+    @abstractmethod
     def definition(self) -> Definition:
         """The model's definition (the `Model` is seeded and reset by the calculation)."""
 
+    @abstractmethod
     def entered(self, keys: Collection[Key]) -> dict[Key, Any]:
         """The latest entered value of each key that has one: `tm.NIL` for nil, a dict for a cell formula
         (`{"formula": ...}`), else the stored value as JSON gives it. A missing cell is absent."""
 
+    @abstractmethod
     def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]:
         """The latest calculated state of each key that has one: (state, value), where `state` is value, nil, error,
         missing or entered, and `value` is the error text for an error, else the stored value as JSON gives it."""
 
+    @abstractmethod
     def dirty(self) -> Dirty:
         """What a write reaches, kept by the backend (not in memory): the cells it changed (which the backend noted as the rows
         came in) and every cell that reads one of them, directly or down the chain, and the check runs that read any of those."""
 
+    @abstractmethod
     def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]:
         """The latest result of each check run, by (check id, run key): (passed, why, cells as JSON text)."""
 
     # -- what `load` asks, to calculate a model just loaded --
-    def begin_load(self) -> None:
-        """A batch calculation starts: forget what an earlier one calculated early."""
+    @abstractmethod
+    def begin_load(self) -> Marks:
+        """A batch calculation starts: a fresh set of marks, kept by the backend (not in memory)."""
 
+    @abstractmethod
     def has_formulas(self, item: str) -> bool:
         """Does any cell of this item hold a formula of its own?"""
 
+    @abstractmethod
     def is_formula(self, key: Key) -> bool:
         """Does this cell hold a formula of its own?"""
 
+    @abstractmethod
     def formula_cells(self, item: str) -> Iterator[Key]:
         """The cells of this item that hold a formula of their own, a chunk at a time."""
-
-    def early(self, keys: Collection[Key]) -> set[Key]:
-        """Of these cells (of one item), those already calculated early, as something's input."""
-
-    def is_early(self, key: Key) -> bool:
-        """Was this cell calculated early?"""
-
-    def mark_early(self, keys: Iterable[Key]) -> None:
-        """These cells were calculated (early, as an input, or in their turn): do not calculate them again."""
-
-    def clear_early(self, item: str) -> None:
-        """This item is done: its early marks are no longer needed."""
 
 
 @dataclass
@@ -159,10 +168,10 @@ def load(reader: StateReader, apply: Callable[[CellWrites | RunWrites], None], c
     d = reader.definition()
     model = d.model
     done: set[str] = set()
-    reader.begin_load()
+    marks = reader.begin_load()
 
     def settled(k: Key) -> bool:
-        return k[0] in done or reader.is_early(k)
+        return k[0] in done or marks.has(k)
 
     def cells_of(item: str) -> Iterator[Key]:
         it = model.items[item]
@@ -188,17 +197,17 @@ def load(reader: StateReader, apply: Callable[[CellWrites | RunWrites], None], c
             batch = list(itertools.islice(todo, CHUNK))
             if not batch:
                 break
-            early = reader.early(batch)
+            early = marks.among(batch)
             chunk = [k for k in batch if k not in early]   # not already calculated as something's input
             if not chunk:
                 continue
             cell_results, _, reads, _ = compute(reader, d, set(chunk), [], lambda k: not settled(k))
             cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
             refuse_loops(cell_results, reader.is_formula)
-            reader.mark_early(cell_results)
+            marks.add(cell_results)
             apply(cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
         done.add(item)
-        reader.clear_early(item)
+        marks.clear(item)
 
     for check in model.checks.values():
         runs = [(check.id, at) for at in check.runs()]

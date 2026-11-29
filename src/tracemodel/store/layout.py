@@ -35,7 +35,7 @@ What a layout promises the engine
 The order of a write, as the engine drives a layout: `begin()`; `state()` and, for a write that recalculates, `begin_write()` on it;
 `put(..., track=True)` for each chunk; `dirty()` (once per `begin_write()`), then `apply()` for each chunk the calculation returns;
 then the engine commits its own transaction and calls `release()`. Importing a model is `create_model`, `put(..., track=False)`,
-`calc.load` (which uses `begin_load`, the `early` calls and `apply`), `finish_model`. `release()` is called after the engine's COMMIT
+`calc.load` (which uses `begin_load` and its marks, and `apply`), `finish_model`. `release()` is called after the engine's COMMIT
 and must not raise: there is nothing left to roll back by then, so a layout that can fail there must make the failure harmless
 (mark itself for `recover()`) rather than raise.
 """
@@ -43,10 +43,10 @@ and must not raise: there is nothing left to roll back by then, so a layout that
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Collection, Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import Any, NamedTuple
 
-from .calc import CellWrites, Definition, Dirty, Key, RunWrites
+from .calc import CellWrites, Definition, Key, RunWrites, StateReader
 
 
 class Entry(NamedTuple):
@@ -58,10 +58,10 @@ class Entry(NamedTuple):
     commit: int
 
 
-class LayoutState(ABC):
-    """A layout's view of one model while the engine writes or calculates: it is what `calc` asks questions of (see
-    `calc.StateReader`: `definition`, `entered`, `calculated`, `dirty`, `check_runs`, and the `load` helpers) and where the engine
-    puts what it decided."""
+class LayoutState(StateReader, ABC):
+    """A layout's view of one model while the engine writes or calculates: what `calc` asks questions of (`calc.StateReader`: the
+    entered and calculated values, the dirty set, the check runs and the helpers `calc.load` uses) and where the engine puts what it
+    decided (`begin_write`, `put`, `apply`)."""
 
     @abstractmethod
     def begin_write(self) -> None:
@@ -77,34 +77,6 @@ class LayoutState(ABC):
     @abstractmethod
     def apply(self, w: CellWrites | RunWrites) -> None:
         """Store what the calculation returned for a chunk: calculated values, check results, dependency edges."""
-
-    # what calc.StateReader asks
-    @abstractmethod
-    def definition(self) -> Definition: ...
-    @abstractmethod
-    def entered(self, keys: Collection[Key]) -> dict[Key, Any]: ...
-    @abstractmethod
-    def calculated(self, keys: Collection[Key]) -> dict[Key, tuple[str, Any]]: ...
-    @abstractmethod
-    def dirty(self) -> Dirty: ...
-    @abstractmethod
-    def check_runs(self, keys: Collection[tuple[str, str]]) -> dict[tuple[str, str], tuple[bool, str | None, str | None]]: ...
-    @abstractmethod
-    def begin_load(self) -> None: ...
-    @abstractmethod
-    def has_formulas(self, item: str) -> bool: ...
-    @abstractmethod
-    def is_formula(self, key: Key) -> bool: ...
-    @abstractmethod
-    def formula_cells(self, item: str) -> Iterator[Key]: ...
-    @abstractmethod
-    def early(self, keys: Collection[Key]) -> set[Key]: ...
-    @abstractmethod
-    def is_early(self, key: Key) -> bool: ...
-    @abstractmethod
-    def mark_early(self, keys: Iterable[Key]) -> None: ...
-    @abstractmethod
-    def clear_early(self, item: str) -> None: ...
 
 
 class Layout(ABC):
