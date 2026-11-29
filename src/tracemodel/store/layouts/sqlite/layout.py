@@ -1,29 +1,6 @@
-"""The SQLite layout: a model's cells as small integers, in the store's own file.
+"""The SQLite layout's code: `SqliteLayout`, the writer's `_State`, the marks and the dirty set.
 
-A cell's labels are stored once. Each dimension has a dictionary of its labels (`label`: an id, the label, and its `rank`, its
-position in the dimension's own order), each distinct set of labels is one row of the model's coordinate table, and a cell is
-just a number beside a reference to it:
-
-    lmodel(mv, dims, items, item_dims, sizes)   the shape of each model (its dimensions, items and label counts), so a read never
-                                          builds the Model
-    label(mv, dim, id, label, rank)       the labels of each dimension. An id is given when a label is first used and never reused,
-                                          so ids say nothing about order: a range over an ordered dimension is a join on `rank`.
-    coord_<mv>(id, d0, d1, ...)           one row per distinct coordinate set of a model: the label id for each dimension of the
-                                          model (0 where an item has no such dimension). A row is made when a set is first used, so
-                                          the cells of one fact sit together. One index per filtered dimension.
-    cell(mv, item, coord_id, value, commit_id)       the current entered value of each cell
-    version(mv, item, coord_id, commit_id, value, source)   every value ever entered, append-only
-    calc(mv, item, coord_id, state, value, err, commit_id)  the current calculated value of each formula cell
-    edge(mv, src_item, src_coord, dst_item, dst_coord)      which cell reads which
-    check_edge(mv, src_item, src_coord, check_id, run_key)  which check run reads which cell
-    check_run(mv, check_id, run_key, passed, why, cells, commit_id)
-
-`mv` is the model's definition version, which is unique and never reused, and an item is its position in the definition. The
-coordinate tables hold a measure's cells once per set however many items share it: seven measures of one fact are seven small rows
-and one coordinate row. Cells are read in the order their coordinates were first stored (a page of an item is a key range of
-the cell table), and a filter on a dimension is a seek on that dimension's index of the coordinate table.
-
-Values are JSON text; a value that is a JSON object is a cell formula.
+What the tables hold is in the package's `__init__`, the tables are in `schema.py`, and labels and coordinates are in `coords.py`.
 """
 
 from __future__ import annotations
@@ -32,34 +9,17 @@ import threading
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from typing import Any
 
-from ..values import NIL
-from . import calc, fastjson
-from .calc import CellWrites, Definition, Key, RunWrites
-from .layout import Entry, Layout, LayoutState
-from .sqlite_coords import ID_BATCH, Shape
+from tracemodel.store import calc, fastjson
+from tracemodel.store.calc import CellWrites, Definition, Key, RunWrites
+from tracemodel.store.layouts import Entry, Layout, LayoutState
+from tracemodel.values import NIL
+
+from .coords import ID_BATCH, Shape
+from .schema import SCHEMA, TABLES
 
 HINT_SHARE = 0.2             # a filter that keeps at most this share of a dimension's labels is read through that dimension's index
 IN_LITERALS = 2000           # a filter with more labels than this is passed as a JSON list
 
-SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS lmodel(mv INTEGER PRIMARY KEY, dims TEXT, items TEXT, item_dims TEXT, sizes TEXT)",
-    "CREATE TABLE IF NOT EXISTS label(mv INT, dim INT, id INT, label TEXT, rank INT, PRIMARY KEY (mv, dim, id)) WITHOUT ROWID",
-    "CREATE UNIQUE INDEX IF NOT EXISTS label_by_name ON label(mv, dim, label)",
-    "CREATE INDEX IF NOT EXISTS label_by_rank ON label(mv, dim, rank)",
-    "CREATE TABLE IF NOT EXISTS cell(mv INT, item INT, coord_id INT, value TEXT, commit_id INT, PRIMARY KEY (mv, item, coord_id)) WITHOUT ROWID",
-    ("CREATE TABLE IF NOT EXISTS version(mv INT, item INT, coord_id INT, commit_id INT, value TEXT, source TEXT, "
-     "PRIMARY KEY (mv, item, coord_id, commit_id)) WITHOUT ROWID"),
-    ("CREATE TABLE IF NOT EXISTS calc(mv INT, item INT, coord_id INT, state TEXT, value TEXT, err TEXT, commit_id INT, "
-     "PRIMARY KEY (mv, item, coord_id)) WITHOUT ROWID"),
-    ("CREATE TABLE IF NOT EXISTS edge(mv INT, src_item INT, src_coord INT, dst_item INT, dst_coord INT, "
-     "PRIMARY KEY (mv, src_item, src_coord, dst_item, dst_coord)) WITHOUT ROWID"),
-    "CREATE INDEX IF NOT EXISTS edge_dst ON edge(mv, dst_item, dst_coord)",
-    ("CREATE TABLE IF NOT EXISTS check_edge(mv INT, src_item INT, src_coord INT, check_id TEXT, run_key TEXT, "
-     "PRIMARY KEY (mv, src_item, src_coord, check_id, run_key)) WITHOUT ROWID"),
-    ("CREATE TABLE IF NOT EXISTS check_run(mv INT, check_id TEXT, run_key TEXT, passed INT, why TEXT, cells TEXT, commit_id INT, "
-     "PRIMARY KEY (mv, check_id, run_key)) WITHOUT ROWID"),
-)
-TABLES = frozenset({"lmodel", "label", "cell", "version", "calc", "edge", "check_edge", "check_run"})
 
 
 def _formula(alias: str = "") -> str:

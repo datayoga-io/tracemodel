@@ -27,7 +27,8 @@ An engine that leaves these out still works: callers fall back to `repo()`, whic
 
 `capabilities` says which an engine fills in. `tests/test_store_contract.py` is the suite any engine must pass: add it to `ENGINES` there.
 
-Inside `PersistentStore` there is a second seam, `tracemodel.store.layout.Layout`: the engine keeps the file, the log, the commits and
+Inside `PersistentStore` there is a second seam, `tracemodel.store.layouts.Layout` (each layout is a folder of its own there, with its dependencies
+listed in a manifest; see the README beside it): the engine keeps the file, the log, the commits and
 the definitions, and a layout keeps the cells (their values, history, calculated values and dependency edges). Cells are kept
 in whatever arrangement the layout likes and come back in its own stable order, so a columnar file or a sparse-array engine is
 one more `Layout`, not a new engine.
@@ -172,7 +173,8 @@ class Store(ABC):
 
 
 def open_store(path: str | Path, *, write: bool = False, **options: Any) -> Store:
-    """Open the persistent store at `path`. `write=True` to change it (and to create it)."""
+    """Open the persistent store at `path`. `write=True` to change it (and to create it). `layout="name"` chooses how a new store keeps its
+    cells (default "sqlite"); an existing store is opened by the layout that made it."""
     from .persistent import PersistentStore
     return PersistentStore(path, write=write, **options)
 

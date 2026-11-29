@@ -184,7 +184,7 @@ def test_a_model_imported_again_leaves_nothing_of_the_old_one_in_any_table(store
     rows = [fact("a", "Q1", value=3) | {"coords": {"t": "Q1"}}, {"line_item": "a", "coords": {"t": "Q1"}, "value": 9, "commit": 2, "source": {}}]
     store.import_model("m", m.to_dict(), rows, commits=["one", "two"])
     old = version_of(store, "m")
-    from tracemodel.store.sqlite_layout import TABLES
+    from tracemodel.store.layouts.sqlite.schema import TABLES
     assert all(sql(store, f"SELECT count(*) FROM {t} WHERE mv = ?", old)[0][0] for t in ("cell", "version", "calc", "edge", "check_edge", "check_run", "label", "lmodel"))
     store.import_model("m", m.to_dict(), [])
     assert [sql(store, f"SELECT count(*) FROM {t} WHERE mv = ?", old)[0][0] for t in sorted(TABLES)] == [0] * len(TABLES)
@@ -224,7 +224,7 @@ def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order(tmp_p
 
 # == found by the second review ==
 from tracemodel.store.calc import CellWrites
-from tracemodel.store.sqlite_layout import SqliteLayout
+from tracemodel.store.layouts.sqlite.layout import SqliteLayout
 
 
 @pytest.mark.parametrize("make", [SqliteLayout, DictLayout])
@@ -263,7 +263,7 @@ def test_marks_remember_what_was_worked_out_early_one_item_at_a_time(tmp_path, m
 
 
 def test_label_ids_and_names_stay_right_when_the_memos_are_tiny(tmp_path, monkeypatch):
-    from tracemodel.store import sqlite_coords
+    from tracemodel.store.layouts.sqlite import coords as sqlite_coords
     monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 2)
     m = tm.Model()
     m.add_dimension("t", [f"p{i}" for i in range(40)])
@@ -304,7 +304,7 @@ def test_a_cell_formula_that_reads_a_missing_cell_creates_its_coordinates_in_the
 
 
 def test_a_memo_that_is_only_a_cache_starts_again_past_its_cap(monkeypatch):
-    from tracemodel.store import sqlite_coords
+    from tracemodel.store.layouts.sqlite import coords as sqlite_coords
     monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 5)
     memo = {i: i for i in range(5)}
     sqlite_coords._remember(memo, {"a": 1})

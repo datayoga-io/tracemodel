@@ -530,7 +530,7 @@ def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path
     """The cells a one-cell write classifies and the calculated rows it adds do not grow with the model."""
     seen, edge_deletes = [], []
     from tracemodel.store import calc
-    from tracemodel.store.sqlite_layout import _State
+    from tracemodel.store.layouts.sqlite.layout import _State
     original, apply = calc._classify, _State.apply
 
     def count(reader, d, keys, kinds):
@@ -1172,7 +1172,7 @@ def test_a_rebuild_that_fails_after_the_file_rolled_itself_back_reports_the_real
 
 @pytest.mark.parametrize("keep_log", [True, False])
 def test_recover_runs_on_every_writable_open_and_never_on_a_read(tmp_path, keep_log):
-    from tracemodel.store.sqlite_layout import SqliteLayout
+    from tracemodel.store.layouts.sqlite.layout import SqliteLayout
 
     class Spy(SqliteLayout):
         def __init__(self):
@@ -1236,7 +1236,7 @@ def test_a_filter_over_many_small_items_reads_each_in_key_order_and_a_big_item_b
 
 
 def test_an_interrupt_before_the_transaction_has_begun_leaves_the_store_usable(tmp_path, monkeypatch):
-    from tracemodel.store.sqlite_layout import SqliteLayout
+    from tracemodel.store.layouts.sqlite.layout import SqliteLayout
     path = tmp_path / "b.store"
     with PersistentStore(path, write=True) as s:
         s.import_model("m", *parts(build(), tmp_path))
@@ -1303,7 +1303,7 @@ def test_a_protocol_a_layout_must_fill_in_cannot_be_skipped():
 
 
 def test_the_memos_are_capped_where_they_are_filled(tmp_path, monkeypatch):
-    from tracemodel.store import sqlite_coords
+    from tracemodel.store.layouts.sqlite import coords as sqlite_coords
     monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 5)
     m = tm.Model()
     m.add_dimension("t", [f"p{i}" for i in range(40)])

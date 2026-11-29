@@ -1,7 +1,7 @@
 """A second `Layout`, in plain dictionaries, to prove the seam: the engine and the contract suite must pass on it as on the SQLite one.
 
 It keeps nothing on disk (the engine's file holds only the definitions and commits) and it is not meant to be fast; it is the
-shortest thing that satisfies `tracemodel.store.layout.Layout`, written against the interface and nothing else.
+shortest thing that satisfies `tracemodel.store.layouts.Layout`, written against the interface and nothing else.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any
 
 from tracemodel.store import fastjson
 from tracemodel.store.calc import CellWrites, Definition, Dirty, Key, Marks, Run, RunWrites
-from tracemodel.store.layout import Entry, Layout, LayoutState
+from tracemodel.store.layouts import Entry, Layout, LayoutState
 from tracemodel.values import NIL
 
 

@@ -13,7 +13,7 @@ checked, applied and recalculated:
     commit_info(model, commit_id, message, at)
                                     the commits, oldest first
 
-The layout (`tracemodel.store.layout`, and `sqlite_layout` for the one that ships) keeps the cells: the current entered values, their
+The layout (`tracemodel.store.layouts`: the interface, and a folder for each layout, `sqlite/` for the one that ships) keeps the cells: the current entered values, their
 history, the calculated values, the dependency edges and the check results, in whatever arrangement it likes, behind the `Layout`
 interface. The layout is chosen when a store is made and written into its file. A different arrangement (a columnar file, Parquet
 segments, a sparse-array engine) is a new `Layout`, not a change to this module.
@@ -48,9 +48,8 @@ import tracemodel as tm
 from .. import dates
 from ..errors import InvalidValue
 from ..values import NIL
-from . import NotCalculated, Store, UnknownModel, calc, fastjson
-from .layout import Entry, Layout
-from .sqlite_layout import SqliteLayout
+from . import NotCalculated, Store, UnknownModel, calc, fastjson, layouts
+from .layouts import Entry, Layout
 
 FORMAT = "tracemodel/2"                  # the definition's format
 FILE_FORMAT = "tracemodel-store/1"      # the file's schema
@@ -217,10 +216,11 @@ class PersistentStore(Store):
 
     `keep_log` (a new file: True by default) keeps the JSONL log beside the file; see the module's text.
     `index_dimensions` names the dimensions that get an index (default: every dimension of every model imported). `layout` is how the
-    cells are kept (default: `SqliteLayout`); a file is opened with the layout that made it."""
+    cells are kept: a layout's name (`tracemodel.store.layouts.names()`) or an instance. A new file's default is "sqlite"; an existing file is
+    opened by the layout that made it."""
 
     def __init__(self, path: str | Path, *, write: bool = False, keep_log: bool | None = None,
-                 index_dimensions: Collection[str] | None = None, layout: Layout | None = None):
+                 index_dimensions: Collection[str] | None = None, layout: Layout | str | None = None):
         self.path = Path(path)
         self.log_path = self.path.with_name(self.path.name + ".log")
         if not write and not self.path.is_file():
@@ -252,17 +252,39 @@ class PersistentStore(Store):
         except sqlite3.DatabaseError as e:
             raise ValueError(f"{self.path.name} is not a tracemodel store: {e}") from None
 
-    def _setup(self, index_dimensions: Collection[str] | None, layout: Layout | None = None) -> None:
+    def _setup(self, index_dimensions: Collection[str] | None, layout: Layout | str | None = None) -> None:
         """The attributes a store has before it is opened, for `__init__` and for the store `rebuild` makes."""
         self._lock = _lock_for(self.path)
         self._defs: dict[str, calc.Definition] = {}
         self._reader_models: dict[str, tuple[int, tm.Model]] = {}   # a model of its own for `read_cell`, so a read never waits for a write
         self._read_lock = threading.Lock()
         self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
-        self._layout: Layout = layout if layout is not None else SqliteLayout()
+        self._layout: Layout = self._resolve_layout(layout)
         self._log: _Log | None = None
         self.con: sqlite3.Connection | None = None
         self.keep_log = True
+
+    def _resolve_layout(self, layout: Layout | str | None) -> Layout:
+        """The layout to use: the one given (an instance, or a name), else the one the file was made with, else the default."""
+        if isinstance(layout, Layout):
+            return layout
+        return layouts.create(layout or self.stored_layout(self.path) or "sqlite")
+
+    @staticmethod
+    def stored_layout(path: str | Path) -> str | None:
+        """The name of the layout a store file was made with, or None for a file that is not there yet (or is not a store)."""
+        path = Path(path)
+        if not path.is_file():
+            return None
+        try:
+            con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+            try:
+                row = con.execute("SELECT value FROM meta WHERE key = 'layout'").fetchone()
+            finally:
+                con.close()
+        except sqlite3.Error:
+            return None
+        return None if row is None else row[0]
 
     def _check_layout(self, cur: Any) -> None:
         stored = self._meta(cur, "layout")
@@ -392,7 +414,7 @@ class PersistentStore(Store):
             self._set_meta(self.con, "log_tx", str(max(int(self._meta(self.con, "log_tx") or 0), head["tx"])))
 
     @classmethod
-    def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None, layout: Layout | None = None) -> PersistentStore:
+    def rebuild(cls, path: str | Path, *, index_dimensions: Collection[str] | None = None, layout: Layout | str | None = None) -> PersistentStore:
         """Replace the store file with one made from its log, and return the store (opened for writing). The log is the record, so
         this is how a new schema or format is adopted: change the code, then rebuild. The old file is kept, with its -wal, as
         `<file>.before-rebuild` (or `.before-rebuild.1` and so on if that is taken). Other writers wait while it runs; close them first."""
@@ -401,6 +423,8 @@ class PersistentStore(Store):
         if not log_path.is_file():
             raise LogProblem(f"{log_path.name} is missing: nothing to rebuild from")
         log = _Log(log_path)
+        if layout is None:
+            layout = cls.stored_layout(path)   # rebuilt by the layout that made it
         # No other writer while the file is replaced: hold the live file's writer lock until the new one is in place.
         live = None
         if path.exists():
@@ -413,7 +437,7 @@ class PersistentStore(Store):
                 live.close()
 
     @classmethod
-    def _rebuild_locked(cls, path: Path, log_path: Path, log: _Log, index_dimensions: Collection[str] | None, layout: Layout | None) -> PersistentStore:
+    def _rebuild_locked(cls, path: Path, log_path: Path, log: _Log, index_dimensions: Collection[str] | None, layout: Layout | str | None) -> PersistentStore:
         end = log.scan(len(_Log.HEADER))
         tmp = path.with_name(path.name + ".rebuilding")
         for suffix in ("", "-wal", "-shm"):

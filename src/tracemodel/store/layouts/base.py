@@ -57,7 +57,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any, NamedTuple
 
-from .calc import CellWrites, Definition, Key, RunWrites, StateReader
+from ..calc import CellWrites, Definition, Key, RunWrites, StateReader
 
 
 class Entry(NamedTuple):

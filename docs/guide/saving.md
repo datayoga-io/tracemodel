@@ -101,8 +101,10 @@ with ts.open_store("models.store") as store:                      # read-only un
   row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values. Cells come
   back in the order they were first stored, a page at a time.
 - **The layout is replaceable.** The store keeps its file, log, commits and definitions itself and keeps the cells through a
-  `Layout` (`tracemodel.store.layout`). The one that ships keeps them in the same file; another arrangement (a columnar file, a
-  sparse-array engine) is a new `Layout` that passes the same tests, and a file is opened by the layout that made it.
+  `Layout`. Each layout is a folder of its own under `tracemodel/store/layouts/` with a manifest that names its dependencies; the one that
+  ships (`sqlite/`) keeps them in the same file and needs nothing installed. Another arrangement (a columnar file, a sparse-array engine) is
+  a new folder, or an installed plugin, that passes the same tests, and a file is opened by the layout that made it
+  (`layout="name"` chooses one for a new store).
 - **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
   written. The file is then derived: `PersistentStore.rebuild("models.store")` makes it again from the log, which is how
   a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is

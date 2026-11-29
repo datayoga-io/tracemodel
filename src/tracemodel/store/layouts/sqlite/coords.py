@@ -14,8 +14,8 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Any
 
-from . import fastjson
-from .calc import Key
+from tracemodel.store import fastjson
+from tracemodel.store.calc import Key
 
 ID_BATCH = 5000       # ids or labels to a statement
 MAX_MEMO = 1_000_000  # label ids and names kept in memory per model

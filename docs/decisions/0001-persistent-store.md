@@ -24,6 +24,14 @@ store's readers start from nothing, so the time to the first page decides how it
   and the check results, and answers in terms of the model's own names (a cell is `(item, labels)`). A columnar file, Parquet
   segments or a sparse-array engine is one more `Layout`, not a rewrite. The contract suite runs on the SQLite layout and on a
   second, deliberately different one (`tests/dict_layout.py`, plain dictionaries), so the seam is tested, not just described.
+- **Each layout is a folder, with its dependencies named.** `tracemodel/store/layouts/` holds the interface (`base.py`), the registry
+  (`registry.py`) and one folder per layout (`sqlite/` ships). A folder's `__init__.py` is its manifest (a name, a summary, the pip
+  requirements and the modules it imports beyond the standard library), and its heavy imports are made only when it is used, so
+  listing layouts needs none of them. A layout may import the interface, `calc`, `fastjson`, `values`, its own files and what its
+  manifest declares, and nothing else, and the engine imports no layout directly; `tests/test_layouts.py` checks both for every folder,
+  so the boundaries of ten layouts stay where they are drawn. An installed package adds a layout with an entry point in the group
+  `tracemodel.layouts`; a store file records the layout's name and is opened by that layout. The engine's own catalog and log stay in
+  SQLite (it is the dependency-free core), so what is pluggable is where the cells live, not the catalog.
 - **The layout that ships keeps cells as small integers.** Each dimension has a dictionary of its labels, each distinct set of
   labels is one row of a per-model coordinate table (the cells of one fact share it), and a cell is a number beside a
   reference to that row, with an index per filtered dimension on the coordinate table. A first version that spelled the

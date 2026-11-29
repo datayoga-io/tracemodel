@@ -7,14 +7,14 @@ import pytest
 from dict_layout import DictLayout
 
 import tracemodel as tm
-from tracemodel.store import UnknownModel, open_store
+from tracemodel.store import UnknownModel, layouts, open_store
 
-# name -> a function that makes a writable store in a folder. The second is the same engine over a second, very different layout of
-# the cells (plain dictionaries): what the engine promises must not depend on how the cells are kept.
-ENGINES = {
-    "persistent": lambda tmp: open_store(tmp / "models.store", write=True),
-    "persistent over a dict layout": lambda tmp: open_store(tmp / "dict.store", write=True, layout=DictLayout()),
-}
+# name -> a function that makes a writable store in a folder. One for every layout that is registered (so a layout added under
+# `tracemodel/store/layouts/` runs the whole suite as soon as it is registered), and the dictionary layout, a second and very different
+# arrangement of the cells kept in the tests: what the engine promises must not depend on how the cells are kept.
+ENGINES = {f"persistent over the {name} layout": (lambda tmp, name=name: open_store(tmp / f"{name}.store", write=True, layout=name))
+           for name in layouts.names()}
+ENGINES["persistent over a dict layout"] = lambda tmp: open_store(tmp / "dict.store", write=True, layout=DictLayout())
 
 
 def build():
