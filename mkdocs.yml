@@ -57,6 +57,7 @@ nav:
       - Saving and loading: guide/saving.md
       - Versions, branches and review: guide/versions.md
       - Working with AI agents: agents.md
+      - MCP server: mcp.md
   - More:
       - Changelog: changelog.md
       - Inspiration: inspiration.md
