@@ -44,6 +44,13 @@ store's readers start from nothing, so the time to the first page decides how it
 - **The current value of a cell is a row of its own, apart from its history,** so a hot read does not resolve versions.
 - **A read names a model by its definition version and builds nothing.** Opening a store and reading a first page needs no
   model, so the cost of the first page does not grow with the number of labels.
+- **A stored model is changed by `Store.apply(name, ops)`, with the library's own rules.** The ops are replayed on a `Model` that holds
+  the definition and no values, so the library decides what is allowed and what the new definition is, and the store repeats none of
+  its rules. A change of values is written like `append`. A change of the definition makes a new version of the model: the entered
+  values of every commit that still have a cell are carried over (a removed item's or label's are not), this call's values are
+  entered as its commit, and everything is calculated as in an import; the log holds the ops, not the rows. Measured on the annual
+  reports store (137,616 cells, 19,314 items): a value change takes milliseconds, a definition change 5.3 s and 360 MB at peak.
+  Carrying over only the cells a change reaches (a `Layout` hook) is not built: it is a follow-up if that cost matters.
 - **The log is optional, and kept by default.** With it the file is derived and can be rebuilt, which is how a new storage
   format is adopted. Without it the file is the record. The choice is made when the store is created, and can only go from
   kept to not kept.

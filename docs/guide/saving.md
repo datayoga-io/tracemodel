@@ -91,6 +91,7 @@ import tracemodel.store as ts
 with ts.open_store("models.store", write=True) as store:          # keep_log=True by default
     store.import_model("retail", model.to_dict(), rows)
     store.append("retail", [{"line_item": "sales", "coords": {"t": "Q2"}, "value": 120, "source": {}}], "Q2 corrected")
+    store.apply("retail", ops, "add a margin line")                 # any change a Model can make, as one commit (see below)
 
 with ts.open_store("models.store") as store:                      # read-only unless write=True
     store.read_cells("retail", ["sales"], where={"company": ["acme"]}, limit=100)   # a page: a seek and 100 rows
@@ -107,6 +108,14 @@ with ts.open_store("models.store") as store:                      # read-only un
   ships (`sqlite/`) keeps them in the same file and needs nothing installed. Another arrangement (a columnar file, a sparse-array engine) is
   a new folder, or an installed plugin, that passes the same tests, and a file is opened by the layout that made it
   (`layout="name"` chooses one for a new store).
+- **Changing a stored model: `apply`.** `store.apply(name, ops, message)` takes the same `Op`s a `Model` records
+  (`with model.recording() as ops: ...`, or their data): values, labels, dimensions, items, formulas and checks, in order, each
+  seeing the ones before it, as one commit that is all or nothing. What `Model` refuses (a formula that reads something that is
+  not there, removing an item another one reads, a loop) the store refuses with the same error and stays as it was. Changing values costs what `append`
+  costs: the cells they reach are recalculated, nothing else (a few milliseconds on a store of 137,000 cells). Changing the
+  definition makes a new version of the model: its entered values, with their history, commits and sources, are carried over
+  (those of a removed item or label are not) and every formula and check is calculated again, so it costs the size of the model
+  (about 5 seconds on 137,000 cells and 19,000 items). A value cleared with `value.clear` is not entered any more, and what it was stays in its history.
 - **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
   written. The file is then derived: `PersistentStore.rebuild("models.store")` makes it again from the log, which is how
   a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
@@ -120,4 +129,4 @@ with ts.open_store("models.store") as store:                      # read-only un
   of the same data in Parquet (4.2 million cells of a wide fact table: 295 MB, against 12 MB). Back up the file together with
   its `-wal`, or copy the log.
 - It has no branches, hashes or review: a model has one line of commits.
-- **Other engines.** `Store.capabilities` says which of `append`, `read_cells`, `read_cell` and `check_failures` an engine fills in; `tests/test_store_contract.py` is the suite a new engine must pass.
+- **Other engines.** `Store.capabilities` says which of `append`, `apply`, `read_cells`, `read_cell` and `check_failures` an engine fills in; `tests/test_store_contract.py` is the suite a new engine must pass.

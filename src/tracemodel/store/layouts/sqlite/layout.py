@@ -229,6 +229,23 @@ class SqliteLayout(Layout):
         return tx.execute("SELECT commit_id, value, source FROM version WHERE mv = ? AND item = ? AND coord_id = ? ORDER BY commit_id",
                           [sh.version, iid, c]).fetchall()
 
+    def cleared(self, tx: Any, version: int) -> list[Key]:
+        sh = self._shape(tx, version)
+        rows = tx.execute("SELECT DISTINCT v.item, v.coord_id FROM version v WHERE v.mv = ? AND NOT EXISTS "
+                          "(SELECT 1 FROM cell c WHERE c.mv = v.mv AND c.item = v.item AND c.coord_id = v.coord_id) ORDER BY v.item, v.coord_id", [sh.version]).fetchall()
+        out: list[Key] = []
+        for part in fastjson.batches(rows, ID_BATCH):
+            out += sh.keys_of(tx, [(i, c) for i, c in part], writer=False)
+        return out
+
+    def entered_commit(self, tx: Any, version: int, key: Key) -> int | None:
+        found = self._find(tx, version, key)
+        if found is None:
+            return None
+        sh, iid, c = found
+        r = tx.execute("SELECT commit_id FROM cell WHERE mv = ? AND item = ? AND coord_id = ?", [sh.version, iid, c]).fetchone()
+        return None if r is None else r[0]
+
     def current(self, tx: Any, version: int, key: Key) -> dict[str, Any]:
         found = self._find(tx, version, key)
         if found is None:
@@ -314,6 +331,33 @@ class _State(LayoutState):
             tx.executemany("INSERT INTO cell VALUES (?, ?, ?, ?, ?) ON CONFLICT(mv, item, coord_id) DO UPDATE SET value = excluded.value, "
                            "commit_id = excluded.commit_id WHERE excluded.commit_id >= cell.commit_id", [(v, i, c, e.value, e.commit) for i, c, e in rows])
         return new
+
+    def clear(self, keys: Iterable[Key], track: bool) -> int:
+        tx, v = self.tx, self.sh.version
+        removed = 0
+        for batch in fastjson.batches(keys, ID_BATCH):
+            rows = [(iid, c, None) for _k, iid, c in self._res(batch)]   # a key with no coordinate row has no value
+            if not rows:
+                continue
+            known, formulas = self._prior(rows)
+            removed += known
+            if track:
+                held = self._held(rows)
+                tx.executemany("INSERT OR IGNORE INTO _changed VALUES (?, ?)", sorted(held))
+                tx.executemany("INSERT OR IGNORE INTO _own VALUES (?, ?)", sorted(formulas))
+            tx.executemany("DELETE FROM cell WHERE mv = ? AND item = ? AND coord_id = ?", [(v, i, c) for i, c, _e in rows])
+        return removed
+
+    def _held(self, rows: list[tuple[int, int, Any]]) -> set[tuple[int, int]]:
+        """Of these (item, coordinate) cells: the ones with a current value."""
+        out: set[tuple[int, int]] = set()
+        by_item: dict[int, list[int]] = {}
+        for i, c, _e in rows:
+            by_item.setdefault(i, []).append(c)
+        for i, cs in by_item.items():
+            out |= {(i, c) for (c,) in self.tx.execute("SELECT coord_id FROM cell WHERE mv = ? AND item = ? AND coord_id IN (SELECT value FROM json_each(?))",
+                                                      [self.sh.version, i, fastjson.dumps(cs)]).fetchall()}
+        return out
 
     def _prior(self, rows: list[tuple[int, int, Entry]]) -> tuple[int, set[tuple[int, int]]]:
         """Of these cells: how many have a value now, and which of those hold a formula of their own."""

@@ -87,6 +87,13 @@ class LayoutState(StateReader, ABC):
         and the row of its highest commit counts (the later of two in one commit)."""
 
     @abstractmethod
+    def clear(self, keys: Iterable[Key], track: bool) -> int:
+        """Remove the current entered value of each cell (a cell that has none is left alone): the cell is then not entered, as if its
+        value had never been given, and what it was before stays in its history. With `track` the cells that had a value are noted as
+        changed (and those that held a formula of their own as such), for the recalculation that follows. Returns how many cells had a
+        value. Keys are distinct; a cell the layout has never seen is just a cell with no value."""
+
+    @abstractmethod
     def apply(self, w: CellWrites | RunWrites) -> None:
         """Store what the calculation returned for a chunk: calculated values, check results, dependency edges."""
 
@@ -153,6 +160,14 @@ class Layout(ABC):
     @abstractmethod
     def history(self, tx: Any, version: int, key: Key) -> list[tuple[int, str | None, str | None]]:
         """Every value entered for a cell, oldest first: (commit, value as JSON text, source as JSON text)."""
+
+    @abstractmethod
+    def entered_commit(self, tx: Any, version: int, key: Key) -> int | None:
+        """The commit of a cell's current entered value, or None when it has none (never entered, or cleared: its history stays)."""
+
+    @abstractmethod
+    def cleared(self, tx: Any, version: int) -> list[Key]:
+        """The cells that have history but no current entered value (they were cleared). Normally none or few."""
 
     @abstractmethod
     def current(self, tx: Any, version: int, key: Key) -> dict[str, Any]:

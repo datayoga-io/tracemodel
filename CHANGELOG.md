@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Change a stored model:** `Store.apply(name, ops, message)` makes any change a `Model` can (values, labels, dimensions, items, formulas, checks; the `Op`s a model records) to a model in a store, as one commit that is all or nothing, with the library's own errors. Values are recalculated only where they reach; a change of the definition carries the entered values and their history over and calculates the model again. A new layout implements `LayoutState.clear`, `entered_commit` and `cleared`.
+
 ## 0.6.0 — 2026-12-06
 
 - **Breaking: `lambda x` is gone; formulas name their inputs.** A formula, check or cell formula
