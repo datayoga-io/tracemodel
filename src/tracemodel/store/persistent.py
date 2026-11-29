@@ -66,6 +66,7 @@ SCHEMA = (
     "CREATE TABLE IF NOT EXISTS model(name TEXT PRIMARY KEY, title TEXT, position INT, calc_commit INT, def_version INT, cell_count INT NOT NULL DEFAULT 0) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS dimension(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS item(model TEXT, position INT, name TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
+    "CREATE INDEX IF NOT EXISTS item_by_name ON item(model, name)",
     "CREATE TABLE IF NOT EXISTS check_def(model TEXT, position INT, id TEXT, def TEXT, PRIMARY KEY (model, position)) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS commit_info(model TEXT, commit_id INT, message TEXT, at TEXT, PRIMARY KEY (model, commit_id)) WITHOUT ROWID",
 )
