@@ -127,6 +127,25 @@ def test_a_change_to_a_value_recalculates_what_reads_it_and_the_checks(make, tmp
     same_as_oracle(st, fresh, m, tmp_path)
 
 
+def test_keep_passing_refuses_a_call_that_breaks_a_passing_check_and_changes_nothing(make, tmp_path):
+    st, _, m = make()
+    before = (snapshot(st), st.commits("m"))
+    breaks = made(model(), lambda m2: m2.set_value("a", {"t": "Q2", "s": "c0"}, 99))   # b = 198, over the check's limit
+    with pytest.raises(DefinitionError, match="b_small"):
+        st.apply("m", breaks, keep_passing=True)
+    assert (snapshot(st), st.commits("m")) == before
+    st.apply("m", breaks)    # without the option it is allowed, and the check then fails
+    assert st.check_failures("m")
+    again = made(m, lambda m: m.set_value("a", {"t": "Q2", "s": "c0"}, 98))
+    st.apply("m", again, keep_passing=True)    # already failing is not newly failing
+    # a structural call is held to it too
+    st.apply("m", made(m, lambda m: m.set_value("a", {"t": "Q2", "s": "c0"}, 1)))
+    worse = made(m, lambda m: m.set_formula("b", 'lambda x: x["a"] * 100'))
+    with pytest.raises(DefinitionError, match="b_small"):
+        st.apply("m", worse, keep_passing=True)
+    assert not st.check_failures("m")
+
+
 def test_set_then_clear_and_clear_then_set_in_one_call(make, tmp_path):
     st, fresh, m = make()
     ops = made(m, lambda m: (m.set_value("a", {"t": "Q1", "s": "c0"}, 5), m.clear_value("a", {"t": "Q1", "s": "c0"}),

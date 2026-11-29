@@ -115,7 +115,7 @@ with ts.open_store("models.store") as store:                      # read-only un
   costs: the cells they reach are recalculated, nothing else (a few milliseconds on a store of 137,000 cells). Changing the
   definition makes a new version of the model: its entered values, with their history, commits and sources, are carried over
   (those of a removed item or label are not) and every formula and check is calculated again, so it costs the size of the model
-  (about 5 seconds on 137,000 cells and 19,000 items). A value cleared with `value.clear` is not entered any more, and what it was stays in its history.
+  (about 5 seconds on 137,000 cells and 19,000 items). `apply(..., keep_passing=True)` also refuses, with nothing changed, a call that makes a check fail that passed before. A value cleared with `value.clear` is not entered any more, and what it was stays in its history.
 - **The log.** With `keep_log` (on by default) every write is appended first to `<file>.log`, a JSONL record of what was
   written. The file is then derived: `PersistentStore.rebuild("models.store")` makes it again from the log, which is how
   a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
