@@ -39,6 +39,7 @@ Conventions a layout follows
       scalar, or nothing (SQL NULL) for nil. The engine and `calc` tell a formula from a value by that.
     * A check run is named by `(check_id, run_key)`. `run_key` is the compact JSON of the run's coordinates as a list of
       `[dimension, label]` pairs, and `Dirty.runs` hands each back as `(check_id, {dimension: label})`.
+    * The order cells come back in is the layout's own: two layouts may order the same cells differently (compare them as sets).
     * Rows arrive from the calculation in no defined order (it works in sets): a layout that gives ids or positions to new cells
       does it in an order of its own that does not depend on that, so that the same writes give the same order in every process.
 

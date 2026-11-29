@@ -1384,6 +1384,8 @@ def test_a_page_is_read_in_key_order_when_the_filter_keeps_many_and_by_the_index
     many = {"u": ["u0"], "c": [f"c{i}" for i in range(150)]}        # keeps about a third of a thousand labels: key order finds a page fast
     got, plans = _plans(path, ["a"], many, limit=20)
     assert len(got) == 20 and plans and not any("INDEXED BY" in x for x in plans)
+    got, plans = _plans(path, ["a"], many, limit=50)                  # a bigger page: key order would have to look at more rows than the index reads
+    assert len(got) == 30 and any("INDEXED BY" in x for x in plans)   # all 30 matches: a page bigger than what there is
     got, plans = _plans(path, ["a"], {"c": ["c7", "c8"]}, limit=20)   # two of a thousand: the index is the way
     assert len(got) == 2 and any("INDEXED BY" in x for x in plans)
     got, plans = _plans(path, ["a"], many)                            # no limit: every match is read, so the index decides on size alone
@@ -1408,6 +1410,8 @@ def test_a_bad_cursor_limit_or_filter_is_refused_plainly(tmp_path):
         assert len(s.read_cells("m", ["a"], limit=10**30)) == 1000       # larger than a database can count: all of them
         with pytest.raises(TypeError, match="list of labels"):
             s.read_cells("m", ["a"], where={"c": "c1"})
+        with pytest.raises(TypeError, match="list of item names"):
+            s.read_cells("m", "a")
         with pytest.raises(tm.UnknownItem):
             s.read_cells("m", ["a", "nope"])
         assert s.read_cells("m", ["a", "a"], limit=5) == s.read_cells("m", ["a"], limit=5)
@@ -1450,3 +1454,107 @@ def test_a_cell_formula_that_reads_an_item_the_model_does_not_have_is_still_refu
         with pytest.raises(tm.UnknownItem):
             s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda x: x["nope"]', "source": {}}])
         assert s.commits("m") == [(1, "")]
+
+
+def test_the_shared_model_is_clean_after_a_write_validation_refuses(tmp_path):
+    from tracemodel.errors import DefinitionError
+    row = lambda it, t, **kw: {"line_item": it, "coords": {"t": t}, "source": {}, **kw}
+    with PersistentStore(tmp_path / "cl.store", write=True) as s:
+        s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1)])
+        d = s._definition("m")
+        for bad in ([row("a", "Q2", formula='lambda x: x["nope"]')], [row("a", "Q9", value=1)], [row("a", "Q2", value="text")],
+                    [row("a", "Q1", formula='lambda x: x["b"]')]):
+            with pytest.raises((tm.TraceModelError, DefinitionError)):
+                s.append("m", bad)
+            assert d.model._tx is None and not d.model._entries and not d.model._cache      # no open transaction, nothing left seeded
+        s.append("m", [row("a", "Q2", value=5)])
+        assert s.commits("m")[-1][0] == 2
+
+
+def test_import_run_hands_its_rows_on_as_a_stream_not_a_list(tmp_path, monkeypatch):
+    folder = tmp_path / "run"
+    folder.mkdir()
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    (folder / "model.json").write_text(json.dumps(m.to_dict()))
+    (folder / "values.jsonl").write_text(json.dumps({"line_item": "a", "coords": {"t": "Q1"}, "value": 1}) + "\n\n")
+    seen = {}
+    real = PersistentStore.import_model
+
+    def spy(self, name, definition, values, *a, **k):
+        seen["type"] = type(values)
+        return real(self, name, definition, values, *a, **k)
+
+    monkeypatch.setattr(PersistentStore, "import_model", spy)
+    with PersistentStore(tmp_path / "ir.store", write=True) as s:
+        assert s.import_run(folder) == "run"
+        assert [c["v"] for c in s.read_cells("run", ["a"])] == [1]
+    assert seen["type"] is not list
+
+
+def test_log_problem_is_exported_from_the_store_package():
+    import tracemodel.store as ts
+    assert ts.LogProblem is LogProblem and "LogProblem" in ts.__all__
+
+
+def test_a_formula_that_reads_a_missing_item_is_refused_when_appended_before_anything_is_calculated(tmp_path, monkeypatch):
+    from tracemodel.store import calc
+    with PersistentStore(tmp_path / "pre.store", write=True) as s:
+        s.import_model("m", _override_model().to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
+        with monkeypatch.context() as mp:
+            mp.setattr(calc, "recalculate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the write reached the calculation")))
+            with pytest.raises(tm.UnknownItem):                       # the validation refuses it first
+                s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda x: x["nope"]', "source": {}}])
+
+
+@pytest.mark.parametrize("env", ["oops", [1], 5])
+def test_a_stored_formula_whose_env_is_not_an_env_is_that_cells_error(tmp_path, env):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda x: 1", "env": env}, "source": {}}
+    with PersistentStore(tmp_path / "env.store", write=True) as s:
+        s.import_model("m", m.to_dict(), [row])
+        (cell,) = s.read_cells("m", ["a"])
+        assert cell["v"] is None and cell.get("err")
+
+
+def test_a_log_line_nested_past_what_json_allows_is_damage(tmp_path):
+    path = tmp_path / "deep.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        s.append("m", [r("a", "Q1", 3)])
+        s.append("m", [r("a", "Q1", 4)])
+    log = path.with_name(path.name + ".log")
+    lines = log.read_bytes().splitlines(keepends=True)
+    i = next(i for i, x in enumerate(lines) if b'"append"' in x)
+    lines[i] = b"[" * 100_000 + b"\n"
+    log.write_bytes(b"".join(lines))
+    with pytest.raises(LogProblem, match="not JSON"):
+        PersistentStore.rebuild(path)
+
+
+def test_a_log_beside_a_missing_store_file_says_what_an_interrupted_rebuild_left(tmp_path):
+    import os
+    path = tmp_path / "gone.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(str(path) + suffix):
+            os.unlink(str(path) + suffix)
+    with pytest.raises(LogProblem) as plain:
+        PersistentStore(path, write=True)
+    assert "rebuilding" not in str(plain.value)
+    path.with_name(path.name + ".rebuilding").write_bytes(b"x")
+    for suffix in ("", "-wal", "-shm"):
+        if os.path.exists(str(path) + suffix):
+            os.unlink(str(path) + suffix)
+    with pytest.raises(LogProblem, match="rebuilding"):
+        PersistentStore(path, write=True)
+
+
+def test_a_check_the_model_does_not_have_is_a_definition_error_to_read():
+    from tracemodel.errors import DefinitionError
+    with pytest.raises(DefinitionError, match="no check"):
+        build().check_reads("nope", {"t": "Q1"})

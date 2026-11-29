@@ -821,6 +821,8 @@ class PersistentStore(Store):
         dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size (a whole number,
         0 or more): a page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read. An item
         the model does not have raises `tm.UnknownItem`."""
+        if isinstance(items, (str, bytes)):
+            raise TypeError(f"items is a list of item names, not text: got {items!r}")
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError(f"limit is a whole number, 0 or more, or None: got {limit!r}")
         for dim, labels in (where or {}).items():
