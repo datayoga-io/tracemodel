@@ -96,7 +96,7 @@ with ts.open_store("models.store") as store:                      # read-only un
 ```
 
 - **Labels are stored once.** Each dimension keeps its labels in a dictionary, each distinct set of labels is stored once however
-  many measures share it, and a cell is a number beside a reference to it. Every dimension is indexed, so `where` (the cells
+  many measures share it, and a cell is a number beside a reference to it. By default every dimension is indexed (`index_dimensions` narrows that), so `where` (the cells
   whose dimension has one of some labels) and a page of an item are seeks, not scans. The current value of each cell is one
   row; every value ever entered stays in a separate history table, so a restated cell keeps its earlier values. Cells come
   back in the order they were first stored, a page at a time.

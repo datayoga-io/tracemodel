@@ -18,7 +18,7 @@ try:
 except ImportError:   # the standard library does the same, more slowly
     orjson = None
 
-__all__ = ["dumps", "loads"]
+__all__ = ["batches", "dumps", "dumps_or_none", "loads"]
 
 
 def _dumps_std(obj: Any) -> str:

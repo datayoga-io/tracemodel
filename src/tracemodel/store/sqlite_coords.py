@@ -17,7 +17,7 @@ from typing import Any
 from . import fastjson
 from .calc import Key
 
-BATCH = 5000          # ids or labels to a statement
+ID_BATCH = 5000       # ids or labels to a statement
 MAX_MEMO = 1_000_000  # label ids and names kept in memory per model
 
 
@@ -101,9 +101,9 @@ class Shape:
         """The ids of the labels of a dimension that have been used (an unused label has no cells)."""
         labs = sorted(set(labels))
         found: list[int] = []
-        for i in range(0, len(labs), BATCH):
+        for i in range(0, len(labs), ID_BATCH):
             found += [r[0] for r in tx.execute("SELECT id FROM label WHERE mv = ? AND dim = ? AND label IN (SELECT value FROM json_each(?))",
-                                               [self.version, pos, fastjson.dumps(labs[i:i + BATCH])])]
+                                               [self.version, pos, fastjson.dumps(labs[i:i + ID_BATCH])])]
         return found
 
     def names_of(self, tx: Any, need: dict[int, set[int]], writer: bool) -> dict[tuple[int, int], str]:
@@ -119,8 +119,8 @@ class Shape:
                     miss.append(i)
                 else:
                     out[(pos, i)] = v
-            for i in range(0, len(miss), BATCH):
-                part = miss[i:i + BATCH]
+            for i in range(0, len(miss), ID_BATCH):
+                part = miss[i:i + ID_BATCH]
                 got = tx.execute("SELECT id, label FROM label WHERE mv = ? AND dim = ? AND id IN (SELECT value FROM json_each(?))",
                                  [self.version, pos, fastjson.dumps(part)]).fetchall()
                 found = {(pos, j): lab for j, lab in got}
@@ -183,8 +183,8 @@ class Shape:
         rows: dict[int, tuple[int, ...]] = {}
         ids = sorted({c for _, c in pairs})
         cols = ", ".join(f"d{i}" for i in range(self.ncols))
-        for i in range(0, len(ids), BATCH):
-            for r in tx.execute(f"SELECT id, {cols} FROM {self.table} WHERE id IN (SELECT value FROM json_each(?))", [fastjson.dumps(ids[i:i + BATCH])]):
+        for i in range(0, len(ids), ID_BATCH):
+            for r in tx.execute(f"SELECT id, {cols} FROM {self.table} WHERE id IN (SELECT value FROM json_each(?))", [fastjson.dumps(ids[i:i + ID_BATCH])]):
                 rows[r[0]] = r[1:]
         need: dict[int, set[int]] = {}
         for item_id, c in pairs:

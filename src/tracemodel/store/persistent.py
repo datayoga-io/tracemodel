@@ -522,9 +522,9 @@ class PersistentStore(Store):
         c = self._need_write()
         said = list(commits or [])
         with self._lock:
-            c.execute("BEGIN IMMEDIATE")
-            self._layout.begin()
             try:
+                c.execute("BEGIN IMMEDIATE")
+                self._layout.begin()
                 self._sync_log()
                 at = _now()
                 rows: Iterable[dict[str, Any]] = values
@@ -553,6 +553,8 @@ class PersistentStore(Store):
         committed = False
         try:
             if self.con.in_transaction:
+                if self._log is not None:
+                    self._log.rollback()   # cut while the file's write lock is still ours: no other writer can have appended after the group
                 self.con.execute("ROLLBACK")
             elif self._log is not None:
                 # no transaction: either the COMMIT went through or the file rolled itself back; the file says which
@@ -634,9 +636,9 @@ class PersistentStore(Store):
         same write: the last one counts. All or nothing."""
         c = self._need_write()
         with self._lock:
-            c.execute("BEGIN IMMEDIATE")
-            self._layout.begin()
             try:
+                c.execute("BEGIN IMMEDIATE")
+                self._layout.begin()
                 self._sync_log()
                 d = self._definition_in_txn(name)
                 at = _now()
@@ -695,7 +697,9 @@ class PersistentStore(Store):
         except KeyError as e:
             raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} do not match its dims {dims.get(item)}") from e
         data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
-        if "formula" not in data and "value" not in data:
+        if "formula" in data:
+            data = {"formula": data["formula"]}   # a row that carries both is its formula, as `append` stores it
+        elif "value" not in data:
             raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} have neither a value nor a formula")
         value = data["value"] if "formula" not in data else None
         if isinstance(value, float) and not math.isfinite(value):
@@ -751,13 +755,9 @@ class PersistentStore(Store):
         return {"format": FORMAT, "dimensions": parts("dimension"), "items": parts("item"), "checks": parts("check_def")}
 
     @staticmethod
-    def _dims(cur: Any, name: str, items: Iterable[str] | None = None) -> dict[str, list[str]]:
-        """The dimensions of items (default: all), in order."""
-        if items is None:
-            rows = cur.execute("SELECT name, def FROM item WHERE model = ?", [name]).fetchall()
-        else:
-            rows = cur.execute("SELECT name, def FROM item WHERE model = ? AND name IN (SELECT value FROM json_each(?))",
-                               [name, fastjson.dumps(list(items))]).fetchall()
+    def _dims(cur: Any, name: str) -> dict[str, list[str]]:
+        """The dimensions of each item of a model, in order."""
+        rows = cur.execute("SELECT name, def FROM item WHERE model = ?", [name]).fetchall()
         return {n: list(fastjson.loads(d)["dims"]) for n, d in rows}
 
     def cells(self, name: str, commit: int | None = None) -> list[dict[str, Any]]:

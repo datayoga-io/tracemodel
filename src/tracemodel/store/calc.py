@@ -1,8 +1,9 @@
 """Recalculating the cells a change reaches, for any backend that can answer a few questions about its state.
 
-A backend gives a `StateReader`: the entered values, the calculated values, the stored dependency edges and the
-definition of the cells being worked on. `recalculate` and `compute` ask it, calculate with a `Model`, and return the
-rows to store (`CellWrites`, `RunWrites`); they run no SQL and write nothing themselves.
+A backend gives a `StateReader`: the entered values, the calculated values, the dirty set (the cells a write reaches, and the
+check runs that read them), the check results, the cells that hold a formula of their own, and the definition of the cells being
+worked on. `recalculate` (a change) and `load` (a model just loaded) ask it, calculate with a `Model`, and return the rows to
+store (`CellWrites`, `RunWrites`); they run no SQL and write nothing themselves.
 
 Every formula, whether its text comes from a log, a definition row or a convert input, is parsed and run by `Model`
 through the guarded compiler in `tracemodel.formula`, with its step limits. This module has no other way to run one: a
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 from abc import abstractmethod
 from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -377,6 +379,8 @@ def cell_writes(reader: StateReader, commit: int, results: dict[Key, tuple[str, 
                 continue   # no calculated value, and none was kept
         elif before is not None and before[0] == state and before[1] == value:
             continue
+        if state == "value" and isinstance(value, float) and not math.isfinite(value):
+            state, value = "error", f"the result is {value!r}, which is not a number a store can keep"
         rows.append({"key": k, "state": state, "value": value if state == "value" else None,
                      "err": value if state == "error" else None, "commit_id": commit})
     formula_changed = set(formula_changed)

@@ -36,7 +36,7 @@ from ..values import NIL
 from . import calc, fastjson
 from .calc import CellWrites, Definition, Key, RunWrites
 from .layout import Entry, Layout, LayoutState
-from .sqlite_coords import BATCH, Shape
+from .sqlite_coords import ID_BATCH, Shape
 
 HINT_SHARE = 0.2             # a filter that keeps at most this share of a dimension's labels is read through that dimension's index
 IN_LITERALS = 2000           # a filter with more labels than this is passed as a JSON list
@@ -187,6 +187,8 @@ class SqliteLayout(Layout):
                 if pos in indexed and share <= HINT_SHARE and (best is None or share < best[0]):
                     best = (share, pos)
             hint = None if best is None else best[1]
+            if best is not None:   # what reading by that filter would cost: the coordinate rows it keeps
+                hint_cost = max(1, int(best[0] * tx.execute(f"SELECT coalesce(max(id), 0) FROM {sh.table}").fetchone()[0]))
         rows: list[tuple[str, tuple[Any, ...]]] = []
         for item in wanted:
             iid = sh.item_id.get(item)
@@ -198,6 +200,11 @@ class SqliteLayout(Layout):
             cols = sh.cols[item]
             if any(pos not in cols for pos in filters):   # a cell with no such dimension is left out
                 continue
+            # Read by the filter's index only when the item is bigger than the filter's rows: an item smaller than that is cheaper to
+            # read in key order, testing the filters as it goes (a model of 19,000 small items would otherwise cost every one of them
+            # a walk of everything the filter keeps).
+            use_hint = hint is not None and tx.execute("SELECT count(*) FROM (SELECT 1 FROM cell WHERE mv = ? AND item = ? LIMIT ?)",
+                                                       [sh.version, iid, hint_cost + 1]).fetchone()[0] > hint_cost
             args: dict[str, Any] = {"v": sh.version, "i": iid, "limit": left}
             conds = []
             for n, (pos, ids) in enumerate(filters.items()):
@@ -213,8 +220,8 @@ class SqliteLayout(Layout):
             sel = "".join(f", c.d{pos}" for pos in cols)
             cond = "".join(" AND " + x for x in conds)
 
-            def frm(table: str, k: str) -> str:
-                if hint is not None:
+            def frm(table: str, k: str, use_hint: bool = use_hint) -> str:
+                if use_hint:
                     return f"{sh.table} c INDEXED BY {sh.table}_x{hint} CROSS JOIN {table} {k} ON {k}.mv = :v AND {k}.item = :i AND {k}.coord_id = c.id"
                 return f"{table} {k} CROSS JOIN {sh.table} c ON c.id = {k}.coord_id"   # no hint: read the item in key order and test the filters
 
@@ -282,7 +289,7 @@ class SqliteLayout(Layout):
             rows = tx.execute("SELECT c.item, c.coord_id, c.value, v.source FROM cell c JOIN version v ON v.mv = c.mv AND v.item = c.item "
                               "AND v.coord_id = c.coord_id AND v.commit_id = c.commit_id WHERE c.mv = ? ORDER BY c.item, c.coord_id", [sh.version]).fetchall()
         out: list[tuple[Key, str | None, str | None]] = []
-        for part in fastjson.batches(rows, BATCH):
+        for part in fastjson.batches(rows, ID_BATCH):
             keys = sh.keys_of(tx, [(i, c) for i, c, _v, _s in part], writer=False)
             out += [(k, v, s) for k, (_i, _c, v, s) in zip(keys, part, strict=True)]
         return out
@@ -322,7 +329,7 @@ class _State(LayoutState):
     def put(self, entries: Iterable[Entry], track: bool) -> int:
         tx, sh, v = self.tx, self.sh, self.sh.version
         new = 0
-        for batch in fastjson.batches(entries, BATCH):
+        for batch in fastjson.batches(entries, ID_BATCH):
             local: dict[tuple[int, ...], int] = {}
             rows: list[tuple[int, int, Entry]] = []
             for e in batch:
@@ -424,7 +431,7 @@ class _State(LayoutState):
     def formula_cells(self, item: str) -> Iterator[Key]:
         iid = self.sh.item_id[item]
         cur = self.tx.execute(f"SELECT coord_id FROM cell WHERE mv = ? AND item = ? AND {_formula()} ORDER BY coord_id", [self.sh.version, iid])
-        while rows := cur.fetchmany(BATCH):
+        while rows := cur.fetchmany(ID_BATCH):
             yield from self.sh.keys_of(self.tx, [(iid, c) for (c,) in rows], writer=True)
 
 

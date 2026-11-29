@@ -210,7 +210,7 @@ class _State(LayoutState):
         yield from sorted((k for k, v in self.m.cell.items() if k[0] == item and _is_formula(v[0])), key=self.m.order.__getitem__)
 
 
-class _Marks:
+class _Marks(Marks):
     def __init__(self) -> None:
         self.marked: set[Key] = set()
 
@@ -227,7 +227,7 @@ class _Marks:
         self.marked = {k for k in self.marked if k[0] != item}
 
 
-class _Dirty:
+class _Dirty(Dirty):
     def __init__(self, cells: list[Key], runs: list[tuple[str, str]], own: set[Key]):
         self.todo, self.done, self._runs, self._own = cells, set(), runs, own
         self.all = set(cells)

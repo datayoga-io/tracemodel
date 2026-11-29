@@ -1192,3 +1192,65 @@ def test_recover_runs_on_every_writable_open_and_never_on_a_read(tmp_path, keep_
     with PersistentStore(path, layout=third) as s:
         s.read_cells("m", ["sales"])
     assert third.calls == []
+
+
+def test_a_filter_over_many_small_items_reads_each_in_key_order_and_a_big_item_by_the_index(tmp_path):
+    """The filter's index is the way to a big item, and the wrong way to a small one: read by it, every small item would walk everything the
+    filter keeps (185 seconds for 19,000 items of a real model; the same read in key order took half a second)."""
+    m = tm.Model()
+    m.add_dimension("c", [f"c{i}" for i in range(400)])
+    m.add_dimension("t", ["Q1", "Q2"])
+    for i in range(60):
+        m.add_item(f"small{i}", ("c", "t"))
+    m.add_item("big", ("c", "t"))
+    rows = [{"line_item": f"small{i}", "coords": {"c": f"c{(i * 7 + j) % 400}", "t": "Q1"}, "value": j} for i in range(60) for j in range(3)]
+    rows += [{"line_item": "big", "coords": {"c": f"c{j}", "t": t}, "value": j} for j in range(400) for t in ("Q1", "Q2")]
+    path = tmp_path / "many.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", m.to_dict(), rows)
+        seen: list[str] = []
+        real = s._read
+
+        @contextmanager
+        def spying():
+            with real() as cur:
+                cur.set_trace_callback(seen.append)
+                yield cur
+
+        s._read = spying
+        items = [f"small{i}" for i in range(60)] + ["big"]
+        got = s.read_cells("m", items, where={"c": ["c5", "c6"]})
+    expected = [(r["line_item"], r["coords"]["c"], r["coords"]["t"]) for r in rows if r["coords"]["c"] in ("c5", "c6")]
+    assert sorted((c["item"], c["coords"]["c"], c["coords"]["t"]) for c in got) == sorted(expected)
+    entered = [x for x in seen if x.startswith(("SELECT e.coord_id", "SELECT k.coord_id"))]
+    hinted = [x for x in entered if "INDEXED BY" in x]
+    assert len(hinted) == 2 and all("item = 61" in x for x in hinted)   # the big item (the last of 61), its entered and calculated statements
+    assert len(entered) == 2 * 61                                          # and every other item read in key order
+
+
+def test_an_interrupt_before_the_transaction_has_begun_leaves_the_store_usable(tmp_path, monkeypatch):
+    from tracemodel.store.sqlite_layout import SqliteLayout
+    path = tmp_path / "b.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        with monkeypatch.context() as mp:
+            mp.setattr(SqliteLayout, "begin", lambda self: (_ for _ in ()).throw(KeyboardInterrupt))
+            for write in (lambda: s.append("m", [row("sales", "Q1", 7)]), lambda: s.import_model("n", *parts(build(), tmp_path, "n"))):
+                with pytest.raises(KeyboardInterrupt):
+                    write()
+                assert not s.con.in_transaction
+        s.append("m", [row("sales", "Q1", 8)])
+        assert s.commits("m")[-1][0] == 2 and "n" not in {x["name"] for x in s.models()}
+
+
+def test_an_imported_row_that_carries_a_value_and_a_formula_is_stored_as_its_formula(tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    both = {"line_item": "a", "coords": {"t": "Q1"}, "value": 5, "formula": "lambda x: 9", "source": {}}
+    with PersistentStore(tmp_path / "f.store", write=True) as s:
+        s.import_model("imported", m.to_dict(), [both])
+        s.import_model("appended", m.to_dict(), [])
+        s.append("appended", [both])
+        assert s.cells("imported")[0].get("formula") == s.cells("appended")[0].get("formula") and "value" not in s.cells("imported")[0]
+        assert s.read_cells("imported", ["a"]) == s.read_cells("appended", ["a"])

@@ -334,3 +334,14 @@ def test_rebuilding_from_the_log_keeps_text_hostile_names_and_empty_labels(tmp_p
         before = (s.cells("m'\""), s.read_cells("m'\"", ["note"]), s.commits("m'\""))
     with PersistentStore.rebuild(path) as s:
         assert (s.cells("m'\""), s.read_cells("m'\"", ["note"]), s.commits("m'\"")) == before
+
+
+def test_a_result_a_store_cannot_keep_is_that_cells_error_not_a_null(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("big", ("t",), formula='lambda x: x["a"] * 1e308 * 10')
+    store.import_model("f", m.to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}, {"line_item": "a", "coords": {"t": "Q2"}, "value": 0, "source": {}}])
+    got = {c["coords"]["t"]: c for c in store.read_cells("f", ["big"])}
+    assert "not a number a store can keep" in got["Q1"]["err"] and got["Q1"]["v"] is None
+    assert got["Q2"]["v"] == 0 and "err" not in got["Q2"]
