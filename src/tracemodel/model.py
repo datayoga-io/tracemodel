@@ -1069,14 +1069,17 @@ class Model:
     def seed(self, entered: Iterable[tuple[str, Mapping[str, str], Any]] = (),
              calculated: Iterable[tuple[str, Mapping[str, str], Any]] = (), replace: bool = False) -> None:
         """Load values into this model without recording them, checking them as a change, or recalculating:
-        plumbing for a store that holds a model's values and calculates only some cells from the ones they read.
+        plumbing for `tracemodel.store`, which holds a model's values and calculates only some cells from the ones they read
+        (not a stable interface for other uses: it skips every check a change gets).
 
         `entered` are `(item, coords, value)` for cells with an entered value (a `Formula` for a cell that has a
         formula of its own, `tm.NIL` for nil); they have no source or history. `calculated` are `(item, coords,
         value)` for cells whose calculated value is already known, `None` for one that is missing: they are trusted
         as given and not calculated here, which is what lets a cell be calculated when the cells it reads are not
         loaded. The labels must exist; a value is not otherwise validated. `replace` first forgets every value and
-        calculation the model holds (its definition stays, and what it worked out about formulas)."""
+        calculation the model holds (its definition stays, and what it worked out about formulas). Without `replace`, calculated
+        values the model already holds for cells that read the seeded ones are not cleared: seed a model that holds none, or use
+        `replace`."""
         if replace:
             self._entries.clear()
             self._cache.clear()
@@ -1099,7 +1102,10 @@ class Model:
         return list(dict.fromkeys(self._cell_reads(key)))
 
     def check_reads(self, check_id: str, at: Mapping[str, str]) -> list[tuple[str, tuple[str, ...]]]:
-        """The cells one run of a check can read, as `(item, labels)`."""
+        """The cells one run of a check can read, as `(item, labels)` (plumbing for `tracemodel.store`). `DefinitionError` for a check
+        the model does not have."""
+        if check_id not in self.checks:
+            raise DefinitionError(f"no check {check_id!r}; checks: {', '.join(self.checks) or 'none'}")
         out: list[tuple[str, tuple[str, ...]]] = []
         for c in self._precedent_cells(self.checks[check_id].expect, None, at):
             out.extend(_read_keys(c, at))

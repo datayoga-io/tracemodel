@@ -49,7 +49,8 @@ class Dirty(Protocol):
 
     @abstractmethod
     def next(self, n: int) -> set[Key]:
-        """Up to `n` cells not yet settled, in the backend's own stable order."""
+        """Up to `n` cells not yet settled. The backend picks them in its own stable order, so chunks are the same every time (what
+        comes back is a set: its order means nothing). A cell comes back until it is settled."""
 
     @abstractmethod
     def unsettled(self, key: Key) -> bool:
@@ -334,7 +335,7 @@ def _classify(reader: StateReader, d: Definition, keys: set[Key], kinds: dict[Ke
             if f is None:
                 try:
                     f = tm.model._value_from_data(raw)   # parsed and compiled by the guarded compiler
-                except errors.TraceModelError as e:
+                except (errors.TraceModelError, AttributeError, TypeError, ValueError, KeyError) as e:   # a malformed stored formula is that cell's error
                     kinds[k] = ("refused", f"{type(e).__name__}: {e}")
                     continue
                 if len(d.formulas) > _FORMULAS:

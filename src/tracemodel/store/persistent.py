@@ -32,7 +32,6 @@ file is the only record. The setting is made when the store is created; it can b
 
 from __future__ import annotations
 
-import json
 import math
 import os
 import sqlite3
@@ -114,7 +113,8 @@ class _Log:
         except FileExistsError:
             if self.path.read_bytes() == self.HEADER:   # a first open that stopped before it finished
                 return len(self.HEADER)
-            raise LogProblem(f"{self.path.name} exists, but the store file beside it is new: move the log away or restore the file") from None
+            hint = " (an interrupted rebuild left `.rebuilding`: rename it to the store's name)" if self.path.with_name(self.path.name.removesuffix(".log") + ".rebuilding").exists() else ""
+            raise LogProblem(f"{self.path.name} exists, but the store file beside it is new: move the log away or restore the file{hint}") from None
         with os.fdopen(fd, "wb") as f:
             f.write(self.HEADER)
             f.flush()
@@ -171,7 +171,7 @@ class _Log:
                     break
                 try:
                     obj = fastjson.loads(line)
-                except json.JSONDecodeError:
+                except (ValueError, RecursionError):   # not JSON, not UTF-8, or too deep: damage, unless it is the cut tail
                     if f.readline():
                         raise LogProblem(f"{self.path}: a line at byte {f.tell() - len(line)} is not JSON and more follows it") from None
                     break   # a cut-short last line is the same as no line
@@ -696,15 +696,15 @@ class PersistentStore(Store):
             labels = tuple(str(row["coords"][x]) for x in dims[item])
         except KeyError as e:
             raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} do not match its dims {dims.get(item)}") from e
-        data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
-        if "formula" in data:
-            data = {"formula": data["formula"]}   # a row that carries both is its formula, as `append` stores it
-        elif "value" not in data:
+        if "formula" in row:
+            payload: Any = {"formula": row["formula"]}   # a row that carries both is its formula, as `append` stores it
+        elif "value" in row:
+            payload = row["value"]
+            if isinstance(payload, float) and not math.isfinite(payload):
+                raise InvalidValue(f"{item} {row.get('coords')!r}: {payload!r} is not a number a store can keep (use nil for no value)")
+        else:
             raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} have neither a value nor a formula")
-        value = data["value"] if "formula" not in data else None
-        if isinstance(value, float) and not math.isfinite(value):
-            raise InvalidValue(f"{item} {row.get('coords')!r}: {value!r} is not a number a store can keep (use nil for no value)")
-        return Entry((item, labels), fastjson.dumps_or_none(data if "formula" in data else data["value"]), fastjson.dumps_or_none(row.get("source")), commit)
+        return Entry((item, labels), fastjson.dumps_or_none(payload), fastjson.dumps_or_none(row.get("source")), commit)
 
     @staticmethod
     def _key_of(d: calc.Definition, row: Mapping[str, Any]) -> Key:
@@ -713,19 +713,29 @@ class PersistentStore(Store):
 
     def _validated(self, d: calc.Definition, rows: list[dict[str, Any]]) -> dict[Key, dict[str, Any]]:
         """The rows checked as `set_value` checks them (labels, types, dates, formulas), in the form that is stored,
-        one per cell: the last of several for the same cell."""
+        one per cell: the last of several for the same cell.
+
+        The loop check of a cell formula is not made here: this model holds no values, so it cannot know that a cell the formula reads is
+        overridden by a value (which cuts the loop), and would refuse what the store accepts when it calculates. The calculation makes
+        that check on the real state (`calc.refuse_loops`) and refuses the write then; what a formula reads is still checked here."""
         model, out = d.model, {}
+        tx = model.transaction()   # defers the checks that need the whole picture, and undoes what set_value recorded
         try:
             for r in rows:
                 value = r["formula"] if "formula" in r else r["value"]
-                if isinstance(value, dict):   # a formula as stored: {"python": ..., "env": ...}
+                if isinstance(value, dict):   # a formula as stored: {"formula": source text, "env": ...}
                     value = tm.model._value_from_data({"formula": value})
                 model.set_value(r["line_item"], r["coords"], tm.NIL if value is None else value, r.get("source"))
                 key, full = model._key(r["line_item"], r["coords"])
                 e = model._entries[key]
                 data = e.value.to_data() if isinstance(e.value, tm.formula.FormulaBase) else {"value": None if e.value is NIL else dates.to_json(e.value)}
                 out[key] = {"line_item": key[0], "coords": full, "source": e.source, **data}
+            for name, starts in list(tx._pending):
+                if starts is not None and name in model.items:
+                    model._check_reads(name, starts)
         finally:
+            if tx.open:
+                tx.rollback()
             model.seed(replace=True)   # what set_value recorded was only for checking
         return out
 
@@ -807,20 +817,30 @@ class PersistentStore(Store):
         calculated as nil, `err` for a formula that could not be worked out), item by item and, within an item, in a stable order
         (the order its coordinates were first stored).
 
-        `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a cell with no such
-        dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size: a
-        page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read."""
+        `where` keeps the cells whose coordinates have, for each dimension named, one of the labels given (a list; a cell with no such
+        dimension is left out). `after` is `cursor()` of the last cell of the page before, and `limit` the page's size (a whole number,
+        0 or more): a page is a seek and a read of `limit` cells, whatever the item holds. Only the rows asked for are read. An item
+        the model does not have raises `tm.UnknownItem`."""
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError(f"limit is a whole number, 0 or more, or None: got {limit!r}")
+        for dim, labels in (where or {}).items():
+            if isinstance(labels, (str, bytes)):
+                raise TypeError(f"where[{dim!r}] is a list of labels, not text: got {labels!r}")
         start: Key | None = None
         if after is not None:
             try:   # the inverse of `cursor()`: [item, the labels as JSON text]
                 item_, key_ = fastjson.loads(after)
                 start = (str(item_), tuple(str(x) for x in fastjson.loads(key_)))
-            except (ValueError, TypeError, IndexError, KeyError):
+            except (ValueError, TypeError, IndexError, KeyError, RecursionError):
                 raise ValueError(f"{after!r} is not a cursor from this store") from None
         wanted_where = {dim: [str(x) for x in labels] for dim, labels in (where or {}).items()}
+        asked = list(dict.fromkeys(items))
         with self._read() as cur:
             version = self._current(cur, name)
-            return self._layout.read_cells(cur, version, list(items), wanted_where, start, limit)
+            known = {r[0] for r in cur.execute("SELECT name FROM item WHERE model = ? AND name IN (SELECT value FROM json_each(?))", [name, fastjson.dumps(asked)])}
+            if len(known) != len(asked):
+                raise tm.UnknownItem(f"{name}: no item {next(x for x in asked if x not in known)!r}")
+            return self._layout.read_cells(cur, version, asked, wanted_where, start, min(limit, 2**62) if limit is not None else None)
 
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
@@ -829,7 +849,8 @@ class PersistentStore(Store):
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),
-        or, when calculated, its formula and the cells it reads with their current values."""
+        or, when calculated, its formula and the cells it reads with their current values. A cell that has no value reads as an empty
+        one (no history, `v` None), whether or not the labels are the dimension's."""
         with self._read() as cur:
             version = self._current(cur, name)
             row = cur.execute("SELECT def FROM item WHERE model = ? AND name = ?", [name, item]).fetchone()

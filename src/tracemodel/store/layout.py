@@ -32,6 +32,16 @@ What a layout promises the engine
     * Nothing is held whole: it takes and gives cells in chunks, so memory is a chunk.
     * A cell written twice in one write: the last row counts; a cell written in a later commit keeps its earlier values as history.
 
+Conventions a layout follows
+    * A read gets only the definition `version`, never the model: whatever reads need (the order of the dimensions and items, which
+      dimensions an item has, how many labels each dimension has) is kept by the layout when `create_model` is called.
+    * A stored value is JSON text. An entered formula is the JSON text of an object, `{"formula": ...}`; any other value is a JSON
+      scalar, or nothing (SQL NULL) for nil. The engine and `calc` tell a formula from a value by that.
+    * A check run is named by `(check_id, run_key)`. `run_key` is the compact JSON of the run's coordinates as a list of
+      `[dimension, label]` pairs, and `Dirty.runs` hands each back as `(check_id, {dimension: label})`.
+    * Rows arrive from the calculation in no defined order (it works in sets): a layout that gives ids or positions to new cells
+      does it in an order of its own that does not depend on that, so that the same writes give the same order in every process.
+
 The order of a write, as the engine drives a layout: `begin()`; `state()` and, for a write that recalculates, `begin_write()` on it;
 `put(..., track=True)` for each chunk; `dirty()` (once per `begin_write()`), then `apply()` for each chunk the calculation returns;
 then the engine commits its own transaction and calls `release()`. Importing a model is `create_model`, `put(..., track=False)`,
@@ -71,8 +81,9 @@ class LayoutState(StateReader, ABC):
     def put(self, entries: Iterable[Entry], track: bool) -> int:
         """Store entered values: each goes into the history and becomes the cell's current value unless a later commit's is already
         there. With `track` the cells are noted as changed (and those that hold a formula of their own, before or now, as such), for
-        the recalculation that follows. Returns how many of the cells are new (had no value): meaningful only with `track`. A call
-        holds each cell once (the engine sends one row per cell in a chunk); a cell that appears twice counts once."""
+        the recalculation that follows. Returns how many of the cells are new (had no value): meaningful only with `track`. With
+        `track` a call holds each cell once (the engine sends one row per cell in a chunk); an import (without it) may repeat a cell,
+        and the row of its highest commit counts (the later of two in one commit)."""
 
     @abstractmethod
     def apply(self, w: CellWrites | RunWrites) -> None:

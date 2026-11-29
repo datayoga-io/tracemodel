@@ -108,6 +108,10 @@ with ts.open_store("models.store") as store:                      # read-only un
   a new schema or storage format is adopted, and a write that reached the log but not the file (a crash between the two) is
   applied when the store is next opened for writing. Without the log (`keep_log=False`) the file is the only record. The
   setting is made when the store is created; it can be turned off later, not back on.
+- **Errors.** `UnknownModel` (no model of that name), `NotCalculated` (a read of a model whose calculated values are behind its latest
+  commit), `LogProblem` (a log and its file disagree beyond repair, and the message says which), `PermissionError` (a write to a store
+  opened read-only), `tm.InvalidValue` (a value a store cannot keep, such as a NaN) and `ValueError` (an argument that is not valid: a
+  cursor that is not this store's, a bad `limit`, an imported row that does not fit its model). A write that fails changes nothing.
 - **Limits.** One machine and a local disk (WAL needs shared memory), one writer at a time, and a file several times the size
   of the same data in Parquet (4.2 million cells of a wide fact table: 295 MB, against 12 MB). Back up the file together with
   its `-wal`, or copy the log.

@@ -39,38 +39,41 @@ class DictLayout(Layout):
     name = "dict"
 
     def __init__(self) -> None:
-        self.models: dict[int, _Model] = {}
+        self.models: dict[int, _Model] = {}          # what readers see: only ever replaced whole, by `release`
         self.defs: dict[int, Definition] = {}
-        self._saved: dict[int, _Model] | None = None
+        self._work: dict[int, _Model] | None = None   # what the write in progress is making: staged until it commits
+
+    def _w(self) -> dict[int, _Model]:
+        return self._work if self._work is not None else self.models
 
     def create(self, tx: Any) -> None:
         pass
 
     def begin(self) -> None:
-        self._saved = copy.deepcopy(self.models)   # there is no rollback in a dictionary: keep a copy
+        self._work = copy.deepcopy(self.models)
 
     def release(self) -> None:
-        self._saved = None
+        if self._work is not None:
+            self.models, self._work = self._work, None
 
     def abort(self) -> None:
-        if self._saved is not None:
-            self.models, self._saved = self._saved, None
+        self._work = None
 
     def create_model(self, tx: Any, d: Definition) -> None:
-        self.models[d.version] = _Model()
+        self._w()[d.version] = _Model()
         self.defs[d.version] = d
 
     def finish_model(self, tx: Any, d: Definition, index_dimensions: Collection[str] | None) -> None:
         pass
 
     def drop_model(self, tx: Any, version: int) -> None:
-        self.models.pop(version, None)
+        self._w().pop(version, None)
 
     def state(self, tx: Any, d: Definition) -> LayoutState:
-        return _State(self.models[d.version], d)
+        return _State(self._w()[d.version], d)
 
     def cell_count(self, tx: Any, version: int) -> int:
-        return len(self.models[version].cell)
+        return len(self._w()[version].cell)
 
     def read_cells(self, tx: Any, version: int, items: Collection[str], where: Mapping[str, list[str]], after: Key | None,
                    limit: int | None) -> list[dict[str, Any]]:
@@ -164,7 +167,7 @@ class _State(LayoutState):
     def apply(self, w: CellWrites | RunWrites) -> None:
         m = self.m
         if isinstance(w, CellWrites):
-            for r in w.rows:
+            for r in sorted(w.rows, key=lambda r: r["key"]):   # in an order of its own: the rows come from sets
                 m.seen(r["key"])
                 m.calc[r["key"]] = (r["state"], None if r["value"] is None else fastjson.dumps(r["value"]), r["err"], r["commit_id"])
             for dst in w.drop_edges_to:

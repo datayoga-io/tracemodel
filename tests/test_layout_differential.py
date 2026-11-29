@@ -76,3 +76,5 @@ def test_both_layouts_read_back_the_same_and_agree_with_the_model(tmp_path, seed
                 after = st.cursor(page[-1])
             assert len(pages) == len({repr(c) for c in pages})
             assert {repr(c) for c in pages} == {x for x in every if "'s': 'c1'" not in x}
+            whole = st.read_cells("m", ["a", "b"], where={"s": ["c0", "c2"]})
+            assert pages == whole                                      # paged in order is the same cells as unpaged

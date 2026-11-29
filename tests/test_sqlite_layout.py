@@ -311,3 +311,43 @@ def test_a_memo_that_is_only_a_cache_starts_again_past_its_cap(monkeypatch):
     assert len(memo) == 6                                   # not past the cap yet: it grows
     sqlite_coords._remember(memo, {"b": 2})
     assert memo == {"b": 2}                                 # past it: it starts again
+
+
+def test_a_filter_of_thousands_of_labels_gives_the_same_cells_as_the_labels_one_by_one(tmp_path):
+    """Past a couple of thousand labels the filter travels as a JSON list instead of literals in the statement."""
+    m = tm.Model()
+    m.add_dimension("c", [f"c{i}" for i in range(3000)])
+    m.add_dimension("u", ["x", "y"])
+    m.add_item("a", ("c", "u"))
+    rows = [{"line_item": "a", "coords": {"c": f"c{i}", "u": "xy"[i % 2]}, "value": i, "source": {}} for i in range(3000)]
+    with PersistentStore(tmp_path / "big.store", write=True) as s:
+        s.import_model("m", m.to_dict(), rows)
+        wanted = [f"c{i}" for i in range(0, 3000, 1) if i % 6 != 5]                      # 2,500 labels
+        got = s.read_cells("m", ["a"], where={"c": wanted, "u": ["x"]})
+        assert sorted(c["v"] for c in got) == sorted(i for i in range(3000) if i % 6 != 5 and i % 2 == 0)
+        assert len(s.read_cells("m", ["a"], where={"c": wanted, "u": ["x"]}, limit=7)) == 7
+
+
+def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order_in_the_dictionary_layout_either(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+    code = (
+        "import sys, json, tracemodel as tm\n"
+        "sys.path.insert(0, sys.argv[2])\n"
+        "from dict_layout import DictLayout\n"
+        "from tracemodel.store.persistent import PersistentStore\n"
+        "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(12)]); m.add_dimension('s', ['x', 'y', 'z', 'w'])\n"
+        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + 1')\n"
+        "rows = [{'line_item': 'a', 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}} for i in (3, 1, 2, 7, 5) for s in ('z', 'x', 'w')]\n"
+        "with PersistentStore(sys.argv[1], write=True, layout=DictLayout()) as st:\n"
+        "    st.import_model('m', m.to_dict(), [])\n"
+        "    st.append('m', rows)\n"
+        "    print(json.dumps([list(c['coords'].values()) for c in st.read_cells('m', ['b'])]))\n"
+    )
+    outs = set()
+    for seed in ("1", "2", "3", "4"):
+        r = subprocess.run([sys.executable, "-c", code, str(tmp_path / f"dd{seed}.store"), str(Path(__file__).parent)], capture_output=True, text=True,
+                           env={"PYTHONHASHSEED": seed, "PATH": ""}, check=True)
+        outs.add(r.stdout)
+    assert len(outs) == 1 and next(iter(outs)).strip()

@@ -1,6 +1,7 @@
 """What any storage engine must do. A new engine is added to `ENGINES` and runs the same tests."""
 
 import json
+import threading
 
 import pytest
 from dict_layout import DictLayout
@@ -345,3 +346,47 @@ def test_a_result_a_store_cannot_keep_is_that_cells_error_not_a_null(store):
     got = {c["coords"]["t"]: c for c in store.read_cells("f", ["big"])}
     assert "not a number a store can keep" in got["Q1"]["err"] and got["Q1"]["v"] is None
     assert got["Q2"]["v"] == 0 and "err" not in got["Q2"]
+
+
+def test_a_page_of_an_item_that_mixes_entered_and_calculated_cells_is_never_longer_than_its_limit(store):
+    m = tm.Model()
+    m.add_dimension("t", [f"p{i}" for i in range(12)])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: x["a"] + 1')
+    rows = [{"line_item": "a", "coords": {"t": f"p{i}"}, "value": i, "source": {}} for i in range(0, 12, 2)]
+    rows += [{"line_item": "b", "coords": {"t": f"p{i}"}, "value": 100 + i, "source": {}} for i in range(1, 12, 4)]     # entered cells of b among its calculated ones
+    store.import_model("mix", m.to_dict(), rows)
+    every = store.read_cells("mix", ["b"])
+    assert len(every) > 5
+    for limit in (1, 2, 3, 4):
+        pages, after = [], None
+        while page := store.read_cells("mix", ["b"], limit=limit, after=after):
+            assert len(page) <= limit
+            pages += page
+            after = store.cursor(page[-1])
+        assert pages == every
+
+
+def test_a_reader_sees_a_write_whole_or_not_at_all(store, monkeypatch):
+    from tracemodel.store import calc
+    started, release = threading.Event(), threading.Event()
+    real = calc.recalculate
+
+    def slow(reader, commit):
+        started.set()
+        release.wait(10)
+        return real(reader, commit)
+
+    monkeypatch.setattr(calc, "recalculate", slow)
+    before = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}
+    writer = threading.Thread(target=lambda: store.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 1000}]))
+    writer.start()
+    try:
+        assert started.wait(5)
+        during = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}
+        assert during == before                                   # the cells are in, the calculation is not: a reader sees neither
+    finally:
+        release.set()
+        writer.join(10)
+    after = {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}
+    assert after[("sales", "Q1")] == 1000 and after[("margin", "Q1")] == 940

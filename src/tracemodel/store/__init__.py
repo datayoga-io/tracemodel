@@ -25,11 +25,17 @@ model, and a change costs what it reaches:
 
 An engine that leaves these out still works: callers fall back to `repo()`, which loads the model.
 
+`capabilities` says which an engine fills in. `tests/test_store_contract.py` is the suite any engine must pass: add it to `ENGINES` there.
+
 Inside `PersistentStore` there is a second seam, `tracemodel.store.layout.Layout`: the engine keeps the file, the log, the commits and
 the definitions, and a layout keeps the cells (their values, history, calculated values and dependency edges). Cells are kept
 in whatever arrangement the layout likes and come back in its own stable order, so a columnar file or a sparse-array engine is
-one more `Layout`, not a new engine. `capabilities` says
-which an engine fills in. `tests/test_store_contract.py` is the suite any engine must pass: add it to `ENGINES` there.
+one more `Layout`, not a new engine.
+
+Errors: `UnknownModel` (a name the store does not hold), `NotCalculated` (a read of a model whose calculated values are behind its
+latest commit), `LogProblem` (a log and its file that disagree beyond repair), `PermissionError` (a write to a store opened read-only),
+`tracemodel.InvalidValue` (a value the store cannot keep, such as a NaN) and `ValueError` (an argument that is not valid: a cursor
+that is not this store's, a bad `limit`, a row that does not fit its model).
 
 Security model of `PersistentStore`: it trusts the owner of the file and the processes that run as them; the file and
 its log are created 0600. It does not trust formulas read from a store or a load (every formula goes through the guarded
@@ -48,7 +54,7 @@ from typing import Any, Self
 from .. import ops as tm_ops
 from ..repo import Repo
 
-__all__ = ["NotCalculated", "PersistentStore", "Store", "UnknownModel", "open_store"]
+__all__ = ["LogProblem", "NotCalculated", "PersistentStore", "Store", "UnknownModel", "open_store"]
 
 
 class UnknownModel(KeyError):
@@ -85,7 +91,8 @@ class Store(ABC):
     def import_model(self, name: str, definition: dict[str, Any], values: Iterable[dict[str, Any]],
                      title: str | None = None, commits: list[str] | None = None) -> int:
         """Store a model under `name`, replacing one of that name. `values` are `to_jsonl` rows; a row may say which
-        commit it belongs to (`"commit": 1` is the first). Returns the number of cells."""
+        commit it belongs to (`"commit": 1` is the first). Returns the number of value rows stored (a cell entered in several
+        commits counts for each)."""
 
     def append(self, name: str, values: Iterable[dict[str, Any]], message: str = "") -> int:
         """Add a commit of `values` to a stored model and return its number. A backend that keeps calculated values
@@ -152,10 +159,9 @@ class Store(ABC):
         """Store the model in a folder holding `model.json` and `values.jsonl`; the name is the folder's."""
         d = Path(directory)
         definition = json.loads((d / "model.json").read_text())
-        with open(d / "values.jsonl") as f:
-            rows = [json.loads(line) for line in f if line.strip()]
         name = name or d.resolve().name
-        self.import_model(name, definition, rows)
+        with open(d / "values.jsonl") as f:
+            self.import_model(name, definition, (json.loads(line) for line in f if line.strip()))   # streamed, not held
         return name
 
     def __enter__(self) -> Self:
@@ -172,7 +178,7 @@ def open_store(path: str | Path, *, write: bool = False, **options: Any) -> Stor
 
 
 def __getattr__(name: str) -> Any:
-    if name == "PersistentStore":   # imported when asked for, so this module stays light
-        from .persistent import PersistentStore
-        return PersistentStore
+    if name in ("PersistentStore", "LogProblem"):   # imported when asked for, so this module stays light
+        from . import persistent
+        return getattr(persistent, name)
     raise AttributeError(name)

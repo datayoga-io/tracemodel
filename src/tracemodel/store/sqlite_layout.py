@@ -187,6 +187,9 @@ class SqliteLayout(Layout):
                 if pos in indexed and share <= HINT_SHARE and (best is None or share < best[0]):
                     best = (share, pos)
             hint = None if best is None else best[1]
+            keep = 1.0   # the share of an item's cells the filters together keep (taking them as independent)
+            for pos, ids in filters.items():
+                keep *= max(len(ids) / max(sh.sizes[sh.dims[pos]], 1), 1e-9)
             if best is not None:   # what reading by that filter would cost: the coordinate rows it keeps
                 hint_cost = max(1, int(best[0] * tx.execute(f"SELECT coalesce(max(id), 0) FROM {sh.table}").fetchone()[0]))
         rows: list[tuple[str, tuple[Any, ...]]] = []
@@ -203,8 +206,14 @@ class SqliteLayout(Layout):
             # Read by the filter's index only when the item is bigger than the filter's rows: an item smaller than that is cheaper to
             # read in key order, testing the filters as it goes (a model of 19,000 small items would otherwise cost every one of them
             # a walk of everything the filter keeps).
-            use_hint = hint is not None and tx.execute("SELECT count(*) FROM (SELECT 1 FROM cell WHERE mv = ? AND item = ? LIMIT ?)",
-                                                       [sh.version, iid, hint_cost + 1]).fetchone()[0] > hint_cost
+            use_hint = False
+            if hint is not None:
+                size = tx.execute("SELECT max((SELECT count(*) FROM (SELECT 1 FROM cell WHERE mv = ? AND item = ? LIMIT ?)), "
+                                  "(SELECT count(*) FROM (SELECT 1 FROM calc WHERE mv = ? AND item = ? LIMIT ?)))",
+                                  [sh.version, iid, hint_cost + 1] * 2).fetchone()[0]
+                # the index pays when the item is bigger than what the filter keeps and, for a page, when key order would have to look
+                # at more rows than that to find `left` matches (it finds one in every `1 / (the filters' combined share)`)
+                use_hint = size > hint_cost and (left is None or hint_cost < left / keep)
             args: dict[str, Any] = {"v": sh.version, "i": iid, "limit": left}
             conds = []
             for n, (pos, ids) in enumerate(filters.items()):

@@ -803,6 +803,13 @@ def test_a_write_that_reached_the_log_but_not_the_file_is_applied_when_the_store
     with PersistentStore(path, write=True) as s:                    # a writer repairs it first
         assert s.commits("m") == [(1, ""), (2, "late")]
         assert got(s)[("d", "Q1")] == 16 and got(s)[("c", "Q1")] == 10 / 8 + 1
+    for _ in range(2):                                               # and what it applied is applied once, however often the store opens
+        with PersistentStore(path, write=True) as s:
+            assert s.commits("m") == [(1, ""), (2, "late")]
+            assert int(s._meta(s.con, "log_offset")) == log.stat().st_size
+    with PersistentStore(path, write=True) as s:
+        assert s.append("m", [r("a", "Q2", 6)]) == 3
+    assert json.loads(log.read_text().splitlines()[-3])["tx"] == 3   # the next group is numbered after the repaired one
 
 
 def test_a_log_shorter_than_what_the_file_has_applied_is_refused(tmp_path):
@@ -1196,7 +1203,7 @@ def test_recover_runs_on_every_writable_open_and_never_on_a_read(tmp_path, keep_
 
 def test_a_filter_over_many_small_items_reads_each_in_key_order_and_a_big_item_by_the_index(tmp_path):
     """The filter's index is the way to a big item, and the wrong way to a small one: read by it, every small item would walk everything the
-    filter keeps (185 seconds for 19,000 items of a real model; the same read in key order took half a second)."""
+    filter keeps (minutes for 19,000 small items; the same read in key order takes a fraction of a second)."""
     m = tm.Model()
     m.add_dimension("c", [f"c{i}" for i in range(400)])
     m.add_dimension("t", ["Q1", "Q2"])
@@ -1314,3 +1321,132 @@ def test_the_memos_are_capped_where_they_are_filled(tmp_path, monkeypatch):
         shape.new_ids = {(0, "x"): 99}
         shape.commit()
         assert shape.ids == {(0, "x"): 99}
+
+
+def test_a_log_line_that_is_not_utf8_in_the_middle_is_damage_not_a_crash(tmp_path):
+    path = tmp_path / "u.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", chain_model(), [r("a", "Q1", 2)])
+        s.append("m", [r("a", "Q1", 3)])
+        s.append("m", [r("a", "Q1", 4)])
+    log = path.with_name(path.name + ".log")
+    lines = log.read_bytes().splitlines(keepends=True)
+    i = next(i for i, x in enumerate(lines) if b'"append"' in x)
+    lines[i] = lines[i][:10] + b"\xff\xfe" + lines[i][10:]
+    log.write_bytes(b"".join(lines))
+    with pytest.raises(LogProblem, match="not JSON"):
+        PersistentStore.rebuild(path)
+
+
+def test_a_stored_formula_with_a_malformed_env_is_that_cells_error_not_a_crash(tmp_path):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1"])
+    m.add_item("a", ("t",))
+    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda x: 1", "env": "oops"}, "source": {}}
+    with PersistentStore(tmp_path / "env.store", write=True) as s:
+        s.import_model("m", m.to_dict(), [row])
+        (cell,) = s.read_cells("m", ["a"])
+        assert cell["v"] is None and cell.get("err")
+
+
+def _plans(path, items, where, limit=None):
+    seen: list[str] = []
+    with PersistentStore(path) as s:
+        real = s._read
+
+        @contextmanager
+        def spying():
+            with real() as cur:
+                cur.set_trace_callback(seen.append)
+                yield cur
+
+        s._read = spying
+        got = s.read_cells("m", items, where=where, limit=limit)
+    return got, [x for x in seen if x.startswith(("SELECT e.coord_id", "SELECT k.coord_id"))]
+
+
+def _scale_model(tmp_path):
+    m = tm.Model()
+    m.add_dimension("c", [f"c{i}" for i in range(1000)])
+    m.add_dimension("u", [f"u{i}" for i in range(5)])
+    m.add_item("a", ("c", "u"))
+    m.add_item("f", ("c", "u"), formula='lambda x: x["a"] + 1')
+    m.add_item("only_calc", ("c", "u"), formula="lambda x: 1")
+    rows = [{"line_item": "a", "coords": {"c": f"c{i}", "u": f"u{i % 5}"}, "value": i} for i in range(1000)]
+    path = tmp_path / "scale.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", m.to_dict(), rows)
+    return path
+
+
+def test_a_page_is_read_in_key_order_when_the_filter_keeps_many_and_by_the_index_when_it_keeps_few(tmp_path):
+    path = _scale_model(tmp_path)
+    many = {"u": ["u0"], "c": [f"c{i}" for i in range(150)]}        # keeps about a third of a thousand labels: key order finds a page fast
+    got, plans = _plans(path, ["a"], many, limit=20)
+    assert len(got) == 20 and plans and not any("INDEXED BY" in x for x in plans)
+    got, plans = _plans(path, ["a"], {"c": ["c7", "c8"]}, limit=20)   # two of a thousand: the index is the way
+    assert len(got) == 2 and any("INDEXED BY" in x for x in plans)
+    got, plans = _plans(path, ["a"], many)                            # no limit: every match is read, so the index decides on size alone
+    assert any("INDEXED BY" in x for x in plans)
+
+
+def test_an_item_of_calculated_cells_only_is_read_by_the_index_like_any_other_big_one(tmp_path):
+    path = _scale_model(tmp_path)
+    got, plans = _plans(path, ["only_calc"], {"c": ["c7"]})
+    assert len(got) == 5 and any("INDEXED BY" in x and "k.coord_id" in x for x in plans)
+
+
+def test_a_bad_cursor_limit_or_filter_is_refused_plainly(tmp_path):
+    path = _scale_model(tmp_path)
+    with PersistentStore(path) as s:
+        for bad in ("[" * 100_000, "[[" * 10, '["a"]', "x"):
+            with pytest.raises(ValueError, match="not a cursor"):
+                s.read_cells("m", ["a"], after=bad)
+        for bad in (-1, "3", 2.5, True):
+            with pytest.raises(ValueError, match="limit"):
+                s.read_cells("m", ["a"], limit=bad)
+        assert len(s.read_cells("m", ["a"], limit=10**30)) == 1000       # larger than a database can count: all of them
+        with pytest.raises(TypeError, match="list of labels"):
+            s.read_cells("m", ["a"], where={"c": "c1"})
+        with pytest.raises(tm.UnknownItem):
+            s.read_cells("m", ["a", "nope"])
+        assert s.read_cells("m", ["a", "a"], limit=5) == s.read_cells("m", ["a"], limit=5)
+
+
+def _override_model():
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: x["a"] + 1')
+    return m
+
+
+def test_a_formula_may_read_a_cell_a_value_overrides_whether_or_not_the_process_has_calculated_yet(tmp_path):
+    """The loop a model's definition suggests (a reads b, b reads a) is cut where a value overrides b; only the stored state knows."""
+    row = lambda it, t, **kw: {"line_item": it, "coords": {"t": t}, "source": {}, **kw}
+    path = tmp_path / "ov.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1), row("b", "Q1", value=5), row("a", "Q2", value=2)])
+    for _ in range(2):   # a store opened afresh, and again
+        with PersistentStore(path, write=True) as s:
+            s.append("m", [row("a", "Q1", formula='lambda x: x["b"]')])
+            assert {(c["item"], c["coords"]["t"]): c["v"] for c in s.read_cells("m", ["a", "b"])}[("a", "Q1")] == 5
+
+
+def test_a_loop_a_value_does_not_cut_is_still_refused_and_leaves_nothing(tmp_path):
+    from tracemodel.errors import DefinitionError
+    row = lambda it, t, **kw: {"line_item": it, "coords": {"t": t}, "source": {}, **kw}
+    with PersistentStore(tmp_path / "lp.store", write=True) as s:
+        s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1), row("a", "Q2", value=2)])
+        before = (s.commits("m"), s.read_cells("m", ["a", "b"]))
+        with pytest.raises(DefinitionError, match="circular formula"):
+            s.append("m", [row("a", "Q1", formula='lambda x: x["b"]')])       # b[Q1] is calculated from a[Q1]: a real loop
+        assert (s.commits("m"), s.read_cells("m", ["a", "b"])) == before
+
+
+def test_a_cell_formula_that_reads_an_item_the_model_does_not_have_is_still_refused_when_appended(tmp_path):
+    with PersistentStore(tmp_path / "rd.store", write=True) as s:
+        s.import_model("m", _override_model().to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
+        with pytest.raises(tm.UnknownItem):
+            s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda x: x["nope"]', "source": {}}])
+        assert s.commits("m") == [(1, "")]

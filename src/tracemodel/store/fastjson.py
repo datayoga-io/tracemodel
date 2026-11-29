@@ -1,9 +1,10 @@
 """JSON for the store's hot paths: orjson when it is installed (also built into Pyodide), else the standard library writing the same text.
 
-The text is the same either way (compact, UTF-8 as it is, no spaces), because a cell's key is its labels written as JSON and is stored: a
-store written with one must read with the other. `dumps` gives text (what SQLite's JSON functions take), not bytes. orjson writes a NaN or
-an infinity as null where the standard library writes NaN, and refuses an integer over 64 bits (then the standard library writes it); a
-value read from a JSON file has neither a NaN nor an infinity.
+Both write compact JSON (UTF-8 as it is, no spaces), and what they read back is equal. Text of a float is not always the same (they
+may print a very small or large one differently), so nothing compares stored value text: only labels, which are always strings, are
+looked up by their text. `dumps` gives text (what SQLite's JSON functions take), not bytes. orjson writes a NaN or an infinity as null
+where the standard library writes NaN, and refuses an integer over 64 bits (then the standard library writes it); the store refuses a
+NaN or an infinity before it gets here.
 """
 
 from __future__ import annotations
