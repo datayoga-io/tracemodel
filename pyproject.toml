@@ -36,6 +36,10 @@ Changelog = "https://github.com/datayoga-io/tracemodel/blob/main/CHANGELOG.md"
 [project.optional-dependencies]
 excel = ["openpyxl>=3.1"]  # model.to_excel
 pandas = ["pandas>=2"]  # Table.to_pandas
+mcp = ["mcp>=2,<3"]  # tracemodel-mcp, the MCP server
+
+[project.scripts]
+tracemodel-mcp = "tracemodel.mcp.server:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]
@@ -46,6 +50,7 @@ packages = ["src/tracemodel"]  # installed as pytracemodel, imported as tracemod
 
 [dependency-groups]
 dev = [
+    "mcp>=2,<3",
     "ipython>=9.17.1",
     "jupyterlab>=4.6.4",
     "openpyxl>=3.1",
