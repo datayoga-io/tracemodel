@@ -11,7 +11,7 @@ a source you can open, and rules that check it. It also gives AI agents a fixed 
 writes values, and the model keeps them consistent and checks them.
 
 ```bash
-pip install pytracemodel     # Python 3.12 or later; add "[excel]" for model.to_excel
+pip install pytracemodel     # Python 3.12 or later; add "[excel]" for model.to_excel, "[fast]" for faster loads into a store
 ```
 
 **In 30 seconds.** You declare the axes of the model (dimensions), what you measure (items), and enter the numbers
@@ -63,6 +63,10 @@ shows which numbers broke a rule ([Data quality](https://datayoga-io.github.io/t
 | Version control and review | no | no | commits, branches, accept or reject per value |
 | AI agent writes values | free-form | free-form | validated against a fixed definition |
 | Output to Excel | — | yes | yes: `to_excel()` |
+
+**Keeping models.** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A page of a large model is a
+seek, a write recalculates only the cells it reaches, and a log lets you rebuild the file. See
+[Saving and loading](https://datayoga-io.github.io/tracemodel/guide/saving/).
 
 ## Documentation
 
