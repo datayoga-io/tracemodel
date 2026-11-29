@@ -1254,3 +1254,63 @@ def test_an_imported_row_that_carries_a_value_and_a_formula_is_stored_as_its_for
         s.append("appended", [both])
         assert s.cells("imported")[0].get("formula") == s.cells("appended")[0].get("formula") and "value" not in s.cells("imported")[0]
         assert s.read_cells("imported", ["a"]) == s.read_cells("appended", ["a"])
+
+
+def test_what_a_cell_read_after_a_reimport_comes_from_the_new_definition_in_every_reader(tmp_path):
+    def model(reads):
+        m = tm.Model()
+        m.add_dimension("t", ["Q1"])
+        for it in ("a", "c"):
+            m.add_item(it, ("t",))
+        m.add_item("b", ("t",), formula=f'lambda x: x["{reads}"] + 1')
+        return m.to_dict()
+
+    rows = [{"line_item": it, "coords": {"t": "Q1"}, "value": v, "source": {}} for it, v in (("a", 1), ("c", 10))]
+    path = tmp_path / "ri.store"
+    with PersistentStore(path, write=True) as s, PersistentStore(path) as other:
+        s.import_model("m", model("a"), rows)
+        for st in (s, other):
+            assert [(r["item"], r["v"]) for r in st.read_cell("m", "b", {"t": "Q1"})["reads"]] == [("a", 1)]
+        s.import_model("m", model("c"), rows)
+        for st in (s, other):   # a reader that cached the old model must not answer from it
+            one = st.read_cell("m", "b", {"t": "Q1"})
+            assert [(r["item"], r["v"]) for r in one["reads"]] == [("c", 10)] and one["v"] == 11
+        assert s._reader_models["m"][1] is not s._definition("m").model   # a model of its own, not the writer's
+
+
+def test_a_group_is_applied_when_the_file_has_moved_past_where_it_began(tmp_path):
+    from tracemodel.store.persistent import _Log
+    log = _Log(tmp_path / "unused.log")
+    assert log.applied(10) is False                      # no group in progress
+    log._start = 10
+    assert log.applied(10) is False and log.applied(9) is False and log.applied(11) is True
+
+
+def test_a_protocol_a_layout_must_fill_in_cannot_be_skipped():
+    from tracemodel.store import calc
+    for proto in (calc.Dirty, calc.Marks, calc.StateReader):
+        class Skips(proto):   # a layout that implements none of it
+            pass
+        with pytest.raises(TypeError, match="abstract"):
+            Skips()
+
+
+def test_the_memos_are_capped_where_they_are_filled(tmp_path, monkeypatch):
+    from tracemodel.store import sqlite_coords
+    monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 5)
+    m = tm.Model()
+    m.add_dimension("t", [f"p{i}" for i in range(40)])
+    m.add_item("a", ("t",))
+    rows = [{"line_item": "a", "coords": {"t": f"p{i}"}, "value": i, "source": {}} for i in range(40)]
+    with PersistentStore(tmp_path / "cap.store", write=True) as s, PersistentStore(tmp_path / "cap.store") as reader:
+        s.import_model("m", m.to_dict(), rows)
+        sh = reader._layout._shape(sqlite3.connect(tmp_path / "cap.store"), s._definition("m").version)
+        reader.read_cells("m", ["a"], where={"t": [f"p{i}" for i in range(20)]})
+        assert len(sh.names) == 20
+        reader.read_cells("m", ["a"], where={"t": [f"p{i}" for i in range(20, 40)]})
+        assert len(sh.names) == 20                               # past the cap, the memo started again: not 40
+        shape = sqlite_coords.Shape(1, ["d"], ["i"], {"i": ["d"]}, {"d": 1})
+        shape.ids = {(0, str(i)): i for i in range(10)}
+        shape.new_ids = {(0, "x"): 99}
+        shape.commit()
+        assert shape.ids == {(0, "x"): 99}
