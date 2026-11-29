@@ -31,6 +31,13 @@ What the engine promises a layout
 What a layout promises the engine
     * Nothing is held whole: it takes and gives cells in chunks, so memory is a chunk.
     * A cell written twice in one write: the last row counts; a cell written in a later commit keeps its earlier values as history.
+
+The order of a write, as the engine drives a layout: `begin()`; `state()` and, for a write that recalculates, `begin_write()` on it;
+`put(..., track=True)` for each chunk; `dirty()` (once per `begin_write()`), then `apply()` for each chunk the calculation returns;
+then the engine commits its own transaction and calls `release()`. Importing a model is `create_model`, `put(..., track=False)`,
+`calc.load` (which uses `begin_load`, the `early` calls and `apply`), `finish_model`. `release()` is called after the engine's COMMIT
+and must not raise: there is nothing left to roll back by then, so a layout that can fail there must make the failure harmless
+(mark itself for `recover()`) rather than raise.
 """
 
 from __future__ import annotations
@@ -64,7 +71,8 @@ class LayoutState(ABC):
     def put(self, entries: Iterable[Entry], track: bool) -> int:
         """Store entered values: each goes into the history and becomes the cell's current value unless a later commit's is already
         there. With `track` the cells are noted as changed (and those that hold a formula of their own, before or now, as such), for
-        the recalculation that follows. Returns how many of the cells are new (had no value): meaningful only with `track`."""
+        the recalculation that follows. Returns how many of the cells are new (had no value): meaningful only with `track`. A call
+        holds each cell once (the engine sends one row per cell in a chunk); a cell that appears twice counts once."""
 
     @abstractmethod
     def apply(self, w: CellWrites | RunWrites) -> None:
@@ -120,8 +128,9 @@ class Layout(ABC):
         """The write transaction was rolled back: forget anything the layout kept in memory for it."""
 
     def recover(self, tx: Any, committed: Mapping[str, int]) -> None:
-        """A store is opened for writing. `committed` maps each model to the commit its stored state is current as of. A layout that
-        keeps data outside the store file drops what is past it."""
+        """A store is opened for writing (every time, with or without a log). `committed` maps each model name to the commit its
+        stored state is current as of. A layout that keeps data outside the store file drops what is past it, and anything of a model
+        the store does not know (an import that never committed)."""
 
     # -- a model's life --
     @abstractmethod
@@ -152,7 +161,8 @@ class Layout(ABC):
         """The cells of `items`, entered and calculated, each as `{item, coords, v}` (plus `nil`, `err`), item by item (in the order of
         the sorted item names), and within an item in the layout's own stable order. `where` keeps the cells whose coordinates have
         one of the labels given for each dimension named (a cell with no such dimension is left out). `after` is the key of the last
-        cell of the page before (the layout's order continues from it), `limit` the page size."""
+        cell of the page before (the layout's order continues from it), `limit` the page size. A key that names no coordinates the layout
+        holds is not a cursor: raise `ValueError`, before anything is filtered."""
 
     @abstractmethod
     def history(self, tx: Any, version: int, key: Key) -> list[tuple[int, str | None, str | None]]:

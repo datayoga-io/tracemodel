@@ -34,8 +34,10 @@ def a_row(rng):
         return {"line_item": "a", "coords": {"t": t, "s": s}, "value": rng.randint(0, 99), "source": {"n": rng.randint(0, 3)}}
     if kind < 0.65:
         return {"line_item": "a", "coords": {"t": t, "s": s}, "value": None, "source": {}}
-    if kind < 0.72:
+    if kind < 0.68:
         return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": f"lambda x: {rng.randint(0, 9)} + 1", "source": {}}
+    if kind < 0.76:   # a cell formula that reads another cell, so its edges are written, replaced by the next formula or a value
+        return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": 'lambda x: x["d"] + 1', "source": {}}
     if kind < 0.9:
         return {"line_item": "d", "coords": {"t": t}, "value": rng.randint(0, 99), "source": {}}
     return {"line_item": "fee", "coords": {}, "value": rng.randint(0, 9), "source": {}}

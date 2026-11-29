@@ -152,3 +152,71 @@ def test_a_rebuilt_file_reads_the_same(tmp_path):
         before = (s.read_cells("m", ["qty", "rate", "fee"]), s.cells("m"), s.commits("m"))
     with PersistentStore.rebuild(path) as s:
         assert (s.read_cells("m", ["qty", "rate", "fee"]), s.cells("m"), s.commits("m")) == before
+
+
+# == found by review ==
+def test_a_rolled_back_import_leaves_no_shape_for_the_version_another_store_then_uses(tmp_path, monkeypatch):
+    def one(dims):
+        m = tm.Model()
+        for d, labels in dims.items():
+            m.add_dimension(d, labels)
+        m.add_item("a", tuple(dims))
+        return m.to_dict()
+
+    row = lambda coords, v: {"line_item": "a", "coords": coords, "value": v, "source": {}}
+    path = tmp_path / "rb.store"
+    with PersistentStore(path, write=True) as first, PersistentStore(path, write=True) as second:
+        with monkeypatch.context() as mp:
+            mp.setattr(calc, "load", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("stopped after create_model")))
+            with pytest.raises(RuntimeError, match="stopped"):
+                first.import_model("m", one({"t": ["Q1", "Q2"]}), [row({"t": "Q1"}, 1)])
+        second.import_model("m", one({"u": ["x", "y", "z"], "t": ["Q1"]}), [row({"u": "y", "t": "Q1"}, 5)])   # the version the first took
+        first.append("m", [row({"u": "z", "t": "Q1"}, 6)])
+        assert sorted(c["v"] for c in first.read_cells("m", ["a"])) == [5, 6]
+
+
+def test_a_model_imported_again_leaves_nothing_of_the_old_one_in_any_table(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2"])
+    m.add_item("a", ("t",))
+    m.add_item("b", ("t",), formula='lambda x: x["a"] * 2')
+    m.add_check("b_small", lambda x: x["b"] < 10, coords={"t": "Q1"}, description="small")
+    rows = [fact("a", "Q1", value=3) | {"coords": {"t": "Q1"}}, {"line_item": "a", "coords": {"t": "Q1"}, "value": 9, "commit": 2, "source": {}}]
+    store.import_model("m", m.to_dict(), rows, commits=["one", "two"])
+    old = version_of(store, "m")
+    from tracemodel.store.sqlite_layout import TABLES
+    assert all(sql(store, f"SELECT count(*) FROM {t} WHERE mv = ?", old)[0][0] for t in ("cell", "version", "calc", "edge", "check_edge", "check_run", "label", "lmodel"))
+    store.import_model("m", m.to_dict(), [])
+    assert [sql(store, f"SELECT count(*) FROM {t} WHERE mv = ?", old)[0][0] for t in sorted(TABLES)] == [0] * len(TABLES)
+
+
+def test_a_store_in_a_folder_with_url_characters_in_its_name_reads(tmp_path):
+    folder = tmp_path / "a#b?c%d e"
+    folder.mkdir()
+    with PersistentStore(folder / "s.store", write=True) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("fee", value=3)])
+    with PersistentStore(folder / "s.store") as s:
+        assert [c["v"] for c in s.read_cells("m", ["fee"])] == [3]
+
+
+def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order(tmp_path):
+    """A write works out the cells it reaches in chunks held as sets, so the ids it gives the new ones must not follow hash order."""
+    import subprocess
+    import sys
+    code = (
+        "import sys, json, tracemodel as tm\n"
+        "from tracemodel.store.persistent import PersistentStore\n"
+        "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(12)]); m.add_dimension('s', ['x', 'y', 'z', 'w'])\n"
+        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + 1')\n"
+        "rows = [{'line_item': 'a', 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}} for i in (3, 1, 2, 7, 5) for s in ('z', 'x', 'w')]\n"
+        "with PersistentStore(sys.argv[1], write=True) as st:\n"
+        "    st.import_model('m', m.to_dict(), [])\n"
+        "    st.append('m', rows)\n"
+        "    print(json.dumps([list(c['coords'].values()) for c in st.read_cells('m', ['b'])]))\n"
+    )
+    outs = []
+    for seed in ("1", "2", "3"):
+        r = subprocess.run([sys.executable, "-c", code, str(tmp_path / f"h{seed}.store")], capture_output=True, text=True,
+                           env={"PYTHONHASHSEED": seed, "PATH": ""}, check=True)
+        outs.append(r.stdout)
+    assert outs[0] == outs[1] == outs[2] and outs[0].strip()

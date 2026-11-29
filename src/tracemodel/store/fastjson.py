@@ -8,7 +8,9 @@ value read from a JSON file has neither a NaN nor an infinity.
 
 from __future__ import annotations
 
+import itertools
 import json
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 try:
@@ -38,3 +40,15 @@ else:
             return orjson.loads(text)
         except orjson.JSONDecodeError:
             return json.loads(text)
+
+
+def dumps_or_none(v: Any) -> str | None:
+    """A value as stored: JSON text, or None (SQL NULL) for nil."""
+    return None if v is None else dumps(v)
+
+
+def batches(rows: Iterable[Any], n: int) -> Iterator[list[Any]]:
+    """The rows, `n` at a time."""
+    it = iter(rows)
+    while batch := list(itertools.islice(it, n)):
+        yield batch

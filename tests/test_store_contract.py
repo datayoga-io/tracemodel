@@ -185,3 +185,52 @@ def test_a_cursor_stays_valid_after_a_write(store):
     assert [c["coords"]["t"] for c in rest] == ["Q2", "Q3"]
     with pytest.raises(ValueError, match="cursor"):
         store.read_cells("m", ["sales"], after="not a cursor")
+
+
+# == found by review: what must hold on every layout ==
+def test_an_empty_label_is_a_label(store):
+    m = tm.Model()
+    m.add_dimension("t", ["", "Q1"])
+    m.add_item("a", ("t",))
+    row = lambda t, v: {"line_item": "a", "coords": {"t": t}, "value": v, "source": {}}
+    store.import_model("e", m.to_dict(), [row("", 1)])
+    store.append("e", [row("Q1", 2)])
+    assert {c["coords"]["t"]: c["v"] for c in store.read_cells("e", ["a"])} == {"": 1, "Q1": 2}
+    assert {r["coords"]["t"]: r["value"] for r in store.cells("e")} == {"": 1, "Q1": 2}
+    assert store.read_cell("e", "a", {"t": ""})["v"] == 1
+
+
+def test_a_write_that_fails_part_way_leaves_nothing_and_the_next_one_works(store, monkeypatch):
+    from tracemodel.store import calc
+
+    def look():
+        return store.read_cells("m", ["sales", "cost", "margin"]), store.commits("m"), store.models()[0]["cells"]
+
+    before = look()
+
+    def boom(*a, **k):
+        raise RuntimeError("stopped after the cells went in")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(calc, "recalculate", boom)
+        with pytest.raises(RuntimeError, match="stopped"):
+            store.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 1000}])
+    assert look() == before
+    store.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 500}])
+    assert {(c["item"], c["coords"]["t"]): c["v"] for c in store.read_cells("m", ["sales", "margin"])}[("margin", "Q1")] == 440
+
+
+def test_an_older_commit_listed_after_a_newer_one_does_not_replace_it(store):
+    rows = [{"line_item": "sales", "coords": {"t": "Q1"}, "value": 2, "commit": 2}, {"line_item": "sales", "coords": {"t": "Q1"}, "value": 1, "commit": 1}]
+    store.import_model("o", build().to_dict(), rows, commits=["first", "second"])
+    assert [r["value"] for r in store.cells("o")] == [2]
+    assert [r["value"] for r in store.cells("o", 1)] == [1]
+    assert [h["value"] for h in store.read_cell("o", "sales", {"t": "Q1"})["history"]] == [1, 2]
+
+
+def test_a_cursor_that_names_no_cell_is_refused_even_when_the_filter_keeps_nothing(store):
+    bad = json.dumps(["sales", json.dumps(["Q9"])])
+    with pytest.raises(ValueError, match="not a cursor"):
+        store.read_cells("m", ["sales"], after=bad)
+    with pytest.raises(ValueError, match="not a cursor"):
+        store.read_cells("m", ["sales"], after=bad, where={"t": ["never used"]})

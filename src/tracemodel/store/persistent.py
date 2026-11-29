@@ -32,7 +32,6 @@ file is the only record. The setting is made when the store is created; it can b
 
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import sqlite3
@@ -56,7 +55,6 @@ FORMAT = "tracemodel/2"                  # the definition's format
 FILE_FORMAT = "tracemodel-store/1"      # the file's schema
 LOG_FORMAT = "tracemodel-store-log/1"
 MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is refused: an untracked cell would leave its readers wrong
-CHUNK = calc.CHUNK
 LOG_CHUNK = 1000             # rows to a log line
 BATCH = 5000                 # rows to an insert
 BUSY_MS = 30_000             # how long a writer waits for another before it gives up
@@ -73,7 +71,6 @@ TABLES = {"meta", "model", "dimension", "item", "check_def", "commit_info"}
 PER_MODEL = ("dimension", "item", "check_def", "commit_info")
 
 Key = calc.Key
-ckey = calc.ckey
 
 _LOCKS: dict[str, threading.RLock] = {}
 
@@ -97,9 +94,8 @@ def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _json(v: Any) -> str | None:
-    """A value as stored: JSON text, or None (SQL NULL) for nil."""
-    return None if v is None else fastjson.dumps(v)
+_json = fastjson.dumps_or_none
+_batches = fastjson.batches
 
 
 # == the log ==================================================================================================
@@ -311,12 +307,12 @@ class PersistentStore(Store):
                 if keep:
                     self._set_meta(c, "log_offset", str(_Log(self.log_path).create()))
             self._set_meta(c, "keep_log", "1" if keep else "0")
+            self._layout.recover(c, {n: cc or 0 for n, cc in c.execute("SELECT name, calc_commit FROM model")})
+            self._layout.begin()
             if keep:
                 if not self.log_path.is_file():
                     raise LogProblem(f"{self.log_path.name} is missing: the store was made with a log")
                 self._log = _Log(self.log_path)
-                self._layout.recover(c, {n: cc or 0 for n, cc in c.execute("SELECT name, calc_commit FROM model")})
-                self._layout.begin()
                 self._sync_log()
             c.execute("COMMIT")
             self._layout.release()
@@ -339,7 +335,7 @@ class PersistentStore(Store):
     def _read(self) -> Iterator[sqlite3.Connection]:
         """A read-only connection for one read: it sees what is committed, never waits for the writer, and every statement of the
         read sees the same commit (one read transaction, so a write in between cannot show half of itself)."""
-        con = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=BUSY_MS / 1000, isolation_level=None)
+        con = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=BUSY_MS / 1000, isolation_level=None)
         try:
             con.execute("PRAGMA query_only = ON")
             con.execute("BEGIN")
@@ -477,13 +473,7 @@ class PersistentStore(Store):
 
     def _definition_in_txn(self, name: str) -> calc.Definition:
         """The same, as the open write transaction sees it (a model imported earlier in it is there)."""
-        row = self.con.execute("SELECT def_version FROM model WHERE name = ?", [name]).fetchone()
-        if row is None:
-            raise UnknownModel(name)
-        got = self._defs.get(name)
-        if got is None or got.version != row[0]:
-            got = self._defs[name] = self._make_definition(self._definition_data(self.con, name), row[0])
-        return got
+        return self._definition(name, self.con)
 
     # == writing ==
     def _need_write(self) -> sqlite3.Connection:
@@ -528,9 +518,9 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
-                self._layout.release()
                 if self._log is not None:
                     self._log.release()
+                self._layout.release()
             except BaseException:
                 self._abort(name)
                 raise
@@ -621,9 +611,9 @@ class PersistentStore(Store):
                     self._log.write({"tx": tx, "op": "end", "cells": n})
                     self._set_meta(c, "log_offset", str(self._log.commit()))
                 c.execute("COMMIT")
-                self._layout.release()
                 if self._log is not None:
                     self._log.release()
+                self._layout.release()
             except BaseException:
                 self._abort(name)
                 raise
@@ -691,7 +681,6 @@ class PersistentStore(Store):
             model.seed(replace=True)   # what set_value recorded was only for checking
         return out
 
-    # == calculating, as a batch and as a change ==
     # == reading ==
     def models(self) -> list[dict[str, Any]]:
         """The models in the file: name, title and how big each is."""
@@ -792,7 +781,7 @@ class PersistentStore(Store):
     @staticmethod
     def cursor(cell: Mapping[str, Any]) -> str:
         """The `after` that continues a page from this cell (one `read_cells` returned). Opaque: pass it back, do not build one."""
-        return fastjson.dumps([cell["item"], ckey(cell["coords"].values())])
+        return fastjson.dumps([cell["item"], calc.ckey(cell["coords"].values())])
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with what is behind it: its history (every value entered, oldest first, with its source and commit),
@@ -840,13 +829,6 @@ class PersistentStore(Store):
         with self._read() as cur:
             rows = self._layout.check_failures(cur, self._current(cur, name))
         return [{"check_id": c, "at": dict(fastjson.loads(rk)), "why": why, "cells": fastjson.loads(cells)} for c, rk, why, cells in rows]
-
-
-
-def _batches(rows: Iterable[Any], n: int) -> Iterator[list[Any]]:
-    it = iter(rows)
-    while batch := list(itertools.islice(it, n)):
-        yield batch
 
 
 __all__ = ["LogProblem", "PersistentStore"]
