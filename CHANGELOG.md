@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **MCP over a store:** `tracemodel-mcp --store FILE --model NAME` serves a model of a persistent store with the same tools, reading through the store's queries and changing it with `Store.apply`, so a large model is never loaded.
 - **Change a stored model:** `Store.apply(name, ops, message)` makes any change a `Model` can (values, labels, dimensions, items, formulas, checks; the `Op`s a model records) to a model in a store, as one commit that is all or nothing, with the library's own errors (`keep_passing=True` also refuses a call that makes a passing check fail). Values are recalculated only where they reach; a change of the definition carries the entered values and their history over and calculates the model again. A new layout implements `LayoutState.clear`, `entered_commit` and `cleared`.
 
 ## 0.4.0 — 2026-11-29

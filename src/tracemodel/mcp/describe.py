@@ -24,13 +24,13 @@ SCOPES = "ops, dimensions, items, checks, dimension:NAME, item:NAME, check:ID, v
 _VALUE = re.compile(r"^value:([^\[\]]+)\[(.*)\]$")
 
 
-def describe(model: Model, scope: str | None = None, depth: int = 1, offset: int = 0) -> str:
+def describe(model: Model, scope: str | None = None, depth: int = 1, offset: int = 0, values: int | None = None) -> str:
     if not isinstance(depth, int) or not 0 <= depth <= 2:
         raise DefinitionError(f"describe: depth is 0, 1 or 2, got {depth!r}")
     if not isinstance(offset, int) or offset < 0:
         raise DefinitionError(f"describe: offset is 0 or more, got {offset!r}")
     if scope is None:
-        return _outline(model, depth)
+        return _outline(model, depth, values)
     if scope == "ops":
         return op_shapes()
     if scope in ("dimensions", "items", "checks"):
@@ -39,9 +39,9 @@ def describe(model: Model, scope: str | None = None, depth: int = 1, offset: int
 
 
 # -- the outline -------------------------------------------------------------------------------
-def _outline(model: Model, depth: int) -> str:
+def _outline(model: Model, depth: int, values: int | None = None) -> str:
     head = (f"model: {len(model.dimensions)} dimensions, {len(model.items)} items, {len(model.checks)} checks, "
-            f"{len(model._entries)} values")
+            f"{len(model._entries) if values is None else values} values")
     if depth == 0:
         return "\n".join([
             head,
