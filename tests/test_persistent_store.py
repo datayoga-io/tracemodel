@@ -1078,3 +1078,117 @@ def test_a_formula_in_a_log_is_run_only_through_the_guarded_compiler(tmp_path):
     with pytest.raises(DefinitionError, match="isn't a function a formula may call"):
         PersistentStore.rebuild(path).close()
     assert not marker.exists()
+
+
+# == found by the second review ==
+def test_an_interrupt_after_the_commit_leaves_the_commit_and_a_store_that_opens(tmp_path, monkeypatch):
+    from tracemodel.store.persistent import _Log
+    path = tmp_path / "i.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        def interrupted(self):   # after the file's COMMIT, before the log learns of it
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as mp:
+            mp.setattr(_Log, "release", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                s.append("m", [row("sales", "Q1", 7)], "committed, then interrupted")
+        assert s.commits("m")[-1] == (2, "committed, then interrupted")
+        s.append("m", [row("sales", "Q2", 8)], "the next one")
+    with PersistentStore(path, write=True) as s:   # opens: the log still holds what the file applied
+        assert [m for _i, m in s.commits("m")][-2:] == ["committed, then interrupted", "the next one"]
+        assert {c["coords"]["t"]: c["v"] for c in s.read_cells("m", ["sales"])} == {"Q1": 7, "Q2": 8, "Q3": 90}
+    with PersistentStore.rebuild(path) as s:
+        assert [m for _i, m in s.commits("m")][-2:] == ["committed, then interrupted", "the next one"]
+
+
+def test_an_interrupt_before_the_commit_still_leaves_nothing(tmp_path, monkeypatch):
+    from tracemodel.store import calc
+    path = tmp_path / "j.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        before = (s.commits("m"), s.read_cells("m", ["sales"]), path.with_name(path.name + ".log").stat().st_size)
+        with monkeypatch.context() as mp:
+            mp.setattr(calc, "recalculate", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt))
+            with pytest.raises(KeyboardInterrupt):
+                s.append("m", [row("sales", "Q1", 7)])
+        assert (s.commits("m"), s.read_cells("m", ["sales"]), path.with_name(path.name + ".log").stat().st_size) == before
+        s.append("m", [row("sales", "Q1", 9)])
+        assert s.commits("m")[-1][0] == 2
+
+
+def test_reading_one_cell_does_not_wait_for_a_write_in_progress(tmp_path, monkeypatch):
+    from tracemodel.store import calc
+    with PersistentStore(tmp_path / "w.store", write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+        started, release, done = threading.Event(), threading.Event(), []
+        real = calc.recalculate
+
+        def slow(reader, commit):
+            started.set()
+            release.wait(10)
+            return real(reader, commit)
+
+        monkeypatch.setattr(calc, "recalculate", slow)
+        writer = threading.Thread(target=lambda: s.append("m", [row("sales", "Q1", 7)]))
+        writer.start()
+        try:
+            assert started.wait(5)
+            reader = threading.Thread(target=lambda: done.append(s.read_cell("m", "margin", {"t": "Q1"})["kind"]))   # a calculated cell needs the model
+            reader.start()
+            reader.join(3)
+            assert done == ["calc"], "read_cell waited for the write"
+        finally:
+            release.set()
+            writer.join(10)
+
+
+def test_a_rebuild_that_fails_after_the_file_rolled_itself_back_reports_the_real_error_and_cleans_up(tmp_path, monkeypatch):
+    path = tmp_path / "r.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+    real = PersistentStore._replay
+
+    def failing(self, start, end):
+        real(self, start, end)
+        self.con.execute("ROLLBACK")   # as SQLite does by itself for some errors
+        raise RuntimeError("the real error")
+
+    monkeypatch.setattr(PersistentStore, "_replay", failing)
+    with pytest.raises(RuntimeError, match="the real error"):
+        PersistentStore.rebuild(path)
+    assert not [f.name for f in tmp_path.iterdir() if ".rebuilding" in f.name]
+    monkeypatch.undo()
+    with PersistentStore(path) as s:
+        assert s.commits("m")
+
+
+@pytest.mark.parametrize("keep_log", [True, False])
+def test_recover_runs_on_every_writable_open_and_never_on_a_read(tmp_path, keep_log):
+    from tracemodel.store.sqlite_layout import SqliteLayout
+
+    class Spy(SqliteLayout):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        def recover(self, tx, committed):
+            self.calls.append(("recover", dict(committed)))
+
+        def begin(self):
+            self.calls.append(("begin",))
+            super().begin()
+
+    path = tmp_path / "s.store"
+    first = Spy()
+    with PersistentStore(path, write=True, keep_log=keep_log, layout=first) as s:
+        s.import_model("m", *parts(build(), tmp_path))
+    assert first.calls[0] == ("recover", {})
+    second = Spy()
+    with PersistentStore(path, write=True, layout=second):
+        pass
+    assert second.calls[0] == ("recover", {"m": 1})
+    third = Spy()
+    with PersistentStore(path, layout=third) as s:
+        s.read_cells("m", ["sales"])
+    assert third.calls == []

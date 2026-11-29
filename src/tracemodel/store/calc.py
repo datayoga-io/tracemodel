@@ -45,18 +45,23 @@ class Definition:
 class Dirty(Protocol):
     """The cells a write reaches, and which of them have been calculated yet. Asked in chunks: nothing here is the whole set."""
 
+    @abstractmethod
     def next(self, n: int) -> set[Key]:
         """Up to `n` cells not yet settled, in the backend's own stable order."""
 
+    @abstractmethod
     def unsettled(self, key: Key) -> bool:
         """Is this cell reached by the write and not yet calculated?"""
 
+    @abstractmethod
     def settle(self, keys: Iterable[Key]) -> None:
         """These cells have been calculated."""
 
+    @abstractmethod
     def own(self, keys: Collection[Key]) -> set[Key]:
         """Of these cells, those that had a formula of their own or have one now (only their edges change)."""
 
+    @abstractmethod
     def runs(self, n: int) -> Iterator[list[Run]]:
         """The check runs that read a reached cell, `n` at a time."""
 
@@ -64,15 +69,19 @@ class Dirty(Protocol):
 class Marks(Protocol):
     """The cells a batch calculation has worked out early, as something's input, so that it does not work them out again."""
 
+    @abstractmethod
     def has(self, key: Key) -> bool:
         """Was this cell calculated early?"""
 
+    @abstractmethod
     def among(self, keys: Collection[Key]) -> set[Key]:
         """Of these cells (of one item), those calculated early."""
 
+    @abstractmethod
     def add(self, keys: Iterable[Key]) -> None:
         """These cells were calculated (early, as an input, or in their turn)."""
 
+    @abstractmethod
     def clear(self, item: str) -> None:
         """This item is done: its marks are no longer needed."""
 
@@ -107,14 +116,6 @@ class StateReader(Protocol):
     @abstractmethod
     def begin_load(self) -> Marks:
         """A batch calculation starts: a fresh set of marks, kept by the backend (not in memory)."""
-
-    @abstractmethod
-    def has_formulas(self, item: str) -> bool:
-        """Does any cell of this item hold a formula of its own?"""
-
-    @abstractmethod
-    def is_formula(self, key: Key) -> bool:
-        """Does this cell hold a formula of its own?"""
 
     @abstractmethod
     def formula_cells(self, item: str) -> Iterator[Key]:
@@ -189,7 +190,7 @@ def load(reader: StateReader, apply: Callable[[CellWrites | RunWrites], None], c
         yield from reader.formula_cells(item)
 
     for item in item_order(model):
-        if model.items[item].formula is None and not reader.has_formulas(item):
+        if model.items[item].formula is None and next(reader.formula_cells(item), None) is None:
             done.add(item)
             continue
         todo = iter(cells_of(item))
@@ -203,7 +204,7 @@ def load(reader: StateReader, apply: Callable[[CellWrites | RunWrites], None], c
                 continue
             cell_results, _, reads, _ = compute(reader, d, set(chunk), [], lambda k: not settled(k))
             cell_results = {k: v for k, v in cell_results.items() if not settled(k)}   # an input calculated early is written once
-            refuse_loops(cell_results, reader.is_formula)
+            refuse_loops(cell_results, lambda k: isinstance(reader.entered([k]).get(k), dict))
             marks.add(cell_results)
             apply(cell_writes(reader, commit, cell_results, reads, fresh=True, formula_changed=()))
         done.add(item)

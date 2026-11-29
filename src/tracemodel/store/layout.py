@@ -132,9 +132,11 @@ class Layout(ABC):
                    limit: int | None) -> list[dict[str, Any]]:
         """The cells of `items`, entered and calculated, each as `{item, coords, v}` (plus `nil`, `err`), item by item (in the order of
         the sorted item names), and within an item in the layout's own stable order. `where` keeps the cells whose coordinates have
-        one of the labels given for each dimension named (a cell with no such dimension is left out). `after` is the key of the last
-        cell of the page before (the layout's order continues from it), `limit` the page size. A key that names no coordinates the layout
-        holds is not a cursor: raise `ValueError`, before anything is filtered."""
+        one of the labels given for each dimension named (a cell with no such dimension is left out). Each cell's `coords` list the item's
+        dimensions in the item's own order (the paging cursor is built from them). `after` is the key of the last cell of the page before
+        (the layout's order continues from it), `limit` the page size. `after` must name a cell the layout holds, entered or calculated,
+        of that item: anything else (no such item, the wrong number of labels, no cell there) is not a cursor, and raises `ValueError`
+        before anything is filtered."""
 
     @abstractmethod
     def history(self, tx: Any, version: int, key: Key) -> list[tuple[int, str | None, str | None]]:

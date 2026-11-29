@@ -220,3 +220,94 @@ def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order(tmp_p
                            env={"PYTHONHASHSEED": seed, "PATH": ""}, check=True)
         outs.append(r.stdout)
     assert outs[0] == outs[1] == outs[2] and outs[0].strip()
+
+
+# == found by the second review ==
+from tracemodel.store.calc import CellWrites
+from tracemodel.store.sqlite_layout import SqliteLayout
+
+
+@pytest.mark.parametrize("make", [SqliteLayout, DictLayout])
+def test_a_calculated_nil_reads_as_nil_through_the_layout(tmp_path, make):
+    with PersistentStore(tmp_path / "n.store", write=True, layout=make()) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("rate", "Q1", value=1)])
+        d = s._definition("m")
+        key = ("rate", ("Q2",))
+        s.con.execute("BEGIN IMMEDIATE")
+        s._layout.begin()
+        s._layout.state(s.con, d).apply(CellWrites([{"key": key, "state": "nil", "value": None, "err": None, "commit_id": 1}], [], set()))
+        s.con.execute("COMMIT")
+        s._layout.release()
+        with s._read() as cur:
+            assert s._layout.current(cur, d.version, key) == {"v": None, "nil": True}
+            assert s._layout.calc_state(cur, d.version, key)[0] == "nil"
+
+
+@pytest.mark.parametrize("make", [SqliteLayout, DictLayout])
+def test_marks_remember_what_was_worked_out_early_one_item_at_a_time(tmp_path, make):
+    with PersistentStore(tmp_path / "k.store", write=True, layout=make()) as s:
+        s.import_model("m", facts_model().to_dict(), [fact("qty", t, "acme") for t in ("Q1", "Q2")])
+        d = s._definition("m")
+        s.con.execute("BEGIN IMMEDIATE")
+        s._layout.begin()
+        marks = s._layout.state(s.con, d).begin_load()
+        q1, q2, p1 = ("qty", ("Q1", "acme")), ("qty", ("Q2", "acme")), ("price", ("Q1", "acme"))
+        assert not marks.has(q1) and marks.among([q1, q2]) == set()
+        marks.add([q1, p1])
+        assert marks.has(q1) and not marks.has(q2) and marks.has(p1)
+        assert marks.among([q1, q2]) == {q1}
+        marks.clear("qty")
+        assert not marks.has(q1) and marks.has(p1)
+        s.con.execute("ROLLBACK")
+        s._layout.abort()
+
+
+def test_label_ids_and_names_stay_right_when_the_memos_are_tiny(tmp_path, monkeypatch):
+    from tracemodel.store import sqlite_coords
+    monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 2)
+    m = tm.Model()
+    m.add_dimension("t", [f"p{i}" for i in range(40)])
+    m.add_dimension("s", ["x", "y", "z"])
+    m.add_item("a", ("t", "s"))
+    m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
+    rows = [{"line_item": "a", "coords": {"t": f"p{i}", "s": "xyz"[i % 3]}, "value": i, "source": {}} for i in range(40)]
+    with PersistentStore(tmp_path / "t.store", write=True) as s:
+        s.import_model("m", m.to_dict(), rows[:20])
+        s.append("m", rows[20:])
+        got = {(c["item"], c["coords"]["t"], c["coords"]["s"]): c["v"] for c in s.read_cells("m", ["a", "b"])}
+    assert got == {**{("a", f"p{i}", "xyz"[i % 3]): i for i in range(40)}, **{("b", f"p{i}", "xyz"[i % 3]): i * 2 for i in range(40)}}
+
+
+def test_a_cell_formula_that_reads_a_missing_cell_creates_its_coordinates_in_the_same_order_in_every_process(tmp_path):
+    """The edges of a formula name cells that have no value yet, at coordinates nothing else has made; those must not follow hash order."""
+    import subprocess
+    import sys
+    code = (
+        "import sys, json, tracemodel as tm\n"
+        "from tracemodel.store.persistent import PersistentStore\n"
+        "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(10)]); m.add_dimension('s', ['x', 'y', 'z'])\n"
+        "m.add_item('a', ('t', 's')); m.add_item('c', ('t', 's'))\n"
+        "m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + x[\"c\"].lag(\"t\")')\n"
+        "row = lambda it, i, s: {'line_item': it, 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}}\n"
+        "with PersistentStore(sys.argv[1], write=True) as st:\n"
+        "    st.import_model('m', m.to_dict(), [])\n"
+        "    st.append('m', [row('a', i, s) for i in (6, 5, 7) for s in ('z', 'x', 'y')])\n"
+        "    st.append('m', [row('c', i, s) for i in (4, 5, 6) for s in ('x', 'y', 'z')])\n"
+        "    print(json.dumps([list(c['coords'].values()) for c in st.read_cells('m', ['c'])]))\n"
+    )
+    outs = set()
+    for seed in ("1", "2", "3", "4", "5"):
+        r = subprocess.run([sys.executable, "-c", code, str(tmp_path / f"e{seed}.store")], capture_output=True, text=True,
+                           env={"PYTHONHASHSEED": seed, "PATH": ""}, check=True)
+        outs.add(r.stdout)
+    assert len(outs) == 1 and next(iter(outs)).strip()
+
+
+def test_a_memo_that_is_only_a_cache_starts_again_past_its_cap(monkeypatch):
+    from tracemodel.store import sqlite_coords
+    monkeypatch.setattr(sqlite_coords, "MAX_MEMO", 5)
+    memo = {i: i for i in range(5)}
+    sqlite_coords._remember(memo, {"a": 1})
+    assert len(memo) == 6                                   # not past the cap yet: it grows
+    sqlite_coords._remember(memo, {"b": 2})
+    assert memo == {"b": 2}                                 # past it: it starts again

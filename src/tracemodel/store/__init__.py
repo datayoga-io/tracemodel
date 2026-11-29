@@ -98,7 +98,8 @@ class Store(ABC):
         """The cells of `items`, entered and calculated, as `{item, coords, v}` (plus `nil` or `err` when they apply).
         `where` keeps the cells whose dimension has one of the labels; `after` and `limit` page through them in a stable
         order. `after` is `cursor()` of the last cell of the previous page: an opaque token an engine makes and reads, valid
-        while the model is not rewritten (a later write does not invalidate it)."""
+        while the model is not rewritten (a later write does not invalidate it). Raises `UnknownModel`, `NotCalculated` (the
+        model's calculated values are behind its latest commit) and `ValueError` for an `after` that is not a cursor of this store."""
         raise NotImplementedError(f"{type(self).__name__} cannot read cells without loading the model: use repo()")
 
     @staticmethod
@@ -108,11 +109,11 @@ class Store(ABC):
 
     def read_cell(self, name: str, item: str, coords: dict[str, str]) -> dict[str, Any]:
         """One cell with its history, or its formula and the cells it read. Raises `UnknownModel`, `tm.UnknownItem` for an item the
-        model does not have, and `ValueError` for coordinates that are not the item's."""
+        model does not have, `NotCalculated`, and `ValueError` for coordinates that are not the item's."""
         raise NotImplementedError(f"{type(self).__name__} cannot read a cell without loading the model: use repo()")
 
     def check_failures(self, name: str) -> list[dict[str, Any]]:
-        """The failing runs of the model's checks, as `{check_id, at, why, cells}`."""
+        """The failing runs of the model's checks, as `{check_id, at, why, cells}`. Raises `UnknownModel` and `NotCalculated`."""
         raise NotImplementedError(f"{type(self).__name__} cannot list failures without loading the model: use repo()")
 
     @property

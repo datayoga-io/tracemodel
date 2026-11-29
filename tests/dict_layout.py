@@ -112,7 +112,7 @@ class DictLayout(Layout):
             return {"v": None if cell[0] is None else fastjson.loads(cell[0]), **({"nil": True} if cell[0] is None else {})}
         got = m.calc.get(key)
         if got and got[0] not in ("missing", "entered"):
-            return {"v": fastjson.loads(got[1]) if got[1] else None, **({"err": got[2]} if got[0] == "error" else {})}
+            return {"v": fastjson.loads(got[1]) if got[1] else None, **({"err": got[2]} if got[0] == "error" else {}), **({"nil": True} if got[0] == "nil" else {})}
         return {"v": None}
 
     def calc_state(self, tx: Any, version: int, key: Key) -> tuple[str, str | None, str | None] | None:
@@ -205,12 +205,6 @@ class _State(LayoutState):
 
     def begin_load(self) -> Marks:
         return _Marks()
-
-    def has_formulas(self, item: str) -> bool:
-        return any(k[0] == item and _is_formula(v[0]) for k, v in self.m.cell.items())
-
-    def is_formula(self, key: Key) -> bool:
-        return key in self.m.cell and _is_formula(self.m.cell[key][0])
 
     def formula_cells(self, item: str) -> Iterator[Key]:
         yield from sorted((k for k, v in self.m.cell.items() if k[0] == item and _is_formula(v[0])), key=self.m.order.__getitem__)

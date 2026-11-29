@@ -66,8 +66,6 @@ def _formula(alias: str = "") -> str:
     return f"coalesce(json_type({alias}value), '') = 'object'"
 
 
-_batches = fastjson.batches
-_json = fastjson.dumps_or_none
 
 
 class SqliteLayout(Layout):
@@ -173,7 +171,8 @@ class SqliteLayout(Layout):
         start_item, start_coord = None, 0
         if after is not None:
             c = sh.find(tx, after)
-            if c is None:
+            if c is None or tx.execute("SELECT 1 FROM cell WHERE mv = ? AND item = ? AND coord_id = ? UNION ALL SELECT 1 FROM calc WHERE mv = ? AND item = ? AND coord_id = ?",
+                                       [sh.version, sh.item_id[after[0]], c] * 2).fetchone() is None:   # a cursor names a cell of the model
                 raise ValueError(f"{after!r} is not a cursor from this store")
             start_item, start_coord = after[0], c
         if empty:
@@ -264,7 +263,7 @@ class SqliteLayout(Layout):
             return {"v": None if r[0] is None else fastjson.loads(r[0]), **({"nil": True} if r[0] is None else {})}
         got = tx.execute("SELECT state, value, err FROM calc WHERE mv = ? AND item = ? AND coord_id = ?", [sh.version, iid, c]).fetchone()
         if got and got[0] not in ("missing", "entered"):
-            return {"v": fastjson.loads(got[1]) if got[1] else None, **({"err": got[2]} if got[0] == "error" else {})}
+            return {"v": fastjson.loads(got[1]) if got[1] else None, **({"err": got[2]} if got[0] == "error" else {}), **({"nil": True} if got[0] == "nil" else {})}
         return {"v": None}
 
     def calc_state(self, tx: Any, version: int, key: Key) -> tuple[str, str | None, str | None] | None:
@@ -283,7 +282,7 @@ class SqliteLayout(Layout):
             rows = tx.execute("SELECT c.item, c.coord_id, c.value, v.source FROM cell c JOIN version v ON v.mv = c.mv AND v.item = c.item "
                               "AND v.coord_id = c.coord_id AND v.commit_id = c.commit_id WHERE c.mv = ? ORDER BY c.item, c.coord_id", [sh.version]).fetchall()
         out: list[tuple[Key, str | None, str | None]] = []
-        for part in _batches(rows, BATCH):
+        for part in fastjson.batches(rows, BATCH):
             keys = sh.keys_of(tx, [(i, c) for i, c, _v, _s in part], writer=False)
             out += [(k, v, s) for k, (_i, _c, v, s) in zip(keys, part, strict=True)]
         return out
@@ -315,7 +314,7 @@ class _State(LayoutState):
     # -- writing --
     def begin_write(self) -> None:
         c = self.tx
-        for t in ("_changed", "_own", "_dirty", "_runs"):
+        for t in ("_changed", "_own"):
             c.execute(f"DROP TABLE IF EXISTS temp.{t}")
         c.execute("CREATE TEMP TABLE _changed(item INT, coord INT, PRIMARY KEY (item, coord)) WITHOUT ROWID")
         c.execute("CREATE TEMP TABLE _own(item INT, coord INT, PRIMARY KEY (item, coord)) WITHOUT ROWID")
@@ -323,7 +322,7 @@ class _State(LayoutState):
     def put(self, entries: Iterable[Entry], track: bool) -> int:
         tx, sh, v = self.tx, self.sh, self.sh.version
         new = 0
-        for batch in _batches(entries, BATCH):
+        for batch in fastjson.batches(entries, BATCH):
             local: dict[tuple[int, ...], int] = {}
             rows: list[tuple[int, int, Entry]] = []
             for e in batch:
@@ -360,7 +359,7 @@ class _State(LayoutState):
             ids = {k: (i, c) for k, i, c in self._res(sorted({r["key"] for r in w.rows}), create=True)}   # sorted: ids do not depend on hash order
             tx.executemany("INSERT INTO calc VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(mv, item, coord_id) DO UPDATE SET state = excluded.state, "
                            "value = excluded.value, err = excluded.err, commit_id = excluded.commit_id",
-                           [(v, *ids[r["key"]], r["state"], _json(r["value"]), r["err"], r["commit_id"]) for r in w.rows])
+                           [(v, *ids[r["key"]], r["state"], fastjson.dumps_or_none(r["value"]), r["err"], r["commit_id"]) for r in w.rows])
             if w.drop_edges_to:
                 tx.executemany("DELETE FROM edge WHERE mv = ? AND dst_item = ? AND dst_coord = ?", [(v, i, c) for _k, i, c in self._res(w.drop_edges_to)])
             pairs = {k: (i, c) for k, i, c in self._res(sorted({k for e in w.edges for k in e}), create=True)}
@@ -421,15 +420,6 @@ class _State(LayoutState):
         self.tx.execute("DROP TABLE IF EXISTS temp._written")   # cells calculated early as something's input, of the item being worked on
         self.tx.execute("CREATE TEMP TABLE _written(item INT, coord INT, PRIMARY KEY (item, coord)) WITHOUT ROWID")
         return _Marks(self)
-
-    def has_formulas(self, item: str) -> bool:
-        iid = self.sh.item_id[item]
-        return self.tx.execute(f"SELECT 1 FROM cell WHERE mv = ? AND item = ? AND {_formula()} LIMIT 1", [self.sh.version, iid]).fetchone() is not None
-
-    def is_formula(self, key: Key) -> bool:
-        got = self._res([key])
-        return bool(got) and self.tx.execute(f"SELECT 1 FROM cell WHERE mv = ? AND item = ? AND coord_id = ? AND {_formula()}",
-                                             [self.sh.version, got[0][1], got[0][2]]).fetchone() is not None
 
     def formula_cells(self, item: str) -> Iterator[Key]:
         iid = self.sh.item_id[item]

@@ -33,6 +33,7 @@ file is the only record. The setting is made when the store is created; it can b
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -46,6 +47,7 @@ from typing import Any
 import tracemodel as tm
 
 from .. import dates
+from ..errors import InvalidValue
 from ..values import NIL
 from . import NotCalculated, Store, UnknownModel, calc, fastjson
 from .layout import Entry, Layout
@@ -57,6 +59,7 @@ LOG_FORMAT = "tracemodel-store-log/1"
 MAX_CALC_CELLS = 5_000_000   # a calculated item over more combinations than this is refused: an untracked cell would leave its readers wrong
 LOG_CHUNK = 1000             # rows to a log line
 BATCH = 5000                 # rows to an insert
+MAX_COMMIT = 100_000          # the highest commit number a value row may name (each number up to it is a commit)
 BUSY_MS = 30_000             # how long a writer waits for another before it gives up
 
 SCHEMA = (
@@ -92,10 +95,6 @@ def _lock_for(path: Path) -> threading.RLock:
 
 def _now() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-_json = fastjson.dumps_or_none
-_batches = fastjson.batches
 
 
 # == the log ==================================================================================================
@@ -144,6 +143,11 @@ class _Log:
     def release(self) -> None:
         """The file's commit succeeded: the group is the record now, and a later rollback must not cut it."""
         self._start = None
+
+    def applied(self, offset: int) -> bool:
+        """Has the file applied the group in progress, given the log offset it holds? (A group that was written but not committed
+        leaves the file's offset where the group began.)"""
+        return self._start is not None and offset > self._start
 
     def rollback(self) -> None:
         if self._f is not None:
@@ -251,6 +255,8 @@ class PersistentStore(Store):
         """The attributes a store has before it is opened, for `__init__` and for the store `rebuild` makes."""
         self._lock = _lock_for(self.path)
         self._defs: dict[str, calc.Definition] = {}
+        self._reader_models: dict[str, tuple[int, tm.Model]] = {}   # a model of its own for `read_cell`, so a read never waits for a write
+        self._read_lock = threading.Lock()
         self._index_dimensions = None if index_dimensions is None else set(index_dimensions)
         self._layout: Layout = layout if layout is not None else SqliteLayout()
         self._log: _Log | None = None
@@ -379,7 +385,7 @@ class PersistentStore(Store):
                 self._do_import(name, head["definition"], head["title"], head["commits"], rows, head["at"])
             else:
                 d = self._definition_in_txn(name)
-                self._do_append(name, d, ({self._key_of(d, r): r for r in batch} for batch in _batches(rows, BATCH)),
+                self._do_append(name, d, ({self._key_of(d, r): r for r in batch} for batch in fastjson.batches(rows, BATCH)),
                                 head["message"], head["at"])
             self._set_meta(self.con, "log_offset", str(done["end"]))
             self._set_meta(self.con, "log_tx", str(max(int(self._meta(self.con, "log_tx") or 0), head["tx"])))
@@ -433,11 +439,14 @@ class PersistentStore(Store):
             c.execute("COMMIT")
             fresh._layout.release()
         except BaseException:
-            c.execute("ROLLBACK")
-            fresh._layout.abort()
-            c.close()
-            for suffix in ("", "-wal", "-shm"):   # a failed rebuild leaves nothing behind
-                Path(str(tmp) + suffix).unlink(missing_ok=True)
+            try:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
+            finally:   # whatever went wrong, a failed rebuild leaves nothing behind and the first error is the one raised
+                fresh._layout.abort()
+                c.close()
+                for suffix in ("", "-wal", "-shm"):
+                    Path(str(tmp) + suffix).unlink(missing_ok=True)
             raise
         c.execute("PRAGMA synchronous = FULL")
         c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -479,6 +488,13 @@ class PersistentStore(Store):
     def _definition_in_txn(self, name: str) -> calc.Definition:
         """The same, as the open write transaction sees it (a model imported earlier in it is there)."""
         return self._definition(name, self.con)
+
+    def _reader_model(self, name: str, version: int, cur: Any) -> tm.Model:
+        """The model `read_cell` seeds to find what a cell reads: built once for a definition version, for readers only."""
+        got = self._reader_models.get(name)
+        if got is None or got[0] != version:
+            got = self._reader_models[name] = (version, tm.Model.from_dict(self._definition_data(cur, name)))
+        return got[1]
 
     # == writing ==
     def _need_write(self) -> sqlite3.Connection:
@@ -532,14 +548,24 @@ class PersistentStore(Store):
         return n
 
     def _abort(self, name: str) -> None:
+        """The write failed or was interrupted. Roll it back, unless the file had already committed it: an interrupt that lands after
+        the COMMIT must not cut from the log a group the file has applied (the store would then refuse every open)."""
+        committed = False
         try:
             if self.con.in_transaction:
                 self.con.execute("ROLLBACK")
+            elif self._log is not None:
+                # no transaction: either the COMMIT went through or the file rolled itself back; the file says which
+                committed = self._log.applied(int(self._meta(self.con, "log_offset") or 0))
         finally:
             self._defs.pop(name, None)
-            self._layout.abort()
-            if self._log is not None:
-                self._log.rollback()
+            if committed:
+                self._layout.release()
+                self._log.release()
+            else:
+                self._layout.abort()
+                if self._log is not None:
+                    self._log.rollback()
 
     def _logged(self, rows: Iterable[dict[str, Any]], seq: int) -> Iterator[dict[str, Any]]:
         """The rows, written to the log in chunks as they are read."""
@@ -574,10 +600,18 @@ class PersistentStore(Store):
         state = self._layout.state(c, d)
         n, top = 0, 1
 
+        label_sets = {x: {str(c) for c in dim.coords} for x, dim in d.model.dimensions.items()}
+
         def entries() -> Iterator[Entry]:
             nonlocal n, top
             for r in rows:
-                e = self._entry(d.dims, r, r.get("commit", 1))
+                commit = r.get("commit", 1)
+                if type(commit) is not int or not 1 <= commit <= MAX_COMMIT:
+                    raise ValueError(f"value for {r.get('line_item')!r}: commit must be a whole number from 1 to {MAX_COMMIT:,}, got {commit!r}")
+                e = self._entry(d.dims, r, commit)
+                for x, label in zip(d.dims[e.key[0]], e.key[1], strict=True):
+                    if label not in label_sets[x]:
+                        raise ValueError(f"value for {e.key[0]!r}: {label!r} is not a label of {x}")
                 n += 1
                 top = max(top, e.commit)
                 yield e
@@ -626,7 +660,7 @@ class PersistentStore(Store):
 
     def _validated_chunks(self, d: calc.Definition, values: Iterable[dict[str, Any]], seq: int) -> Iterator[dict[Key, dict[str, Any]]]:
         """The rows, `BATCH` at a time: checked as `set_value` checks them, and written to the log as they go. Only a batch is held."""
-        for batch in _batches(values, BATCH):
+        for batch in fastjson.batches(values, BATCH):
             entered = self._validated(d, batch)
             if self._log is not None:
                 vals = list(entered.values())
@@ -661,7 +695,12 @@ class PersistentStore(Store):
         except KeyError as e:
             raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} do not match its dims {dims.get(item)}") from e
         data = {k: v for k, v in row.items() if k not in ("line_item", "coords", "source", "overrides_formula", "commit")}
-        return Entry((item, labels), _json(data if "formula" in data else data["value"]), _json(row.get("source")), commit)
+        if "formula" not in data and "value" not in data:
+            raise ValueError(f"value for {item!r}: coords {row.get('coords')!r} have neither a value nor a formula")
+        value = data["value"] if "formula" not in data else None
+        if isinstance(value, float) and not math.isfinite(value):
+            raise InvalidValue(f"{item} {row.get('coords')!r}: {value!r} is not a number a store can keep (use nil for no value)")
+        return Entry((item, labels), fastjson.dumps_or_none(data if "formula" in data else data["value"]), fastjson.dumps_or_none(row.get("source")), commit)
 
     @staticmethod
     def _key_of(d: calc.Definition, row: Mapping[str, Any]) -> Key:
@@ -813,8 +852,8 @@ class PersistentStore(Store):
                 state, value, err = got if got else ("missing", None, None)
                 out |= {"kind": "calc", "v": fastjson.loads(value) if value else None, "err": err, "reads": [],
                         **({"nil": True} if state == "nil" else {})}
-                with self._lock:   # the definition model is shared with the writer
-                    model = self._definition(name, cur).model
+                with self._read_lock:   # a model of its own, not the writer's: a read of a cell never waits for a write
+                    model = self._reader_model(name, version, cur)
                     model.seed(replace=True)
                     if own is not None:
                         model.seed(entered=[(item, coords, tm.model._value_from_data({"formula": own["formula"]}))])

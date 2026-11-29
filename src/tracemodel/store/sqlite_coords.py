@@ -21,6 +21,13 @@ BATCH = 5000          # ids or labels to a statement
 MAX_MEMO = 1_000_000  # label ids and names kept in memory per model
 
 
+def _remember(memo: dict, items: dict) -> None:
+    """Add to a memo that is only a cache: past its cap it starts again."""
+    if len(memo) > MAX_MEMO:
+        memo.clear()
+    memo.update(items)
+
+
 class Shape:
     def __init__(self, version: int, dims: list[str], items: list[str], item_dims: dict[str, list[str]], sizes: dict[str, int]):
         self.version = version
@@ -48,12 +55,8 @@ class Shape:
 
     def commit(self) -> None:
         """The write committed: what it saw and made is now known to be committed."""
-        if len(self.ids) > MAX_MEMO:
-            self.ids.clear()
-        if len(self.names) > MAX_MEMO:
-            self.names.clear()
-        self.ids.update(self.new_ids)
-        self.names.update(self.new_names)
+        _remember(self.ids, self.new_ids)
+        _remember(self.names, self.new_names)
         self.discard()
 
     def discard(self) -> None:
@@ -81,12 +84,7 @@ class Shape:
             return v
         row = tx.execute("SELECT id FROM label WHERE mv = ? AND dim = ? AND label = ?", [self.version, pos, label]).fetchone()
         if row is not None:
-            if writer:
-                self.new_ids[k] = row[0]   # as seen by a write: not known to be committed
-            else:
-                if len(self.ids) > MAX_MEMO:
-                    self.ids.clear()
-                self.ids[k] = row[0]
+            _remember(self.new_ids if writer else self.ids, {k: row[0]})   # as seen by a write: not known to be committed
             return row[0]
         if not create:
             return None
@@ -95,8 +93,8 @@ class Shape:
             nxt = tx.execute("SELECT coalesce(max(id), 0) + 1 FROM label WHERE mv = ? AND dim = ?", [self.version, pos]).fetchone()[0]
         self.next_id[pos] = nxt + 1
         tx.execute("INSERT INTO label VALUES (?, ?, ?, ?, ?)", [self.version, pos, nxt, label, self.rank(pos, label)])
-        self.new_ids[k] = nxt
-        self.new_names[(pos, nxt)] = label
+        _remember(self.new_ids, {k: nxt})
+        _remember(self.new_names, {(pos, nxt): label})
         return nxt
 
     def label_ids(self, tx: Any, pos: int, labels: Iterable[str]) -> list[int]:
@@ -127,12 +125,7 @@ class Shape:
                                  [self.version, pos, fastjson.dumps(part)]).fetchall()
                 found = {(pos, j): lab for j, lab in got}
                 out.update(found)
-                if writer:
-                    self.new_names.update(found)
-                else:
-                    if len(self.names) > MAX_MEMO:
-                        self.names.clear()
-                    self.names.update(found)
+                _remember(self.new_names if writer else self.names, found)
         return out
 
     # -- coordinates --
@@ -165,9 +158,11 @@ class Shape:
         local[t] = v
         return v
 
-    def find(self, tx: Any, key: Key, writer: bool = False) -> int | None:
-        """The coordinate row of a key, or None if there is none."""
-        t = self.tuple_of(tx, key, create=False, writer=writer) if key[0] in self.cols else None
+    def find(self, tx: Any, key: Key) -> int | None:
+        """The coordinate row of a key, or None if there is none (a key of the wrong item or the wrong number of labels has none)."""
+        if key[0] not in self.cols or len(key[1]) != len(self.cols[key[0]]):
+            return None
+        t = self.tuple_of(tx, key, create=False, writer=False)
         return None if t is None else self.coord_id(tx, t, False, {})
 
     def resolve(self, tx: Any, keys: Iterable[Key], create: bool) -> list[tuple[Key, int, int]]:

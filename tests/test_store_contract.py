@@ -279,3 +279,58 @@ def test_names_and_labels_with_quotes_and_sql_in_them_are_only_data(store):
         with pytest.raises(ValueError, match="not a cursor"):
             store.read_cells(name, [item], after=forged)
     assert {x["name"]: x["cells"] for x in store.models()}[name] == len(HOSTILE)
+
+
+# == found by the second review ==
+def test_a_cursor_must_name_a_cell_of_the_model(store):
+    m = tm.Model()
+    m.add_dimension("t", ["Q1", "Q2", "Q3"])
+    m.add_item("a", ("t",))
+    m.add_item("d", ("t",))
+    row = lambda it, t: {"line_item": it, "coords": {"t": t}, "value": 1, "source": {}}
+    store.import_model("c", m.to_dict(), [row("a", "Q1"), row("a", "Q3"), row("d", "Q2")])
+    for bad in (["a", ["Q2"]], ["a", ["Q1", "extra"]], ["a", []], ["d", ["Q1"]], ["nope", ["Q1"]]):   # no cell there, the wrong number of labels, no such item
+        with pytest.raises(ValueError, match="not a cursor"):
+            store.read_cells("c", ["a", "d"], after=json.dumps([bad[0], json.dumps(bad[1])]))
+    good = json.dumps(["a", json.dumps(["Q1"])])
+    assert [(c["item"], c["coords"]["t"]) for c in store.read_cells("c", ["a", "d"], after=good)] == [("a", "Q3"), ("d", "Q2")]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_a_number_a_store_cannot_keep_is_refused_not_turned_into_nil(store, bad):
+    from tracemodel.errors import InvalidValue
+    with pytest.raises(InvalidValue, match="not a number a store can keep"):
+        store.append("m", [{"line_item": "sales", "coords": {"t": "Q1"}, "value": bad}])
+    with pytest.raises(InvalidValue):
+        store.import_model("again", build().to_dict(), [{"line_item": "sales", "coords": {"t": "Q1"}, "value": bad}])
+    assert [c["v"] for c in store.read_cells("m", ["sales"]) if c["coords"]["t"] == "Q1"] == [100]
+
+
+@pytest.mark.parametrize("extra, why", [({"commit": 10**9}, "commit must be"), ({"commit": 0}, "commit must be"), ({"commit": True}, "commit must be"),
+                                         ({"commit": "2"}, "commit must be"), ({"coords": {"t": "Q9"}}, "not a label of t"), ({"value": None, "drop": "value"}, "neither a value nor a formula")])
+def test_an_imported_row_that_names_no_commit_or_label_the_model_has_is_refused(store, extra, why):
+    row = {"line_item": "sales", "coords": {"t": "Q1"}, "value": 1, "source": {}}
+    extra = dict(extra)
+    drop = extra.pop("drop", None)
+    row |= extra
+    if drop:
+        del row[drop]
+    with pytest.raises(ValueError, match=why):
+        store.import_model("bad", build().to_dict(), [row])
+    assert "bad" not in {x["name"] for x in store.models()}
+
+
+def test_rebuilding_from_the_log_keeps_text_hostile_names_and_empty_labels(tmp_path):
+    from tracemodel.store.persistent import PersistentStore
+    m = tm.Model()
+    m.add_dimension("d'\"; --", ["", "it's", "é漢字", "{\"a\": 1}"])
+    m.add_item("note", ("d'\"; --",), dtype=str)
+    values = {"": "שורה\nשנייה" + "x" * 50_000, "it's": "lambda x: 1", "é漢字": "", "{\"a\": 1}": '{"formula": 1}'}
+    rows = [{"line_item": "note", "coords": {"d'\"; --": k}, "value": v, "source": {"k": k}} for k, v in values.items()]
+    path = tmp_path / "rb.store"
+    with PersistentStore(path, write=True) as s:
+        s.import_model("m'\"", m.to_dict(), rows)
+        s.append("m'\"", [{"line_item": "note", "coords": {"d'\"; --": "it's"}, "value": "later"}], "later")
+        before = (s.cells("m'\""), s.read_cells("m'\"", ["note"]), s.commits("m'\""))
+    with PersistentStore.rebuild(path) as s:
+        assert (s.cells("m'\""), s.read_cells("m'\"", ["note"]), s.commits("m'\"")) == before
