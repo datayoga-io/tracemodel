@@ -499,6 +499,10 @@ function render() {
   if (need.length) {   // a table opened for the first time: fetch its cells, then draw it
     renderHeader(); renderChecks(); renderItems();
     var token = current;
+    // say so at once: the old table would otherwise stay up, and the click look dead, until the cells arrive
+    if (table) { table.destroy(); table = null; }
+    gridSig = '';
+    document.getElementById('grid').innerHTML = '<div class="empty-grid" role="status">Loading ' + esc((groupOf(current) || {}).title || '') + '…</div>';
     loadItems(need).then(function () { if (token === current) render(); })
       .catch(function (e) { document.getElementById('grid').innerHTML = '<tbody><tr><td class="empty">Could not load this table: ' + esc(e.message) + '</td></tr></tbody>'; });
     return;
