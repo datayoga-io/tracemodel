@@ -347,17 +347,18 @@ function dtLabel(d, c) {
   return c;
 }
 // Every month from the item's earliest date to its latest, as YYYY-MM.
+var DT_MONTHS = {};   // item -> { store, months }: kept while the item's cells are the ones read last
 function dtMonths(item) {
+  // The cells that exist, not every combination of the item's labels: a table of millions of combinations has a few thousand dates.
+  var store = CELLS[item] || {}, hit = DT_MONTHS[item];
+  if (hit && hit.store === store) return hit.months;
   var vals = [];
-  (function walk(i, co) {
-    var dims = ITEMS[item].dims;
-    if (i === dims.length) { var v = get(item, co); if (typeof v === 'string' && validDate(v)) vals.push(v.slice(0, 7)); return; }
-    DIMS[dims[i]].forEach(function (c) { var n = Object.assign({}, co); n[dims[i]] = c; walk(i + 1, n); });
-  })(0, {});
-  if (!vals.length) return [];
+  Object.keys(store).forEach(function (k) { var c = store[k], v = c && !c.nil ? c.v : null; if (typeof v === 'string' && validDate(v)) vals.push(v.slice(0, 7)); });
+  if (!vals.length) { DT_MONTHS[item] = { store: store, months: [] }; return []; }
   vals.sort();
   var out = [], y = Number(vals[0].slice(0, 4)), m = Number(vals[0].slice(5, 7)), end = vals[vals.length - 1];
   while (true) { var k = y + '-' + (m < 10 ? '0' : '') + m; out.push(k + '-01'); if (k >= end) break; m++; if (m > 12) { m = 1; y++; } }
+  DT_MONTHS[item] = { store: store, months: out };
   return out;
 }
 // Members of a date part: the values that occur over the item's range, in order, agreeing with any other part of the same date already chosen.
@@ -600,7 +601,7 @@ function renderBar() {
 
 // The filter on a chip: a funnel that shows how many members are kept, and a checklist of the members.
 function filterBtn(L, d) {
-  var pk = L.pick[d], n = fullMembers(d).length;
+  var pk = L.pick[d], n = pk ? fullMembers(d).length : 0;   // the count is only shown beside a filter
   return '<button class="fb' + (pk ? ' on' : '') + '" type="button" data-pick="' + d + '" aria-haspopup="true" aria-expanded="' + (pickOpen === d) + '" aria-label="Filter ' + esc(dimName(d)) + '" title="Filter ' + esc(dimName(d)) + '">' +
     FILTER_ICON + (pk ? pk.length + '/' + n : '') + '</button>';
 }
