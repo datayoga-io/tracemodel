@@ -105,7 +105,7 @@
       '<label class="qhow">Combine cells by <select id="q-how" aria-label="How to combine cells">' + HOWS.map(function (h) {
         return '<option value="' + h[0] + '"' + (Q.how === h[0] ? ' selected' : '') + '>' + h[1] + '</option>';
       }).join('') + '</select></label>' +
-      '<button class="btn primary" type="button" id="q-run"' + (Q.measures.length ? '' : ' disabled') + '>Run</button>' +
+      '<button class="btn primary" type="button" id="q-run"' + (Q.measures.length ? '' : ' disabled') + ' title="The answer updates as you build the query; Run re-asks it">Run</button>' +
       '<span class="qstatus" id="q-status"></span><span class="sp"></span>' +
       '<input id="q-title" class="qtitle" type="text" maxlength="120" placeholder="Name this view" aria-label="Name of the view" value="' + esc(Q.title) + '">' +
       (saved ? '<button class="btn" type="button" id="q-update">Update view</button><button class="btn" type="button" id="q-savenew">Save as new view</button>' +

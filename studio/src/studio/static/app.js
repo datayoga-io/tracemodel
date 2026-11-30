@@ -257,7 +257,11 @@ var ALL = '__all';
 var IT = '__items';
 // An explicit "not applicable". It counts as defined, unlike a blank, and reads as no value in formulas.
 var NA = '__na';
-function dimName(d) { return d === IT ? 'Items' : DIM_TITLE[d] || d; }
+function dimName(d) {
+  if (d === IT) return 'Items';
+  if (isDt(d)) { var x = dtSplit(d); return titleOf(x.item) + ' (' + x.part.replace(/_/g, ' ') + ')'; }
+  return DIM_TITLE[d] || d;
+}
 function dimNames(ds) { return ds.map(dimName); }
 function strip(co) { var o = Object.assign({}, co); delete o[IT]; return o; }
 // The members a row or column shows: those that agree with the coordinates above them, then the chip's filter.
@@ -1005,6 +1009,22 @@ function renderGrid() {
   table.on('dataTreeRowCollapsed', function (row) { treeState[current + '|' + row.getData()._k] = false; });
 }
 
+// The arrow keys move the grid's focus; the detail panel follows it, as it does a click.
+document.addEventListener('keydown', function (e) {
+  if (!table || ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].indexOf(e.key) < 0) return;
+  if (!e.target.closest || !e.target.closest('#grid') || e.target.closest('input, select, textarea')) return;
+  setTimeout(function () {
+    var at = document.activeElement && document.activeElement.closest && document.activeElement.closest('.tabulator-cell');
+    if (!at) return;
+    var found = null;
+    eachTreeRow(table.getRows(), function (row) { row.getCells().forEach(function (c) { if (c.getElement() === at) found = c; }); });
+    var m = found && found.getField().charAt(0) === 'c' && metaOf(found);
+    if (!m || (sel && sel.item === m.item && sameCoords(sel.coords, m.coords))) return;
+    sel = { item: m.item, coords: m.coords };
+    markSelection(); selCell = found; renderDetail();
+  }, 0);
+});
+
 function setTree(open) {
   if (!table) return;
   eachTreeRow(table.getRows(), function (row) { if (row.getTreeChildren().length) open ? row.treeExpand() : row.treeCollapse(); });
@@ -1487,6 +1507,7 @@ function boot() {
     var tab = restoreFromHash();
     HASH_READY = true;
     render();
+    if (sel && !selCell) { sel = null; renderDetail(); }   // the remembered cell is not on this table: show no cell, not a stale one
     if (tab === 'history' || tab === 'compare' || tab === 'query') setTab(tab);
     else if (window.vcsRefresh) vcsRefresh();
   }).catch(function (e) {
