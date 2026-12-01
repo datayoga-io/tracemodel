@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Faster hierarchies:** `Hierarchy.children`, `parent` and `description` no longer scan every path of the dimension on each
+  call, so a rollup over a large hierarchy (a total of regions of lines) costs the size of its answer. On a stored model
+  with 80,000 leaf cells, one value change went from 55 ms to 26 ms and a model's first write in a process from 18 s to
+  2.3 s. Results, order and errors are the same. Closes #59.
+
 ## 0.4.0 — 2026-11-29
 
 - **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A write recalculates only the cells it reaches, so a page of a large model is a seek, and each write is also logged so the file can be rebuilt. The cells sit behind a `Layout` interface that another arrangement can fill in (it uses orjson, now a dependency, for fast loads; `pip install --no-deps pytracemodel restrictedpython` runs without it, with the same results). See the saving guide.
