@@ -64,6 +64,10 @@ class Precedents:
     labels: frozenset[str] = frozenset()  # the dims whose label the walk used: it holds for any cell with the same
 
 
+# What someone reaches for to total across a dimension, and what to write instead (a cell has none of them).
+_TOTALLING = frozenset({"sum", "values", "mean", "total", "items"})
+_TOTAL_HINT = 'to total across a dimension, sum over its labels: sum(x["item"].sel(dim=c) for c in x.labels("dim"))'
+
 _REF_METHODS = {"sel", "lag", "lead", "shift", "is_nil", "children", "parent", "labels", "attrs"}
 _LABEL_ATTRS = {"coords", "period", "periods"}
 _MOVES = {"sel", "lag", "lead", "shift"}  # change which cell is read
@@ -194,7 +198,8 @@ class _Walk:
                         return getattr(self.bound(target, None if attr == "coords" else time_dims), attr)
                     if attr in ("dt", "str"):
                         return self.use(target)
-                    raise self.fail(node, f"a formula can't use .{attr} on a cell")
+                    raise self.fail(node, f"a formula can't use .{attr} on a cell"
+                                          + (f"; {_TOTAL_HINT}" if attr in _TOTALLING else ""))
                 target = self.use(target)
                 if target is UNKNOWN and attr in _MOVES:
                     raise self.fail(node, f"a cell chosen by a value can't be moved with .{attr}(); move it in "
@@ -286,7 +291,8 @@ class _Walk:
                 return self.use(ref)
             if name == "labels":
                 return Bound(self.model, ref.cell, self.at or {}, []).labels(
-                    *[self.known(a, node, "the dim") for a in args])
+                    *[self.known(a, node, "the dim") for a in args],
+                    **{k: self.known(v, node, f"the attr {k}") for k, v in kwargs.items()})
             if name in ("children", "parent", "attrs"):
                 fixed = [self.known(a, node, "the dim") for a in args]
                 return getattr(self.bound(ref, fixed[:1]), name)(*fixed)

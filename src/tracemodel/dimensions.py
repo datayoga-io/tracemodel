@@ -99,24 +99,29 @@ class Hierarchy:
             if path in seen:
                 raise DefinitionError(f"duplicate path {path!r}")
             seen.add(path)
+        # Built once, as a Hierarchy is never changed: a rollup asks for the children of every parent cell it calculates.
+        self._known = frozenset(seen)
+        self._kids: dict[str, list[str]] = {}
         for path in self.paths:
             parent = parent_path(path)
             if parent is not None and parent != ROOT and parent not in seen:
                 raise DefinitionError(
                     f"path {path!r} needs its parent {parent!r} to be declared"
                 )
+            if parent is not None:
+                self._kids.setdefault(parent, []).append(path)
 
     def parent(self, path: str) -> str | None:
         """The declared parent of `path`, or None for a top-level path."""
         self._require(path)
         parent = parent_path(path)
-        return parent if parent in self.paths else None
+        return parent if parent in self._known else None
 
     def children(self, path: str) -> list[str]:
         """Declared paths whose parent is `path`, in declaration order."""
         if path != ROOT:
             self._require(path)
-        return [p for p in self.paths if p != path and parent_path(p) == path]
+        return list(self._kids.get(path, ()))
 
     def description(self, path: str) -> str:
         """The entry's description, or its last path segment when it has none."""
@@ -126,7 +131,7 @@ class Hierarchy:
         return path if path == ROOT else path.rsplit("/", 1)[-1]
 
     def _require(self, path: str) -> None:
-        if path not in self.paths:
+        if path not in self._known:
             raise UnknownCoord(f"{path!r} is not a declared path")
 
     def __repr__(self) -> str:

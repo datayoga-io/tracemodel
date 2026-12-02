@@ -6,6 +6,21 @@
 
 - **Installs in Pyodide with no flags:** orjson is not a dependency on Pyodide (`sys_platform != 'emscripten'`), so `await micropip.install("pytracemodel")` works without `deps=False`; the store uses the standard library's `json` there, with the same results. Other platforms are unchanged. Load Pyodide's own orjson with `pyodide.loadPackage("orjson")` for faster loads.
 
+- **Clearer error for totals:** a formula that calls `.sum()`, `.values()`, `.mean()`, `.total()` or `.items()` on a
+  cell, or `x.sum(...)`, is now told how to total across a dimension (`sum(x["item"].sel(dim=c) for c in x.labels("dim"))`),
+  and the formulas reference has a section on it. Before, the error said only that the formula can't use `.sum`.
+  Closes #62.
+
+- **Totals over part of a dimension:** `x.labels(dim, **attrs)` returns the labels whose attrs equal every value given,
+  so `sum(x["spend"].sel(line=c) for c in x.labels("line", type="fixed"))` totals the fixed lines without putting the
+  type in the label name. An attr that no label of the dimension has is an error that names the attrs in use, so a
+  typo cannot quietly total to zero. `x.labels(dim)` is unchanged. Closes #61.
+
+- **Faster hierarchies:** `Hierarchy.children`, `parent` and `description` no longer scan every path of the dimension on each
+  call, so a rollup over a large hierarchy (a total of regions of lines) costs the size of its answer. On a stored model
+  with 80,000 leaf cells, one value change went from 55 ms to 26 ms and a model's first write in a process from 18 s to
+  2.3 s. Results, order and errors are the same. Closes #59.
+
 ## 0.4.0 — 2026-11-29
 
 - **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A write recalculates only the cells it reaches, so a page of a large model is a seek, and each write is also logged so the file can be rebuilt. The cells sit behind a `Layout` interface that another arrangement can fill in (it uses orjson, now a dependency, for fast loads; `pip install --no-deps pytracemodel restrictedpython` runs without it, with the same results). See the saving guide.
