@@ -173,11 +173,23 @@ class Bound(CellValue):
         hierarchy, label = self._hierarchy(dim, "parent")
         return hierarchy.parent(label)
 
-    def labels(self, dim: str) -> list[str]:
-        """All the labels of a dimension, in order."""
+    def labels(self, dim: str, **attrs: Any) -> list[str]:
+        """The labels of a dimension, in order. With attrs, only those whose attrs equal every value given:
+        sum(x["spend"].sel(line=c) for c in x.labels("line", type="fixed")). An attr that no label of the
+        dimension has is an error, so a misspelt name cannot quietly select nothing."""
         if dim not in self._model.dimensions:
             raise DefinitionError(f"x.labels({dim!r}): no dimension {dim!r}")
-        return list(self._model.dimensions[dim].coords)
+        dimension = self._model.dimensions[dim]
+        if not attrs:
+            return list(dimension.coords)
+        in_use = {name for label in dimension.coords for name in dimension[label].attrs}
+        for name in attrs:
+            if name not in in_use:
+                raise DefinitionError(f"x.labels({dim!r}, {name}=...): no label of {dim!r} has the attr {name!r}; "
+                                      f"attrs in use: {', '.join(sorted(in_use)) or 'none'}")
+        return [label for label in dimension.coords
+                if all(name in dimension[label].attrs and dimension[label].attrs[name] == value
+                       for name, value in attrs.items())]
 
     @property
     def period(self) -> Period:
