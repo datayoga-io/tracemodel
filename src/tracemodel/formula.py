@@ -24,6 +24,7 @@ import functools
 import inspect
 import keyword
 import math
+import re
 import types
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
@@ -330,27 +331,37 @@ _WHY = {
 }
 
 
-class _Unparser(ast._Unparser):  # type: ignore[name-defined, misc]
-    """ast.unparse, writing sum(c for c in cs) rather than sum((c for c in cs))."""
+class _Hoist(ast.NodeTransformer):
+    """Swaps the generator of a one-argument call, sum(c for c in cs), for a name, and keeps its text apart."""
 
-    def visit_Call(self, node: ast.Call) -> None:
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        self.texts: dict[str, str] = {}
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)   # the generators inside this one first, so its text already holds their names
         if len(node.args) == 1 and not node.keywords and isinstance(node.args[0], ast.GeneratorExp):
-            self.set_precedence(ast._Precedence.ATOM, node.func)  # type: ignore[attr-defined]
-            self.traverse(node.func)
-            with self.delimit("(", ")"):
-                self.traverse(node.args[0].elt)
-                for gen in node.args[0].generators:
-                    self.traverse(gen)
-            return
-        super().visit_Call(node)
+            text = ast.unparse(node.args[0])   # "(c for c in cs)": the parentheses are the ones a call makes redundant
+            name = f"{self.prefix}{len(self.texts)}_"
+            self.texts[name] = text[1:-1]
+            node.args = [ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node.args[0])]
+        return node
 
 
 def unparse(node: ast.AST) -> str:
-    """The canonical one-line text of a formula, as saved and shown."""
-    try:
-        return _Unparser().visit(node)
-    except Exception:  # noqa: BLE001 - the private unparser changed: fall back to the public one
-        return ast.unparse(node)
+    """The canonical one-line text of a formula, as saved and shown: ast.unparse, but sum(c for c in cs) rather than
+    sum((c for c in cs)). Only the public ast.unparse is used: the private unparser class this once subclassed is gone
+    from Python 3.14 (unparsing moved into C), so anything that reaches into the standard library's internals breaks
+    the import on the next release."""
+    original = ast.unparse(node)
+    prefix = "_tmgen"
+    while prefix in original:   # a name that does not occur in the formula, so the swap back cannot touch anything else
+        prefix += "x"
+    hoist = _Hoist(prefix)
+    text = ast.unparse(hoist.visit(copy.deepcopy(node)))
+    while hoist.texts and prefix in text:
+        text = re.sub(rf"{prefix}\d+_", lambda m: hoist.texts[m.group()], text)
+    return text
 
 
 def _parse(source: str, what: str) -> ast.Lambda:
