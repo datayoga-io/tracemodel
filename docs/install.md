@@ -35,5 +35,4 @@ import tracemodel as tm
 
 This is meant for Pyodide only; everywhere else orjson is installed. Pyodide ships its own orjson, so for the faster
 loads run `await pyodide.loadPackage("orjson")` before the import. The persistent store also needs Pyodide's `sqlite3`
-(`await pyodide.loadPackage("sqlite3")`); models without a store do not. Pyodide must run Python 3.12 or 3.13
-(Pyodide 0.27 or 0.28); 3.14 is not supported yet.
+(`await pyodide.loadPackage("sqlite3")`); models without a store do not. It runs on any Pyodide with Python 3.12 or later.
