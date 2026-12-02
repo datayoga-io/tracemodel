@@ -62,4 +62,5 @@ model.add_check("ROLLUP-1",
 ```
 
 `x.parent(dim)` is the label above (`None` at the top), and `x.labels(dim)` every label of a
-dimension, for one that isn't a hierarchy.
+dimension, for one that isn't a hierarchy. Give attrs to total only part of a dimension:
+`x.labels("line", type="fixed")` is the labels whose `type` attr is `"fixed"`.
