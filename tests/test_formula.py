@@ -306,14 +306,40 @@ def test_a_formula_saves_its_generator_without_extra_parentheses():
     assert f.body == "sum(x['a'].sel(line=c) for c in x.labels('line'))"
 
 
-def test_the_package_uses_no_private_part_of_the_ast_module():
-    """A private name goes without notice in a new Python (ast._Unparser did in 3.14), and fails at import."""
-    import re
+def test_the_package_uses_no_private_part_of_the_standard_library_or_a_dependency():
+    """A private name goes without notice in a new Python (ast._Unparser did in 3.14), and fails at import. Only names
+    that a module of the package itself defines may start with an underscore here."""
+    import ast
     from pathlib import Path
 
     import tracemodel
-    found = [f"{path.name}:{n}: {line.strip()}"
-             for path in Path(tracemodel.__file__).parent.rglob("*.py")
-             for n, line in enumerate(path.read_text().splitlines(), 1)
-             if re.search(r"\bast\._\w|from ast import .*\b_\w", line)]
+
+    def private(name):
+        return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+
+    found = []
+    for path in sorted(Path(tracemodel.__file__).parent.rglob("*.py")):
+        tree = ast.parse(path.read_text())
+        outside = set()   # the names this file binds to something outside the package
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Import):
+                for a in n.names:
+                    if private(a.name.split(".")[0]) or any(private(part) for part in a.name.split(".")):
+                        found.append(f"{path.name}:{n.lineno}: import {a.name}")
+                    if a.name.split(".")[0] != "tracemodel":
+                        outside.add((a.asname or a.name).split(".")[0])
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and not (n.module or "").startswith("tracemodel"):
+                if any(private(part) for part in (n.module or "").split(".")):
+                    found.append(f"{path.name}:{n.lineno}: from {n.module} import ...")
+                for a in n.names:
+                    if private(a.name):
+                        found.append(f"{path.name}:{n.lineno}: from {n.module} import {a.name}")
+                    outside.add(a.asname or a.name)
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Attribute) and private(n.attr):
+                root = n.value
+                while isinstance(root, ast.Attribute):
+                    root = root.value
+                if isinstance(root, ast.Name) and root.id in outside:
+                    found.append(f"{path.name}:{n.lineno}: {ast.unparse(n)}")
     assert not found, found
