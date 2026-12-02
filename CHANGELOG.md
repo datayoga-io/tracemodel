@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Clearer error for totals:** a formula that calls `.sum()`, `.values()`, `.mean()`, `.total()` or `.items()` on a
+  cell, or `x.sum(...)`, is now told how to total across a dimension (`sum(x["item"].sel(dim=c) for c in x.labels("dim"))`),
+  and the formulas reference has a section on it. Before, the error said only that the formula can't use `.sum`.
+  Closes #62.
+
 - **Totals over part of a dimension:** `x.labels(dim, **attrs)` returns the labels whose attrs equal every value given,
   so `sum(x["spend"].sel(line=c) for c in x.labels("line", type="fixed"))` totals the fixed lines without putting the
   type in the label name. An attr that no label of the dimension has is an error that names the attrs in use, so a
