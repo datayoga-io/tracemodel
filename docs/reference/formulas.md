@@ -29,7 +29,7 @@ Anaplan; the entry has `overrides_formula=True`.
 | `x.lag("period")`, `x["cash"].lag("period")` | this item / `cash` one period earlier |
 | `x.coords` | this cell's labels, e.g. `{"period": "Q2"}` |
 | `x.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
-| `x.children("region")`, `x.parent("region")`, `x.labels("line")` | labels from the dimensions (see Rollups) |
+| `x.children("region")`, `x.parent("region")`, `x.labels("line")` | labels from the dimensions (see Totals across a dimension, and Rollups in [Data quality](checks.md)) |
 | `x.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
 | `x.period`, `x.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
 | `x["cash"].is_nil()` | whether the cell read was entered as `tm.NIL` |
@@ -64,6 +64,18 @@ reads a line of the item itself, since no item has that name.)
 - The names it uses from where it is written (`FLOOR`) are copied as data: numbers, strings,
   lists and dicts of them, and dates. A closure over the model or its cells raises, saying to
   read cells through `x`. See What a formula may use.
+
+**Totals across a dimension.** A cell has no `.sum()`, `.values()` or `x.sum("item")`. To total across a
+dimension, sum over its labels with a comprehension:
+
+```python
+model.add_item("total_spend", dims=("month",), dtype=float,
+    formula=lambda x: sum(x["spend"].sel(line=c) for c in x.labels("line")))
+```
+
+For a hierarchy, sum a label's children instead: `sum(x["spend"].sel(line=c) for c in x.children("line"))`.
+To total only some labels, filter them by their attrs: `x.labels("line", type="fixed")`.
+Either reads one cell per label, so a total over a large dimension reads that many cells each time it is calculated.
 
 **Projections: reading the item's own earlier cells.** Pass the formula as a function of the
 item's cells. Entered actuals win; the later periods are calculated, each from the one before:
