@@ -11,7 +11,9 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "restrictedpython>=8,<9",
-    "orjson>=3.9",  # fast JSON for the persistent store (built into Pyodide); without it the standard library gives the same results
+    # fast JSON for the persistent store. Not installed in Pyodide (sys_platform "emscripten"), so a plain
+    # micropip.install works there with no flags; without orjson the standard library gives the same results.
+    "orjson>=3.9; sys_platform != 'emscripten'",
 ]
 keywords = ["financial modeling", "data quality", "xbrl", "ai agents", "three-statement model"]
 classifiers = [

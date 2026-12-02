@@ -4,6 +4,8 @@
 
 - **Python 3.14 and 3.15:** `import tracemodel` failed on 3.14 (`module 'ast' has no attribute '_Unparser'`): formulas were written out through a private class of the standard library that 3.14 removed. They now go through the public `ast.unparse`, with the same saved text, and the tests run on 3.12 to 3.15. Nothing in the package may use a private name of `ast` again (a test checks).
 
+- **Installs in Pyodide with no flags:** orjson is not a dependency on Pyodide (`sys_platform != 'emscripten'`), so `await micropip.install("pytracemodel")` works without `deps=False`; the store uses the standard library's `json` there, with the same results. Other platforms are unchanged. Load Pyodide's own orjson with `pyodide.loadPackage("orjson")` for faster loads.
+
 ## 0.4.0 — 2026-11-29
 
 - **A persistent store:** `tracemodel.store.open_store(path, write=True)` keeps named models in one file. A write recalculates only the cells it reaches, so a page of a large model is a seek, and each write is also logged so the file can be rebuilt. The cells sit behind a `Layout` interface that another arrangement can fill in (it uses orjson, now a dependency, for fast loads; `pip install --no-deps pytracemodel restrictedpython` runs without it, with the same results). See the saving guide.
