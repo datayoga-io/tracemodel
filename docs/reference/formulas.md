@@ -30,6 +30,7 @@ Anaplan; the entry has `overrides_formula=True`.
 | `x.coords` | this cell's labels, e.g. `{"period": "Q2"}` |
 | `x.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
 | `x.children("region")`, `x.parent("region")`, `x.labels("line")` | labels from the dimensions (see Rollups) |
+| `x.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
 | `x.period`, `x.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
 | `x["cash"].is_nil()` | whether the cell read was entered as `tm.NIL` |
 | `x["start"].dt.month`, `.dt.to_period("M")` | fields of a date cell (see Dates) |

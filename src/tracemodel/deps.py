@@ -286,7 +286,8 @@ class _Walk:
                 return self.use(ref)
             if name == "labels":
                 return Bound(self.model, ref.cell, self.at or {}, []).labels(
-                    *[self.known(a, node, "the dim") for a in args])
+                    *[self.known(a, node, "the dim") for a in args],
+                    **{k: self.known(v, node, f"the attr {k}") for k, v in kwargs.items()})
             if name in ("children", "parent", "attrs"):
                 fixed = [self.known(a, node, "the dim") for a in args]
                 return getattr(self.bound(ref, fixed[:1]), name)(*fixed)
