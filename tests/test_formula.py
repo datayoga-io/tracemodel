@@ -269,3 +269,51 @@ def test_a_formula_made_of_canonical_text_is_written_without_doubled_parentheses
 def test_walk_errors_are_definition_errors(m):
     with pytest.raises(tm.DefinitionError, match="ValueError"):
         m.add_item("bad", (), formula="lambda x: int('abc')")
+
+
+# == the saved text of a formula does not depend on the Python version =========
+# ast.unparse writes sum((c for c in cs)); a formula is saved and shown as sum(c for c in cs). Python 3.14 removed the private
+# private unparser class this used to subclass, which broke `import tracemodel`, so only the public ast.unparse is used.
+
+@pytest.mark.parametrize("source, text", [
+    ("sum(c for c in cs)", "sum(c for c in cs)"),
+    ("1 + sum(c for c in cs if c > 0)", "1 + sum(c for c in cs if c > 0)"),
+    ("sum(a for a in (b for b in c))", "sum(a for a in (b for b in c))"),
+    ("sum(c for c in cs if sum(d for d in c) > 1) + max(e for e in es)",
+     "sum(c for c in cs if sum(d for d in c) > 1) + max(e for e in es)"),
+    ("sum(a * b for a, b in z)", "sum(a * b for a, b in z)"),
+    ("x.y.f(a for a in b)", "x.y.f(a for a in b)"),
+    ("(a if b else c)(d for d in e)", "(a if b else c)(d for d in e)"),
+    ("f(a for a in b)(c for c in d)", "f(a for a in b)(c for c in d)"),
+    ("-sum(a for a in b) ** 2", "-sum(a for a in b) ** 2"),
+    ("f(x=(a for a in b))", "f(x=(a for a in b))"),         # a keyword keeps its parentheses
+    ("f((a for a in b), 2)", "f((a for a in b), 2)"),        # so does one of several arguments
+    ("'_tmgen0_' + sum(a for a in b)", "'_tmgen0_' + sum(a for a in b)"),   # text that looks like the swap name
+])
+def test_unparse_writes_a_lone_generator_argument_without_extra_parentheses(source, text):
+    import ast
+
+    from tracemodel.formula import unparse
+    tree = ast.parse(source, mode="eval")
+    before = ast.dump(tree)
+    assert unparse(tree) == text
+    assert ast.dump(tree) == before                           # the tree it was given is not changed
+    assert ast.dump(ast.parse(text, mode="eval")) == before   # and the text means the same
+
+
+def test_a_formula_saves_its_generator_without_extra_parentheses():
+    f = Formula("lambda x: sum(x['a'].sel(line=c) for c in x.labels('line'))")
+    assert f.body == "sum(x['a'].sel(line=c) for c in x.labels('line'))"
+
+
+def test_the_package_uses_no_private_part_of_the_ast_module():
+    """A private name goes without notice in a new Python (ast._Unparser did in 3.14), and fails at import."""
+    import re
+    from pathlib import Path
+
+    import tracemodel
+    found = [f"{path.name}:{n}: {line.strip()}"
+             for path in Path(tracemodel.__file__).parent.rglob("*.py")
+             for n, line in enumerate(path.read_text().splitlines(), 1)
+             if re.search(r"\bast\._\w|from ast import .*\b_\w", line)]
+    assert not found, found
