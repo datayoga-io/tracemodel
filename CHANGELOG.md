@@ -4,6 +4,8 @@
 
 - **Python 3.14 and 3.15:** `import tracemodel` failed on 3.14 (`module 'ast' has no attribute '_Unparser'`): formulas were written out through a private class of the standard library that 3.14 removed. They now go through the public `ast.unparse`, with the same saved text, and the tests run on 3.12 to 3.15. Nothing in the package may use a private name of `ast` again (a test checks).
 
+- **Installs in Pyodide with no flags:** orjson is not a dependency on Pyodide (`sys_platform != 'emscripten'`), so `await micropip.install("pytracemodel")` works without `deps=False`; the store uses the standard library's `json` there, with the same results. Other platforms are unchanged. Load Pyodide's own orjson with `pyodide.loadPackage("orjson")` for faster loads.
+
 - **Clearer error for totals:** a formula that calls `.sum()`, `.values()`, `.mean()`, `.total()` or `.items()` on a
   cell, or `x.sum(...)`, is now told how to total across a dimension (`sum(x["item"].sel(dim=c) for c in x.labels("dim"))`),
   and the formulas reference has a section on it. Before, the error said only that the formula can't use `.sum`.

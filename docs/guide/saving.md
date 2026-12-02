@@ -81,7 +81,7 @@ The workbook is a report: it holds values, not Excel formulas, and isn't read ba
 
 A persistent store is one file of named models that a write updates like a spreadsheet: a write recalculates only what it
 reaches, readers in any process never wait for the writer, and a page of a large model costs the page. It uses orjson
-for fast loads when it is installed (it is a dependency, and built into Pyodide); without it the standard library gives the same results, only slower. It sits behind the `Store` interface, so the engine can change without changing the code that uses it.
+for fast loads when it is installed (a dependency everywhere except Pyodide, where it is optional); without it the standard library gives the same results, only slower. It sits behind the `Store` interface, so the engine can change without changing the code that uses it.
 
 ```python
 import tracemodel.store as ts

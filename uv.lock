@@ -1601,7 +1601,7 @@ name = "pytracemodel"
 version = "0.4.0"
 source = { editable = "." }
 dependencies = [
-    { name = "orjson" },
+    { name = "orjson", marker = "sys_platform != 'emscripten'" },
     { name = "restrictedpython" },
 ]
 
@@ -1627,7 +1627,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "openpyxl", marker = "extra == 'excel'", specifier = ">=3.1" },
-    { name = "orjson", specifier = ">=3.9" },
+    { name = "orjson", marker = "sys_platform != 'emscripten'", specifier = ">=3.9" },
     { name = "pandas", marker = "extra == 'pandas'", specifier = ">=2" },
     { name = "restrictedpython", specifier = ">=8,<9" },
 ]
