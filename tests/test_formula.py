@@ -33,11 +33,11 @@ def m():
 # -- a function and its source text are the same formula ------------------------
 
 def test_function_and_source_give_the_same_formula(m):
-    from_fn = Formula.of(lambda x: x["fee"] * x.period.overlap(x["start"], x["end"]))
-    from_text = Formula.of('lambda x: x["fee"] * x.period.overlap(x["start"], x["end"])')
-    assert from_fn == from_text and from_fn.source == "lambda x: x['fee'] * x.period.overlap(x['start'], x['end'])"
-    m.add_item("by_fn", ("month",), formula=lambda x: x["fee"] * x.period.overlap(x["start"], x["end"]))
-    m.add_item("by_text", ("month",), formula='lambda x: x["fee"] * x.period.overlap(x["start"], x["end"])')
+    from_fn = Formula.of(lambda fee, start, end: fee * fee.period.overlap(start, end))
+    from_text = Formula.of('lambda fee, start, end: fee * fee.period.overlap(start, end)')
+    assert from_fn == from_text and from_fn.source == "lambda fee, start, end: fee * fee.period.overlap(start, end)"
+    m.add_item("by_fn", ("month",), formula=lambda fee, start, end: fee * fee.period.overlap(start, end))
+    m.add_item("by_text", ("month",), formula='lambda fee, start, end: fee * fee.period.overlap(start, end)')
     assert m.get("by_fn", month="2026-03") == m.get("by_text", month="2026-03") == 16_000
 
 
@@ -54,19 +54,19 @@ def test_the_function_itself_is_never_called(m):
 
 
 @pytest.mark.parametrize("formula, value", [
-    (lambda x: 0 <= x["fee"] <= 1e9, True),                                         # chained
-    (lambda x: x["fee"] if x["fee"] > 30_000 else 0, 31_000),                       # if / else
-    (lambda x: max(0, 40_000 - x["fee"]), 9_000),
-    (lambda x: round(x["fee"] / 7, 2), 4428.57),
-    (lambda x: sum(x["sales"].sel(line=c, month="2026-01") for c in ["/a", "/b"]), 100),
-    (lambda x: math.log(x["fee"]), math.log(31_000)),
-    (lambda x: (x["end"] - x["start"]).days, 76),
-    (lambda x: x["start"].dt.month, 3),
-    (lambda x: x["end"] > date(2026, 5, 1) and x["start"] < "2026-04-01", True),
-    (lambda x: (1 + 0.05) ** 12 * 100, 1.05 ** 12 * 100),
-    (lambda x: x["fee"] * 1.03 ** 2, 31_000 * 1.03 ** 2),
-    (lambda x: len([c for c in x.labels("line") if c.startswith("/b")]), 3),
-    (lambda x: {"a": 1, "b": 2}.get("b") + [1, 2, 3][-1], 5),
+    (lambda fee: 0 <= fee <= 1e9, True),                                         # chained
+    (lambda fee: fee if fee > 30_000 else 0, 31_000),                       # if / else
+    (lambda fee: max(0, 40_000 - fee), 9_000),
+    (lambda fee: round(fee / 7, 2), 4428.57),
+    (lambda sales: sum(sales.sel(line=c, month="2026-01") for c in ["/a", "/b"]), 100),
+    (lambda fee: math.log(fee), math.log(31_000)),
+    (lambda end, start: (end - start).days, 76),
+    (lambda start: start.dt.month, 3),
+    (lambda end, start: end > date(2026, 5, 1) and start < "2026-04-01", True),
+    (lambda coords: (1 + 0.05) ** 12 * 100, 1.05 ** 12 * 100),
+    (lambda fee: fee * 1.03 ** 2, 31_000 * 1.03 ** 2),
+    (lambda v: len([c for c in v.labels("line") if c.startswith("/b")]), 3),    # the labels of its own item's dims
+    (lambda coords: {"a": 1, "b": 2}.get("b") + [1, 2, 3][-1], 5),
 ])
 def test_what_a_formula_can_say(m, formula, value):
     m.add_check("C", expect=formula) if isinstance(value, bool) else m.add_item("v", (), formula=formula)
@@ -79,30 +79,31 @@ def test_what_a_formula_can_say(m, formula, value):
 def test_comparisons_keep_float_slack_and_refuse_dates_against_numbers(m):
     m.add_item("a", ())
     m.set_value("a", {}, 391_035.2, SRC)
-    m.add_check("SLACK", expect=lambda x: abs(x["a"] - 391_035) <= 0.2)      # 0.2000000000116
-    m.add_check("EQ", expect=lambda x: 0.1 + 0.2 == 0.3)
+    m.add_check("SLACK", expect=lambda a: abs(a - 391_035) <= 0.2)      # 0.2000000000116
+    m.add_check("EQ", expect=lambda coords: 0.1 + 0.2 == 0.3)
     assert m.check().ok
-    m.add_check("MIXED", expect=lambda x: x["start"] > 0)
+    m.add_check("MIXED", expect=lambda start: start > 0)
     run = m.check().filter("MIXED").results[0]
     assert not run.passed and "can't compare a date with a number" in run.error
 
 
 def test_a_formula_is_one_lambda_of_one_cell():
-    for bad, match in [("x['a'] * 2", "must be a lambda"), ("lambda: 1", "exactly one argument"),
-                       ("lambda x, y: 1", "exactly one argument"), ("lambda *a: 1", r"\*args"),
+    for bad, match in [("x['a'] * 2", "must be a lambda"), ("lambda: 1", "a formula names the items it reads"),
+                       ("lambda x: x['a'] * 2", "formulas name their inputs"), ("lambda *a: 1", r"\*args"),
+                       ("lambda a, a: 1", "an input is named twice"),
                        ("def f(x): return 1", "a formula is one lambda"), (42, "must be a lambda")]:
         with pytest.raises(tm.DefinitionError, match=match):
             Formula.of(bad)
 
 
 def test_two_lambdas_on_one_line_keep_their_own_source():
-    up, down = Formula.of(lambda x: x["a"] + 1), Formula.of(lambda x: x["a"] - 1)
-    assert (up.body, down.body) == ("x['a'] + 1", "x['a'] - 1")
+    up, down = Formula.of(lambda a: a + 1), Formula.of(lambda a: a - 1)
+    assert (up.body, down.body) == ("a + 1", "a - 1")
 
 
 def test_closure_values_are_saved_as_data(m):
     rate, cutoff, names = 0.05, date(2026, 4, 1), ["/a", "/b"]
-    f = Formula.of(lambda x: x["fee"] * (1 + rate) if x.period > cutoff and x.coords["line"] in names else 0)
+    f = Formula.of(lambda fee, coords: fee * (1 + rate) if fee.period > cutoff and coords["line"] in names else 0)
     assert f.env == {"rate": 0.05, "cutoff": date(2026, 4, 1), "names": ["/a", "/b"]}
     assert f.to_data()["env"] == {"rate": 0.05, "cutoff": {"$date": "2026-04-01"}, "names": ["/a", "/b"]}
 
@@ -110,15 +111,15 @@ def test_closure_values_are_saved_as_data(m):
 @pytest.mark.parametrize("value", [object(), print, tm.Model(), [object()]])
 def test_closures_that_are_not_data_are_refused(value):
     with pytest.raises(tm.DefinitionError, match="uses 'value'"):
-        Formula.of(lambda x: x["a"] if value else 0)
+        Formula.of(lambda a: a if value else 0)
 
 
-def test_a_closure_over_the_model_or_a_cell_says_to_use_x(m):
+def test_a_closure_over_the_model_or_a_cell_says_to_name_the_input(m):
     cell = m["fee"]
-    with pytest.raises(tm.DefinitionError, match="read cells through x"):
-        Formula.of(lambda x: m.get("fee") + 1)
-    with pytest.raises(tm.DefinitionError, match="read cells through x"):
-        Formula.of(lambda x: x[cell.item.name])
+    with pytest.raises(tm.DefinitionError, match="name the item as an input instead"):
+        Formula.of(lambda coords: m.get("fee") + 1)
+    with pytest.raises(tm.DefinitionError, match="name the item as an input instead"):
+        Formula.of(lambda coords: cell + 1)
 
 
 @pytest.mark.parametrize("env, match", [
@@ -130,25 +131,24 @@ def test_a_closure_over_the_model_or_a_cell_says_to_use_x(m):
 ])
 def test_closure_names_and_values_are_checked(env, match):
     if match is None:
-        assert Formula("lambda x: k", env).env == env
+        assert Formula("lambda coords: k", env).env == env
     else:
         with pytest.raises(tm.DefinitionError, match=match):
-            Formula("lambda x: k", env)
+            Formula("lambda coords: k", env)
 
 
 def test_a_lambda_without_source_says_to_pass_its_text():
-    fn = eval("lambda x: x['a'] * 2")
+    fn = eval("lambda a: a * 2")
     with pytest.raises(tm.DefinitionError, match="pass the source text instead"):
         Formula.of(fn)
-    assert Formula.of("lambda x: x['a'] * 2").body == "x['a'] * 2"
+    assert Formula.of("lambda a: a * 2").body == "a * 2"
 
 
 @pytest.mark.parametrize("source", [
-    "lambda x: [0] * 10**9",
-    "lambda x: 'a' * 10**10",
-    "lambda x: 2 ** 10**6",
-    "lambda x: sum(range(10**12))",
-    "lambda x: sum(1 for a in range(100_000) for b in range(100_000))",
+    "lambda coords: [0] * 10**9",
+    "lambda coords: 'a' * 10**10",
+    "lambda coords: 2 ** 10**6",
+    "lambda coords: sum(range(10**12))",
 ])
 def test_huge_values_raise_quickly_when_the_formula_is_added(m, source):
     m.add_item("big", ())
@@ -157,11 +157,20 @@ def test_huge_values_raise_quickly_when_the_formula_is_added(m, source):
     assert not any(e.item == "big" for e in m)
 
 
+def test_a_huge_loop_raises_quickly_when_the_formula_runs(m):
+    """A lambda of x was walked with its constants when added, so this failed there; read patterns don't run a loop,
+    so it fails, as quickly, when the cell is calculated."""
+    m.add_item("big", ())
+    m.set_value("big", {}, "lambda coords: sum(1 for a in range(100_000) for b in range(100_000))", SRC)
+    with pytest.raises(tm.DefinitionError, match="at most"):
+        m.get("big")
+
+
 @pytest.mark.parametrize("source", [
-    "lambda x: len([0] * int(x['n']))",
-    "lambda x: len('a' * int(x['n']))",
-    "lambda x: int(x['n']) ** int(x['n'])",
-    "lambda x: sum(range(int(x['n'])))",
+    "lambda n: len([0] * int(n))",
+    "lambda n: len('a' * int(n))",
+    "lambda n: int(n) ** int(n)",
+    "lambda n: sum(range(int(n)))",
 ])
 def test_huge_values_that_depend_on_a_value_raise_when_run(m, source):
     m.add_item("n", ())
@@ -176,7 +185,7 @@ def test_huge_values_that_depend_on_a_value_raise_when_run(m, source):
 
 def test_rollup_check_with_children_covers_labels_added_later(m):
     m.add_check("ROLLUP", coords={"line": ["/", "/b"], "month": tm.ANY},
-                expect=lambda x: abs(x["sales"] - sum(x["sales"].sel(line=c) for c in x.children("line"))) <= 0.2)
+                expect=lambda sales: abs(sales - sum(sales.sel(line=c) for c in sales.children("line"))) <= 0.2)
     assert m.check().ok
     m.add_coords("line", ["/b/z"])
     report = m.check()
@@ -189,39 +198,39 @@ def test_rollup_check_with_children_covers_labels_added_later(m):
 
 
 def test_children_parent_and_labels(m):
-    m.add_item("kids", ("line",), formula=lambda x: len(x.children("line")))
-    m.add_item("top", ("line",), dtype=int, formula=lambda x: int(x.parent("line") is None))
+    m.add_item("kids", ("line",), formula=lambda kids: len(kids.children("line")))
+    m.add_item("top", ("line",), dtype=int, formula=lambda top: int(top.parent("line") is None))
     assert [m.get("kids", line=c) for c in ["/", "/b", "/b/x"]] == [2, 2, 0]   # a leaf: sum is 0
     assert [m.get("top", line=c) for c in ["/", "/b/x"]] == [1, 0]
     with pytest.raises(tm.DefinitionError, match="'month' is not a hierarchy"):
-        m.add_item("bad", ("month",), formula=lambda x: len(x.children("month")))
-    with pytest.raises(tm.DefinitionError, match="x has no 'line' label"):
-        m.add_item("worse", ("month",), formula=lambda x: len(x.children("line")))
+        m.add_item("bad", ("month",), formula=lambda bad: len(bad.children("month")))
+    with pytest.raises(tm.DefinitionError, match="this cell has no 'line' label"):
+        m.add_item("worse", ("month",), formula=lambda worse: len(worse.children("line")))
 
 
-def test_a_checks_x_is_the_run_not_a_cell(m):
-    with pytest.raises(tm.DefinitionError, match="in a check, x is the run"):
-        m.add_check("SELF", coords={"month": tm.ANY}, expect='lambda x: x["fee"] > 0 or x > 0')
-    with pytest.raises(tm.DefinitionError, match="in a check, x is the run"):
-        m.add_check("LAG", coords={"month": tm.ANY}, expect=lambda x: x.lag("month") > 0)
+def test_a_check_reads_items_at_the_runs_labels(m):
+    with pytest.raises(tm.DefinitionError, match="sales leaves line unresolved"):
+        m.add_check("OPEN", coords={"month": tm.ANY}, expect=lambda sales: sales.lag("month") > 0)
+    with pytest.raises(tm.DefinitionError, match="'month' is not an item, an alias or coords"):
+        m.add_check("DIM", coords={"month": tm.ANY}, expect=lambda month: month > 0)
 
 
 def test_set_value_with_lambda_text_is_a_cell_formula(m):
-    m.add_item("bonus", ("month",), formula=lambda x: 0)
-    m.set_value("bonus", {"month": "2026-06"}, "lambda x: x['fee'] * 0.1", SRC)
+    m.add_item("bonus", ("month",), formula=lambda coords: 0)
+    m.set_value("bonus", {"month": "2026-06"}, "lambda fee: fee * 0.1", SRC)
     assert m.get("bonus", month="2026-06") == 3_100
-    assert "= x['fee'] * 0.1" in str(m.entry("bonus"))
+    assert "= fee * 0.1" in str(m.entry("bonus"))
 
 
 def test_formulas_off_keeps_the_text_and_runs_nothing(m, tmp_path):
-    m.add_item("bonus", ("month",), formula=lambda x: x["fee"] * 0.1)
-    m.add_check("POS", coords={"month": tm.ANY}, expect=lambda x: x["bonus"] >= 0)
-    m.set_value("fee", {}, "lambda x: 31_000", SRC)
+    m.add_item("bonus", ("month",), formula=lambda fee: fee * 0.1)
+    m.add_check("POS", coords={"month": tm.ANY}, expect=lambda bonus: bonus >= 0)
+    m.set_value("fee", {}, "lambda coords: 31_000", SRC)
     m.save(tmp_path / "m.json")
     m.to_jsonl(tmp_path / "v.jsonl")
     off = tm.load(tmp_path / "m.json", formulas="off")
     off.load_jsonl(tmp_path / "v.jsonl", formulas="off")
-    assert "x['fee'] * 0.1" in repr(off) and "formulas='off'" in repr(off)
+    assert "lambda fee: fee * 0.1" in repr(off) and "formulas='off'" in repr(off)
     with pytest.raises(tm.MissingValue):
         off.get("bonus", month="2026-01")
     assert all("formulas='off'" in r.error for r in off.check().filter("POS").results)
@@ -235,9 +244,9 @@ def test_formulas_off_keeps_the_text_and_runs_nothing(m, tmp_path):
 def test_a_deep_branched_chain_read_through_another_formula(m):
     m.add_dimension("p", [f"P{i:03}" for i in range(120)])
     m.add_item("flag", ())
-    m.add_item("b", ("p",), formula=lambda x: x.lag("p") + 1 if x["flag"] > 0 and x.coords["p"] != "P000" else 0)
-    m.add_item("r", ("p",), formula=lambda x: x["b"] * 2)
-    m.add_check("POS", coords={"p": ["P119"]}, expect=lambda x: x["r"] > 0)
+    m.add_item("b", ("p",), formula=lambda b, flag, coords: b.lag("p") + 1 if flag > 0 and coords["p"] != "P000" else 0)
+    m.add_item("r", ("p",), formula=lambda b: b * 2)
+    m.add_check("POS", coords={"p": ["P119"]}, expect=lambda r: r > 0)
     m.set_value("flag", {}, 1, SRC)
     assert m.get("r", p="P119") == 238
     assert m.check().filter("POS").ok
@@ -247,28 +256,30 @@ def test_a_rejected_cell_formula_leaves_the_cell_as_it_was(m):
     m.add_item("bonus", ())
     m.set_value("bonus", {}, 5, SRC)
     with pytest.raises((tm.DefinitionError, tm.UnknownItem)):
-        m.set_value("bonus", {}, "lambda x: int('abc')", SRC)
+        m.set_value("bonus", {}, "lambda coords: int('abc')", SRC)
     assert m.get("bonus") == 5 and m.entry("bonus").value == 5
 
 
 def test_floor_division(m):
-    m.add_item("weeks", (), formula=lambda x: x["fee"] // 7)
+    m.add_item("weeks", (), formula=lambda fee: fee // 7)
     assert m.get("weeks") == 31_000 // 7
 
 
 def test_a_comparison_with_a_side_that_is_none(m):
-    m.add_check("NO-KIND", coords={"month": ["2026-01"]}, expect=lambda x: x.attrs("month").get("kind") != "forecast")
+    m.add_check("NO-KIND", coords={"month": ["2026-01"]},
+                expect=lambda coords: {"2026-02": "forecast"}.get(coords["month"]) != "forecast")   # None != "forecast"
     assert m.check().filter("NO-KIND").ok
 
 
 def test_a_formula_made_of_canonical_text_is_written_without_doubled_parentheses():
-    assert Formula("lambda x: sum(c for c in [1, 2])").source == "lambda x: sum(c for c in [1, 2])"
-    assert Formula("lambda x: max((c for c in [1]), default=0)").source == "lambda x: max((c for c in [1]), default=0)"
+    assert Formula("lambda coords: sum(c for c in [1, 2])").source == "lambda coords: sum(c for c in [1, 2])"
+    assert Formula("lambda coords: max((c for c in [1]), default=0)").source == (
+        "lambda coords: max((c for c in [1]), default=0)")
 
 
 def test_walk_errors_are_definition_errors(m):
     with pytest.raises(tm.DefinitionError, match="ValueError"):
-        m.add_item("bad", (), formula="lambda x: int('abc')")
+        m.add_item("bad", (), formula="lambda coords: int('abc')")
 
 
 # == the saved text of a formula does not depend on the Python version =========
@@ -302,8 +313,8 @@ def test_unparse_writes_a_lone_generator_argument_without_extra_parentheses(sour
 
 
 def test_a_formula_saves_its_generator_without_extra_parentheses():
-    f = Formula("lambda x: sum(x['a'].sel(line=c) for c in x.labels('line'))")
-    assert f.body == "sum(x['a'].sel(line=c) for c in x.labels('line'))"
+    f = Formula("lambda a: sum(a.sel(line=c) for c in a.labels('line'))")
+    assert f.body == "sum(a.sel(line=c) for c in a.labels('line'))"
 
 
 def test_the_package_uses_no_private_part_of_the_standard_library_or_a_dependency():

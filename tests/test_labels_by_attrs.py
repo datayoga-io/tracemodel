@@ -1,4 +1,4 @@
-"""x.labels(dim, **attrs): the labels of a dimension whose attrs match, for totals over part of a dimension."""
+"""item.labels(dim, **attrs): the labels of a dimension whose attrs match, for totals over part of a dimension."""
 
 import pytest
 
@@ -31,7 +31,7 @@ def m():
 def total(m, name, **attrs):
     shown = ", ".join(f"{k}={v!r}" for k, v in attrs.items())
     m.add_item(name, dims=("month",), dtype=float,
-               formula=f"lambda x: sum(x['spend'].sel(line=c) for c in x.labels('line'{', ' + shown if shown else ''}))")
+               formula=f"lambda spend: sum(spend.sel(line=c) for c in spend.labels('line'{', ' + shown if shown else ''}))")
     return m.get(name, month="Jan")
 
 
@@ -49,14 +49,14 @@ def test_no_attrs_gives_every_label_as_before(m):
 
 
 def test_the_matches_come_back_in_the_dimensions_order(m):
-    m.add_item("first_fixed", dims=("month",), dtype=str, formula="lambda x: x.labels('line', type='fixed')[0]")
-    m.add_item("last_variable", dims=("month",), dtype=str, formula="lambda x: x.labels('line', type='variable')[-1]")
+    m.add_item("first_fixed", dims=("month",), dtype=str, formula="lambda first_fixed: first_fixed.labels('line', type='fixed')[0]")
+    m.add_item("last_variable", dims=("month",), dtype=str, formula="lambda last_variable: last_variable.labels('line', type='variable')[-1]")
     assert m.get("first_fixed", month="Jan") == "rent"
     assert m.get("last_variable", month="Jan") == "fuel"
 
 
 def test_a_label_without_the_attr_is_left_out_not_an_error(m):
-    m.add_item("n_core", dims=("month",), dtype=float, formula="lambda x: len(x.labels('line', tier='core'))")
+    m.add_item("n_core", dims=("month",), dtype=float, formula="lambda n_core: len(n_core.labels('line', tier='core'))")
     assert m.get("n_core", month="Jan") == 2  # misc has no tier
 
 
@@ -86,7 +86,7 @@ def test_the_cells_a_total_reads_are_only_the_matching_labels(m):
 def test_a_check_can_use_the_filter_too(m):
     total(m, "fixed", type="fixed")
     m.add_check("FIXED-UNDER-LIMIT", coords={"month": tm.ANY},
-                expect="lambda x: sum(x['spend'].sel(line=c) for c in x.labels('line', type='fixed')) <= 1200")
+                expect="lambda spend: sum(spend.sel(line=c) for c in spend.labels('line', type='fixed')) <= 1200")
     assert m.check().ok
     m.set_value("spend", {"line": "rent", "month": "Feb"}, 5000, SRC)
     assert not m.check().ok

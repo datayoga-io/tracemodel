@@ -131,36 +131,37 @@ def test_item_description(empty, tmp_path):
 def test_check_definition(empty):
     check = empty.checks["DQ-1"]
     assert repr(check.expect) == (
-        "abs(x['net_sales']['/'] - (x['net_sales']['/products'] + x['net_sales']['/services'])) <= 0.2"
+        "abs(net_sales.sel(sales_category='/') - (net_sales.sel(sales_category='/products') "
+        "+ net_sales.sel(sales_category='/services'))) <= 0.2"
     )
     assert check.runs() == [{"period": "FY2024"}, {"period": "FY2025"}]
 
 
 def test_add_check_replaces_same_id(empty):
     empty.add_check("DQ-1", coords={"period": "FY2025"},
-                    expect=lambda x: x["net_sales"]["/"] == x["net_sales"]["/products"] + x["net_sales"]["/services"])
+                    expect=lambda net_sales: net_sales.sel(sales_category="/") == net_sales.sel(sales_category="/products") + net_sales.sel(sales_category="/services"))
     assert len(empty.checks) == 1
     assert empty.checks["DQ-1"].runs() == [{"period": "FY2025"}]
 
 
 def test_check_with_unresolved_dim_rejected(empty):
     with pytest.raises(tm.DefinitionError, match="period unresolved"):
-        empty.add_check("bad", expect=lambda x: x["net_sales"]["/"] == x["net_sales"]["/services"])
+        empty.add_check("bad", expect=lambda net_sales: net_sales.sel(sales_category="/") == net_sales.sel(sales_category="/services"))
 
 
 def test_check_coords_must_be_open_in_some_cell(empty):
-    same = lambda x: x["net_sales"].sel(sales_category="/", period="FY2025") >= 0
+    same = lambda net_sales: net_sales.sel(sales_category="/", period="FY2025") >= 0
     with pytest.raises(tm.DefinitionError, match="remove it from coords"):
         empty.add_check("bad", coords={"period": tm.ANY}, expect=same)
     assert empty.add_check("ok", expect=same).runs() == [{}]
 
 
 @pytest.mark.parametrize("build, written", [
-    (lambda ns: ns * 0.6, "lambda x: x['net_sales'] * 0.6"),
-    (lambda ns: 2 * ns["/"], "lambda x: 2 * x['net_sales']['/']"),
-    (lambda ns: ns["/"] - ns["/services"], "lambda x: x['net_sales']['/'] - x['net_sales']['/services']"),
-    (lambda ns: ns["/"] >= 0, "lambda x: x['net_sales']['/'] >= 0"),
-    (lambda ns: ns["/"].is_nil(), "lambda x: x['net_sales']['/'].is_nil()"),
+    (lambda ns: ns * 0.6, "lambda net_sales: net_sales * 0.6"),
+    (lambda ns: 2 * ns["/"], "lambda net_sales: 2 * net_sales.sel(sales_category='/')"),
+    (lambda ns: ns["/"] - ns["/services"], "lambda net_sales: net_sales.sel(sales_category='/') - net_sales.sel(sales_category='/services')"),
+    (lambda ns: ns["/"] >= 0, "lambda net_sales: net_sales.sel(sales_category='/') >= 0"),
+    (lambda ns: ns["/"].is_nil(), "lambda net_sales: net_sales.sel(sales_category='/').is_nil()"),
 ])
 def test_arithmetic_on_cells_points_to_the_lambda(empty, build, written):
     with pytest.raises(tm.DefinitionError, match=re.escape(written)):
@@ -278,11 +279,11 @@ def test_table_grid_and_html(model):
 
 
 def test_item_arithmetic_broadcasts(model):
-    t = model.evaluate(lambda x: x["net_sales"]["/"] / x["shares_basic"])
+    t = model.evaluate(lambda net_sales, shares_basic: net_sales.sel(sales_category="/") / shares_basic)
     assert t.columns == ["", "FY2024", "FY2025"]
     assert t.rows[0][2] == pytest.approx(416_161 / 14_948_500)
 
-    by_cat = model.evaluate(lambda x: x["net_sales"] / x["shares_basic"])   # (sales_category, period)
+    by_cat = model.evaluate(lambda net_sales, shares_basic: net_sales / shares_basic)   # (sales_category, period)
     assert len(by_cat) == 7
     assert by_cat.rows[2][0] == "/products/iphone"
 
@@ -292,7 +293,7 @@ def test_scalar_expression(model):
 
 
 def test_comparison_shows_true_false_per_period(model):
-    t = model.evaluate(lambda x: x["net_sales"]["/"] == x["net_sales"]["/products"] + x["net_sales"]["/services"])
+    t = model.evaluate(lambda net_sales: net_sales.sel(sales_category="/") == net_sales.sel(sales_category="/products") + net_sales.sel(sales_category="/services"))
     assert t.columns == ["period", "left", "right", "diff", "result"]
     assert [r[0] for r in t.rows] == ["FY2024", "FY2025"]
     assert [r[-1] for r in t.rows] == [True, True]
@@ -321,7 +322,7 @@ def test_jsonl_round_trip(model, tmp_path):
 # -- checks: any comparison, joined with and / or / not -------------------------
 
 def test_inequality_check_runs_per_coord(model):
-    model.add_check("SIGN-1", coords={"sales_category": tm.ANY, "period": tm.ANY}, expect=lambda x: x["net_sales"] >= 0)
+    model.add_check("SIGN-1", coords={"sales_category": tm.ANY, "period": tm.ANY}, expect=lambda net_sales: net_sales >= 0)
     sign = [r for r in model.check().results if r.check.id == "SIGN-1"]
     assert len(sign) == 14 and all(r.passed for r in sign)
     model.set_value("net_sales", {"sales_category": "/products/mac", "period": "FY2025"}, -1, source=SO)
@@ -331,16 +332,16 @@ def test_inequality_check_runs_per_coord(model):
 
 
 def test_and_or_not(model):
-    band = lambda x: x["gross_margin"]["/"] / x["net_sales"]["/"] >= 0.30 and x["gross_margin"]["/"] / x["net_sales"]["/"] <= 0.60
+    band = lambda gross_margin, net_sales: gross_margin.sel(sales_category="/") / net_sales.sel(sales_category="/") >= 0.30 and gross_margin.sel(sales_category="/") / net_sales.sel(sales_category="/") <= 0.60
     check = model.add_check("RANGE-1", coords={"period": tm.ANY}, expect=band)
-    assert repr(check.expect) == ("x['gross_margin']['/'] / x['net_sales']['/'] >= 0.3 and "
-                                  "x['gross_margin']['/'] / x['net_sales']['/'] <= 0.6")
+    assert repr(check.expect) == ("gross_margin.sel(sales_category='/') / net_sales.sel(sales_category='/') >= 0.3 and "
+                                  "gross_margin.sel(sales_category='/') / net_sales.sel(sales_category='/') <= 0.6")
     model.add_check("NOT-1", coords={"period": tm.ANY},
-                    expect=lambda x: not x["net_sales"]["/services"] > x["net_sales"]["/products"])
+                    expect=lambda net_sales: not net_sales.sel(sales_category="/services") > net_sales.sel(sales_category="/products"))
     model.add_check("OR-1", coords={"period": tm.ANY},
-                    expect=lambda x: x["operating_expense"]["/rnd"] > 0 or x["operating_expense"]["/rnd"] == 0)
+                    expect=lambda operating_expense: operating_expense.sel(expense_category="/rnd") > 0 or operating_expense.sel(expense_category="/rnd") == 0)
     model.add_check("CHAIN-1", coords={"period": tm.ANY},
-                    expect=lambda x: 0 <= x["gross_margin"]["/"] / x["net_sales"]["/"] <= 1)
+                    expect=lambda gross_margin, net_sales: 0 <= gross_margin.sel(sales_category="/") / net_sales.sel(sales_category="/") <= 1)
     assert model.check().ok
     t = model.evaluate(band)
     assert t.columns[-1] == "result" and [r[-1] for r in t.rows] == [True, True]
@@ -348,7 +349,7 @@ def test_and_or_not(model):
 
 
 def test_expect_must_be_a_lambda(empty):
-    with pytest.raises(tm.DefinitionError, match="`expect` must be a lambda of x"):
+    with pytest.raises(tm.DefinitionError, match="`expect` must be a lambda returning True or False"):
         empty.add_check("bad", coords={"period": tm.ANY}, expect=empty["net_sales"]["/"])
 
 
@@ -365,10 +366,10 @@ def test_print_model_shows_descriptions_and_attrs(empty):
 def test_rollup_check_reads_each_labels_children(model):
     check = model.add_check("NS-SUM",
         coords={"sales_category": ["/", "/products"], "period": tm.ANY},
-        expect=lambda x: abs(x["net_sales"] - sum(x["net_sales"].sel(sales_category=c)
-                                                  for c in x.children("sales_category"))) <= 0.2)
-    assert repr(check.expect) == ("abs(x['net_sales'] - sum(x['net_sales'].sel(sales_category=c) "
-                                  "for c in x.children('sales_category'))) <= 0.2")
+        expect=lambda net_sales: abs(net_sales - sum(net_sales.sel(sales_category=c)
+                                                  for c in net_sales.children("sales_category"))) <= 0.2)
+    assert repr(check.expect) == ("abs(net_sales - sum(net_sales.sel(sales_category=c) "
+                                  "for c in net_sales.children('sales_category'))) <= 0.2")
     runs = [r for r in model.check().results if r.check.id == "NS-SUM"]
     assert [r.at for r in runs] == [
         {"sales_category": "/", "period": "FY2024"}, {"sales_category": "/", "period": "FY2025"},
@@ -379,22 +380,22 @@ def test_rollup_check_reads_each_labels_children(model):
     model.set_value("net_sales", {"sales_category": "/products/mac", "period": "FY2025"}, 1, source=SO)
     (fail,) = model.check().failures
     assert fail.at == {"sales_category": "/products", "period": "FY2025"}
-    assert "NS-SUM" in repr(model) and "x.children('sales_category')" in repr(model)
+    assert "NS-SUM" in repr(model) and "net_sales.children('sales_category')" in repr(model)
 
 
 def test_check_over_two_dims(model):
     model.add_check("ORD-1",
         coords={"sales_category": ["/products", "/services"], "period": tm.ANY},
-        expect=lambda x: x["net_sales"] <= x["net_sales"]["/"])
+        expect=lambda net_sales: net_sales <= net_sales.sel(sales_category="/"))
     assert model.check().ok
     assert len(model.checks["ORD-1"].runs()) == 4
 
 
 @pytest.mark.parametrize("expect, match", [
-    (lambda sales_category: True, "a check is a lambda of the run, x"),
+    (lambda sales_category: True, "'sales_category' is not an item, an alias or coords"),   # a dim is read via coords
     (lambda *dims: None, r"\*args"),
-    (lambda: None, "exactly one argument"),
-    (lambda x, y: True, "exactly one argument"),
+    (lambda: None, "a formula names the items it reads"),
+    (lambda x, y: True, "'x' is not an item, an alias or coords"),
 ])
 def test_check_lambda_errors(empty, expect, match):
     with pytest.raises(tm.DefinitionError, match=match):
@@ -414,7 +415,7 @@ def test_lag_lead_shift_display(empty):
 def test_lag_check_reads_the_prior_period(model):
     check = model.add_check("GROWTH-1",
         coords={"period": model.dimensions["period"].coords[1:]},
-        expect=lambda x: x["net_sales"]["/"] > x["net_sales"]["/"].lag("period"))
+        expect=lambda net_sales: net_sales.sel(sales_category="/") > net_sales.sel(sales_category="/").lag("period"))
     assert check.runs() == [{"period": "FY2025"}]
     (run,) = [r for r in model.check().results if r.check.id == "GROWTH-1"]
     assert run.passed and (run.lhs, run.rhs) == (416_161, 391_035)
@@ -424,12 +425,12 @@ def test_lag_check_reads_the_prior_period(model):
 def test_lag_past_the_first_label_is_a_definition_error(empty):
     with pytest.raises(tm.DefinitionError, match=r"no period before 'FY2024'.*coords\[1:\]"):
         empty.add_check("bad", coords={"period": tm.ANY},
-                        expect=lambda x: x["net_sales"]["/"] > x["net_sales"]["/"].lag("period"))
+                        expect=lambda net_sales: net_sales.sel(sales_category="/") > net_sales.sel(sales_category="/").lag("period"))
     with pytest.raises(tm.DefinitionError, match=r"no period after 'FY2025'.*coords\[:-1\]"):
         empty.add_check("bad", coords={"period": tm.ANY},
-                        expect=lambda x: x["net_sales"]["/"] < x["net_sales"]["/"].lead("period"))
+                        expect=lambda net_sales: net_sales.sel(sales_category="/") < net_sales.sel(sales_category="/").lead("period"))
     empty.add_check("ok", coords={"period": empty.dimensions["period"].coords[:-1]},
-                    expect=lambda x: x["net_sales"]["/"] < x["net_sales"]["/"].lead("period"))
+                    expect=lambda net_sales: net_sales.sel(sales_category="/") < net_sales.sel(sales_category="/").lead("period"))
 
 
 def test_lag_displays_blank_for_the_first_period(model):
@@ -450,7 +451,7 @@ def _nil_model():
     m.add_dimension("period", ["FY24"])
     m.add_item("cost", ("segment", "period"), dtype=float)
     m.add_check("SUM", coords={"period": tm.ANY},
-                expect=lambda x: x["cost"]["/"] == x["cost"]["/a"] + x["cost"]["/corp"])
+                expect=lambda cost: cost.sel(segment="/") == cost.sel(segment="/a") + cost.sel(segment="/corp"))
     for seg, v in [("/", 5), ("/a", 5)]:
         m.set_value("cost", {"segment": seg, "period": "FY24"}, v, SO)
     return m
@@ -493,8 +494,8 @@ def _formula_model():
     m.add_dimension("period", ["FY24", "FY25"])
     m.add_item("sales", ("period",))
     m.add_item("cogs", ("period",))
-    m.add_item("gm_pct", ("period",), formula=lambda x: (x["sales"] - x["cogs"]) / x["sales"])
-    m.add_check("GM", coords={"period": tm.ANY}, expect=lambda x: x["gm_pct"] >= 0.3)
+    m.add_item("gm_pct", ("period",), formula=lambda cogs, sales: (sales - cogs) / sales)
+    m.add_check("GM", coords={"period": tm.ANY}, expect=lambda gm_pct: gm_pct >= 0.3)
     for p, a, b in [("FY24", 100, 60), ("FY25", 200, 100)]:
         m.set_value("sales", {"period": p}, a, SO)
         m.set_value("cogs", {"period": p}, b, SO)
@@ -508,17 +509,17 @@ def test_formula_item_is_calculated_and_traced():
     r = m.check()
     assert r.ok
     assert [c.item for c in r.results[0].cells] == ["gm_pct", "sales", "cogs"]   # the formula's inputs
-    assert "= (x['sales'] - x['cogs']) / x['sales']" in repr(m)
+    assert "= (sales - cogs) / sales" in repr(m)
 
 
 def test_formula_missing_input_is_missing():
     m = tm.Model()
     m.add_dimension("period", ["FY24"])
     m.add_item("sales", ("period",))
-    m.add_item("double", ("period",), formula=lambda x: x["sales"] * 2)
+    m.add_item("double", ("period",), formula=lambda sales: sales * 2)
     with pytest.raises(tm.MissingValue):
         m.get("double", period="FY24")
-    m.add_check("D", coords={"period": tm.ANY}, expect=lambda x: x["double"] > 0)
+    m.add_check("D", coords={"period": tm.ANY}, expect=lambda double: double > 0)
     assert m.check().table().rows[0][2] == "missing"
 
 
@@ -533,17 +534,17 @@ def test_formula_override_with_set_value(tmp_path):
     m2.add_dimension("period", ["FY24", "FY25"])
     m2.add_item("sales", ("period",))
     m2.add_item("cogs", ("period",))
-    m2.add_item("gm_pct", ("period",), formula=lambda x: (x["sales"] - x["cogs"]) / x["sales"])
+    m2.add_item("gm_pct", ("period",), formula=lambda cogs, sales: (sales - cogs) / sales)
     m2.load_jsonl(path)
     assert m2.entry("gm_pct", period="FY24").overrides_formula
 
 
 @pytest.mark.parametrize("formula, error, match", [
-    (lambda x: x["sales"] > 1, tm.DefinitionError, "open in period"),
+    (lambda sales: sales > 1, tm.DefinitionError, "open in period"),
     (3, tm.DefinitionError, "must be a lambda"),
-    (lambda x: x["sales"], tm.DefinitionError, "open in period"),
-    ("lambda x: x['sales'].sel(period='FY24') +", tm.DefinitionError, "invalid syntax"),
-    (lambda x: x["sale"].sel(period="FY24"), tm.UnknownItem, "'sale' is neither an item nor a label"),
+    (lambda sales: sales, tm.DefinitionError, "open in period"),
+    ("lambda sales: sales.sel(period='FY24') +", tm.DefinitionError, "invalid syntax"),
+    (lambda sale: sale.sel(period="FY24"), tm.DefinitionError, "'sale' is not an item, an alias or coords"),
 ])
 def test_formula_errors(formula, error, match):
     m = tm.Model()
@@ -556,45 +557,45 @@ def test_formula_errors(formula, error, match):
 
 def test_formula_redefinition():
     m = _formula_model()
-    m.add_item("gm_pct", ("period",), formula=lambda x: (x["sales"] - x["cogs"]) / x["sales"])   # same: no-op
+    m.add_item("gm_pct", ("period",), formula=lambda cogs, sales: (sales - cogs) / sales)   # same: no-op
     with pytest.raises(tm.DefinitionError):
-        m.add_item("gm_pct", ("period",), formula=lambda x: x["sales"] / x["cogs"])
+        m.add_item("gm_pct", ("period",), formula=lambda sales, cogs: sales / cogs)
 
 
 def test_is_nil_tells_nil_from_zero():
     m = _nil_model()
-    m.add_check("NIL-1", coords={"period": tm.ANY}, expect=lambda x: x["cost"]["/corp"].is_nil())
+    m.add_check("NIL-1", coords={"period": tm.ANY}, expect=lambda cost: cost.sel(segment="/corp").is_nil())
     assert m.check().table().rows[1][2] == "missing"                    # not entered isn't nil
     m.set_value("cost", {"segment": "/corp", "period": "FY24"}, 0.0, SO)
     assert m.check().table().rows[1][2] == "FAIL"                       # a typed 0 isn't nil
     m.set_value("cost", {"segment": "/corp", "period": "FY24"}, tm.NIL, SO)
     assert m.check().ok
-    assert repr(m.checks["NIL-1"].expect) == "x['cost']['/corp'].is_nil()"
-    assert m.evaluate(lambda x: not x["cost"].is_nil()).rows[-1][-1] is False       # /corp, negated
+    assert repr(m.checks["NIL-1"].expect) == "cost.sel(segment='/corp').is_nil()"
+    assert m.evaluate(lambda cost: not cost.is_nil()).rows[-1][-1] is False       # /corp, negated
 
 
 def test_warning_checks_dont_fail_the_report():
     m = _formula_model()
-    m.add_check("GM-HIGH", coords={"period": tm.ANY}, expect=lambda x: x["gm_pct"] >= 0.45, severity="warning")
+    m.add_check("GM-HIGH", coords={"period": tm.ANY}, expect=lambda gm_pct: gm_pct >= 0.45, severity="warning")
     r = m.check()
     assert r.ok and len(r.failures) == 1 and len(r.warnings) == 1 and r.errors == []
     assert "warn" in [row[2] for row in r.table().rows]
     assert r.table().title.endswith("1 warning")
     assert "(warning)" in repr(m)
-    m.add_check("GM-LOW", coords={"period": tm.ANY}, expect=lambda x: x["gm_pct"] >= 0.45)
+    m.add_check("GM-LOW", coords={"period": tm.ANY}, expect=lambda gm_pct: gm_pct >= 0.45)
     assert not m.check().ok
     with pytest.raises(tm.DefinitionError, match="severity"):
-        m.add_check("X", coords={"period": tm.ANY}, expect=lambda x: x["gm_pct"] >= 0, severity="info")
+        m.add_check("X", coords={"period": tm.ANY}, expect=lambda gm_pct: gm_pct >= 0, severity="info")
 
 
 def test_save_and_load_round_trip(tmp_path, model):
     model.add_check("ROLLUP", coords={"sales_category": ["/", "/products"], "period": tm.ANY},
-                    expect=lambda x: abs(x["net_sales"] - sum(
-                        x["net_sales"].sel(sales_category=c) for c in x.children("sales_category"))) <= 1)
+                    expect=lambda net_sales: abs(net_sales - sum(
+                        net_sales.sel(sales_category=c) for c in net_sales.children("sales_category"))) <= 1)
     model.add_check("GROWTH", coords={"period": model.dimensions["period"].coords[1:]},
-                    expect=lambda x: x["net_sales"]["/"] >= x["net_sales"]["/"].lag("period"),
+                    expect=lambda net_sales: net_sales.sel(sales_category="/") >= net_sales.sel(sales_category="/").lag("period"),
                     severity="warning", description="grows")
-    model.add_item("growth", ("period",), formula=lambda x: x["net_sales"]["/"] / x["net_sales"]["/"].lag("period") - 1)
+    model.add_item("growth", ("period",), formula=lambda net_sales: net_sales.sel(sales_category="/") / net_sales.sel(sales_category="/").lag("period") - 1)
     model.save(tmp_path / "m.json")
     model.to_jsonl(tmp_path / "v.jsonl")
     loaded = tm.load(tmp_path / "m.json")
@@ -607,7 +608,7 @@ def test_save_and_load_round_trip(tmp_path, model):
     saved = loaded.to_dict()
     assert {c["id"]: c["coords"] for c in saved["checks"]}["ROLLUP"]["period"] == "ANY"
     assert {c["id"]: c["expect"] for c in saved["checks"]}["GROWTH"] == (
-        "lambda x: x['net_sales']['/'] >= x['net_sales']['/'].lag('period')")
+        "lambda net_sales: net_sales.sel(sales_category='/') >= net_sales.sel(sales_category='/').lag('period')")
     assert loaded.to_dict() == tm.Model.from_dict(loaded.to_dict()).to_dict()   # load -> save is stable
 
 
@@ -616,10 +617,11 @@ def test_save_and_load_round_trip(tmp_path, model):
     ("net_sales.__class__", tm.DefinitionError, "not part of the expression grammar"),
     ("(lambda: 1)()", tm.DefinitionError, "not part of the expression grammar"),
     ("net_sales['/'].evaluate_table()", tm.DefinitionError, "can't use .evaluate_table"),
-    ("open_file", tm.UnknownItem, "'open_file' is neither an item"),
+    ("open_file", tm.DefinitionError, "'open_file' is not an item, an alias or coords"),
     ("abs(1) <", tm.DefinitionError, "can't read expression"),
-    ("lambda x: x._model", tm.DefinitionError, "attributes starting with _"),
-    ("lambda x: __import__('os')", tm.DefinitionError, "isn't a function a formula may call"),
+    ("lambda net_sales: net_sales._model", tm.DefinitionError, "attributes starting with _"),
+    ("lambda x: x['net_sales'] * 2", tm.DefinitionError, "formulas name their inputs.*write lambda net_sales: net_sales \\* 2"),
+    ("lambda coords: __import__('os')", tm.DefinitionError, "isn't a function a formula may call"),
 ])
 def test_load_reads_only_formulas(model, text, error, match):
     data = model.to_dict()
@@ -644,7 +646,7 @@ def test_repr_uses_sel_when_a_label_is_in_two_dims():
     cell = m["v"].sel(a="x")
     assert repr(cell) == "v.sel(a='x')"
     from tracemodel.convert import from_text
-    assert from_text(repr(cell)) == "lambda x: x['v'].sel(a='x')"
+    assert from_text(repr(cell)) == "lambda v: v.sel(a='x')"
 
 
 def _projection_model():
@@ -665,7 +667,7 @@ def test_formula_reads_its_own_earlier_cells():
     assert m.get("revenue", period="FY2027") == pytest.approx(416_161 * 1.03 ** 2)
     assert repr(m.items["revenue"].formula) == "revenue.lag('period') * 1.03"
     m.add_check("G", coords={"period": m.dimensions["period"].coords[1:]},
-                expect=lambda x: x["revenue"] >= x["revenue"].lag("period"))
+                expect=lambda revenue: revenue >= revenue.lag("period"))
     run = next(r for r in m.check().results if r.at == {"period": "FY2027"})
     assert [c.coords["period"] for c in run.cells] == ["FY2027", "FY2026", "FY2025"]   # back to the actuals
 
@@ -685,15 +687,15 @@ def test_cell_formula_with_set_value():
     assert m.get("fee", contract="C-104", period="FY2026") == pytest.approx(112.2)
     assert m.get("fee", contract="C-104", period="FY2027") == pytest.approx(112.2 * 1.02)  # item formula after
     assert m.get("fee", contract="C-101", period="FY2026") == pytest.approx(104.04)
-    m.set_value("fee", {"contract": "C-101", "period": "FY2025"}, "lambda x: x['fee']['C-104'] * 2", SO)  # or its text
+    m.set_value("fee", {"contract": "C-101", "period": "FY2025"}, "lambda fee: fee.sel(contract='C-104') * 2", SO)  # or its text
     assert m.get("fee", contract="C-101", period="FY2025") == pytest.approx(204)
     assert "= fee.lag('period') * 1.1" in str(m.entry("fee"))
 
 
 @pytest.mark.parametrize("make", [
-    lambda m: m.add_item("x", ("period",), formula=lambda x: x.lag("period") + x.lead("period")),
+    lambda m: m.add_item("z", ("period",), formula=lambda z: z.lag("period") + z.lead("period")),
     lambda m: m.add_item("y", ("period",), formula=lambda y: y * 2),
-    lambda m: m.set_value("revenue", {"period": "FY2026"}, lambda x: x.lead("period"), SO),
+    lambda m: m.set_value("revenue", {"period": "FY2026"}, lambda revenue: revenue.lead("period"), SO),
 ])
 def test_circular_formulas_are_rejected(make):
     m = _projection_model()
@@ -719,9 +721,9 @@ def test_projection_save_and_load(tmp_path):
 
 def test_add_coords_appends_and_reexpands_any_checks(tmp_path):
     m = _projection_model()
-    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda x: x["revenue"] >= 0)
-    m.add_check("FIRST2", coords={"period": ["FY2024", "FY2025"]}, expect=lambda x: x["revenue"] >= 0)
-    m.add_check("FEE", coords={"contract": tm.ANY, "period": tm.ANY}, expect=lambda x: x["fee"] >= 0)
+    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda revenue: revenue >= 0)
+    m.add_check("FIRST2", coords={"period": ["FY2024", "FY2025"]}, expect=lambda revenue: revenue >= 0)
+    m.add_check("FEE", coords={"contract": tm.ANY, "period": tm.ANY}, expect=lambda fee: fee >= 0)
     m.add_coords("period", [("FY2028", "Fiscal 2028", {"kind": "forecast"}), "FY2029"])
     assert m.dimensions["period"].coords[-2:] == ("FY2028", "FY2029")
     assert m.dimensions["period"]["FY2028"].attrs == {"kind": "forecast"}
@@ -745,8 +747,8 @@ def test_add_coords_to_a_hierarchy_needs_the_parent():
 
 def test_add_coords_reexpands_loaded_checks(tmp_path):
     m = _projection_model()
-    m.add_check("FEE", coords={"contract": tm.ANY, "period": tm.ANY}, expect=lambda x: x["fee"] >= 0)
-    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda x: x["revenue"] >= 0)
+    m.add_check("FEE", coords={"contract": tm.ANY, "period": tm.ANY}, expect=lambda fee: fee >= 0)
+    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda revenue: revenue >= 0)
     m.save(tmp_path / "m.json")
     loaded = tm.load(tmp_path / "m.json")
     loaded.add_coords("period", ["FY2028"])
@@ -776,7 +778,7 @@ def test_long_chains_are_linear():
     m = tm.Model()
     m.add_dimension("period", [f"P{i:03}" for i in range(300)])
     m.add_item("a", ("period",), formula=lambda a: a.lag("period") * 1.001)
-    m.add_item("b", ("period",), formula=lambda b: b.lag("period") + b["a"] + b["a"].lag("period"))
+    m.add_item("b", ("period",), formula=lambda b, a: b.lag("period") + a + a.lag("period"))
     m.set_value("a", {"period": "P000"}, 1, SO)
     m.set_value("b", {"period": "P000"}, 0, SO)
     assert m.get("b", period="P299") > 0                            # would take ~2^300 steps uncached
@@ -786,14 +788,14 @@ def test_transaction_defers_cycle_checks_to_commit():
     m = tm.Model()
     m.add_dimension("period", ["FY2025", "FY2026"])
     m.add_item("a", ("period",), formula=lambda a: a.lag("period"))
-    m.add_item("b", ("period",), formula=lambda x: x["a"] * 2)
+    m.add_item("b", ("period",), formula=lambda a: a * 2)
     m.set_value("a", {"period": "FY2025"}, 1, SO)
     # outside a transaction, a formula that loops for now is rejected at once
     with pytest.raises(tm.DefinitionError, match="circular"):
-        m.set_value("a", {"period": "FY2026"}, lambda x: x["b"] + 1, SO)
+        m.set_value("a", {"period": "FY2026"}, lambda b: b + 1, SO)
     # inside one, the loop only has to be gone by commit
     with m.transaction():
-        m.set_value("a", {"period": "FY2026"}, lambda x: x["b"] + 1, SO)     # a -> b -> a, for now
+        m.set_value("a", {"period": "FY2026"}, lambda b: b + 1, SO)     # a -> b -> a, for now
         m.set_value("b", {"period": "FY2026"}, 10, SO)                       # b entered: the loop is gone
     assert m.get("a", period="FY2026") == 11
 
@@ -801,15 +803,15 @@ def test_transaction_defers_cycle_checks_to_commit():
 def test_a_formula_may_read_an_item_added_later_in_a_transaction():
     m = tm.Model()
     m.add_dimension("period", ["FY2025", "FY2026"])
-    with pytest.raises(tm.UnknownItem, match="'later' is neither an item"):
-        m.add_item("early", ("period",), formula=lambda x: x["later"] + 1)
+    with pytest.raises(tm.DefinitionError, match="'later' is not an item, an alias or coords"):
+        m.add_item("early", ("period",), formula=lambda later: later + 1)
     assert "early" not in m.items
     with m.transaction():
-        m.add_item("early", ("period",), formula=lambda x: x["later"] + 1)
-        m.add_item("later", ("period",), formula=lambda x: 2)
+        m.add_item("early", ("period",), formula=lambda later: later + 1)
+        m.add_item("later", ("period",), formula=lambda coords: 2)
     assert m.get("early", period="FY2026") == 3
-    with pytest.raises(tm.UnknownItem), m.transaction():
-        m.add_item("orphan", ("period",), formula=lambda x: x["never"])
+    with pytest.raises(tm.DefinitionError, match="'never' is not an item"), m.transaction():
+        m.add_item("orphan", ("period",), formula=lambda never: never)
     assert "orphan" not in m.items
 
 
@@ -819,7 +821,7 @@ def test_transaction_rolls_back_on_failed_commit_or_exception():
     with pytest.raises(tm.DefinitionError, match="circular"), m.transaction():
         m.add_coords("period", ["FY2028"])
         m.set_value("revenue", {"period": "FY2024"}, 1, SO)
-        m.set_value("revenue", {"period": "FY2026"}, lambda x: x.lead("period"), SO)
+        m.set_value("revenue", {"period": "FY2026"}, lambda revenue: revenue.lead("period"), SO)
     assert (repr(m), len(m), m.get("revenue", period="FY2027")) == before
     with pytest.raises(ZeroDivisionError), m.transaction():
         m.set_value("revenue", {"period": "FY2024"}, 1, SO)
@@ -840,7 +842,7 @@ def test_one_transaction_at_a_time_and_reads_inside_see_changes():
             m.transaction()
         m.set_value("revenue", {"period": "FY2025"}, 500_000, SO)
         assert m.get("revenue", period="FY2026") == pytest.approx(515_000)
-        m.set_value("revenue", {"period": "FY2026"}, lambda x: x.lead("period"), SO)
+        m.set_value("revenue", {"period": "FY2026"}, lambda revenue: revenue.lead("period"), SO)
         with pytest.raises(tm.DefinitionError, match="circular formula at"):  # read while looping
             m.get("revenue", period="FY2026")
         m.set_value("revenue", {"period": "FY2026"}, 1, SO)
@@ -876,61 +878,61 @@ def _cash_model():
 
 def test_function_formula_runs_per_cell_with_plain_python():
     m = _cash_model()
-    m.add_item("revolver", ("period",), formula=lambda x: max(0, FLOOR - x["cash"]))
-    m.add_item("tax", ("period",), formula=lambda x: (x["cash"] - 30_000) * 0.2 if x["cash"] > 30_000 else 0)
-    m.add_item("label", ("period",), formula=lambda x: 1 if x.coords["period"] == "FY2027" else 0)
+    m.add_item("revolver", ("period",), formula=lambda cash: max(0, FLOOR - cash))
+    m.add_item("tax", ("period",), formula=lambda cash: (cash - 30_000) * 0.2 if cash > 30_000 else 0)
+    m.add_item("label", ("period",), formula=lambda coords: 1 if coords["period"] == "FY2027" else 0)
     assert m.table("revolver").rows[0][1:] == [0, 7_000, 0]
     assert m.table("tax").rows[0][1:] == [2_000, 0, 0]
     assert m.table("label").rows[0][1:] == [0, 1, 0]
-    assert "= max(0, FLOOR - x['cash'])" in repr(m)
-    m.add_check("RV", coords={"period": tm.ANY}, expect=lambda x: x["revolver"] >= 0)
+    assert "= max(0, FLOOR - cash)" in repr(m)
+    m.add_check("RV", coords={"period": tm.ANY}, expect=lambda revolver: revolver >= 0)
     run = m.check().results[1]
     assert [(c.item, c.value) for c in run.cells] == [("revolver", 7_000), ("cash", 18_000)]
 
 
 def test_formula_text_and_add_time_checks():
     m = _cash_model()
-    m.add_item("spare", ("period",), formula=lambda x: x["cash"] - FLOOR)
-    m.add_item("grow", ("period",), formula=lambda g: g.lag("period") * 1.03)
-    assert repr(m.items["spare"].formula) == "x['cash'] - FLOOR"
+    m.add_item("spare", ("period",), formula=lambda cash: cash - FLOOR)
+    m.add_item("grow", ("period",), formula=lambda grow: grow.lag("period") * 1.03)
+    assert repr(m.items["spare"].formula) == "cash - FLOOR"
     assert m.items["spare"].formula.env == {"FLOOR": 25_000}
-    assert repr(m.items["grow"].formula) == "g.lag('period') * 1.03"
+    assert repr(m.items["grow"].formula) == "grow.lag('period') * 1.03"
     with pytest.raises(tm.DefinitionError, match="circular"):           # every formula is checked when added
-        m.add_item("bad", ("period",), formula=lambda b: b * 2)
+        m.add_item("bad", ("period",), formula=lambda bad: bad * 2)
     with pytest.raises(tm.DefinitionError, match="circular"):           # both arms of a branch count
-        m.add_item("worse", ("period",), formula=lambda x: x["cash"] if x["cash"] > 0 else x["worse"])
+        m.add_item("worse", ("period",), formula=lambda cash, worse: cash if cash > 0 else worse)
 
 
 def test_function_formula_missing_input_and_cell_formula():
     m = _cash_model()
     m.add_item("debt", ("period",))
-    m.add_item("net", ("period",), formula=lambda x: max(0, x["cash"] - x["debt"]))
+    m.add_item("net", ("period",), formula=lambda cash, debt: max(0, cash - debt))
     assert m.table("net").rows[0][1:] == [None, None, None]                   # debt not entered
     m.set_value("debt", {"period": "FY2027"}, 20_000, SO)
-    m.set_value("net", {"period": "FY2028"}, lambda x: min(x["cash"], 1_000), SO)   # a cell formula
+    m.set_value("net", {"period": "FY2028"}, lambda cash: min(cash, 1_000), SO)   # a cell formula
     assert m.table("net").rows[0][1:] == [None, 0, 1_000]
-    assert "= min(x['cash'], 1000)" in str(m.entry("net"))
+    assert "= min(cash, 1000)" in str(m.entry("net"))
 
 
 def test_function_formula_long_chain_and_loop():
     m = tm.Model()
     m.add_dimension("period", [f"P{i:04}" for i in range(2_000)])
-    m.add_item("a", ("period",), formula=lambda x: max(0, x.lag("period") + 1))
+    m.add_item("a", ("period",), formula=lambda a: max(0, a.lag("period") + 1))
     m.set_value("a", {"period": "P0000"}, 0, SO)
     assert m.get("a", period="P1999") == 1_999
     with pytest.raises(tm.DefinitionError, match="circular formula"):     # reads itself
-        m.add_item("b", ("period",), formula=lambda x: max(0, x["b"] + 1))
+        m.add_item("b", ("period",), formula=lambda b: max(0, b + 1))
 
 
 def test_formulas_save_and_load_without_allow_code(tmp_path):
     m = _cash_model()
-    m.add_item("revolver", ("period",), formula=lambda x: max(0, FLOOR - x["cash"]))
-    m.add_item("log_cash", ("period",), formula=lambda x: math.log(x["cash"]) if x["cash"] > 0 else 0)
-    m.set_value("revolver", {"period": "FY2028"}, lambda x: min(FLOOR, x["cash"]), SO)
+    m.add_item("revolver", ("period",), formula=lambda cash: max(0, FLOOR - cash))
+    m.add_item("log_cash", ("period",), formula=lambda cash: math.log(cash) if cash > 0 else 0)
+    m.set_value("revolver", {"period": "FY2028"}, lambda cash: min(FLOOR, cash), SO)
     m.save(tmp_path / "m.json")
     m.to_jsonl(tmp_path / "v.jsonl")
     saved = (tmp_path / "m.json").read_text()
-    assert '"formula": "lambda x: max(0, FLOOR - x[\'cash\'])"' in saved and '"FLOOR": 25000' in saved
+    assert '"formula": "lambda cash: max(0, FLOOR - cash)"' in saved and '"FLOOR": 25000' in saved
     loaded = tm.load(tmp_path / "m.json")
     loaded.load_jsonl(tmp_path / "v.jsonl")
     assert str(loaded.table("revolver")) == str(m.table("revolver"))
@@ -943,10 +945,10 @@ def test_formula_that_cannot_be_written_down():
     m = _cash_model()
     helper = object()
     with pytest.raises(tm.DefinitionError, match="uses 'helper'"):        # refused when added, not when saved
-        m.add_item("odd", ("period",), formula=lambda x: max(0, x["cash"]) if helper else 0)
+        m.add_item("odd", ("period",), formula=lambda cash: max(0, cash) if helper else 0)
     with pytest.raises(tm.DefinitionError, match="source isn't available"):
-        m.add_item("f", ("period",), formula=eval('lambda x: max(0, x["cash"])'))   # no source file
-    m.add_item("f", ("period",), formula='lambda x: max(0, x["cash"])')           # its text works
+        m.add_item("f", ("period",), formula=eval('lambda cash: max(0, cash)'))   # no source file
+    m.add_item("f", ("period",), formula='lambda cash: max(0, cash)')           # its text works
     assert m.get("f", period="FY2026") == 40_000
 
 
@@ -954,7 +956,7 @@ def _actuals_and_forecast():
     m = tm.Model()
     m.add_dimension("period", [("FY2024", None, {"kind": "actual"}), ("FY2025", None, {"kind": "actual"}),
                                ("FY2026", None, {"kind": "forecast"})])
-    m.add_item("revenue", ("period",), formula=lambda r: r.lag("period") * 1.03)
+    m.add_item("revenue", ("period",), formula=lambda revenue: revenue.lag("period") * 1.03)
     m.add_item("notes", ("period",))                           # reported detail, never forecast
     for p, v in [("FY2024", 391_035), ("FY2025", 416_161)]:
         m.set_value("revenue", {"period": p}, v, SO)
@@ -964,8 +966,8 @@ def _actuals_and_forecast():
 def test_check_coords_filter_by_attrs():
     m = _actuals_and_forecast()
     FORECAST = tm.filter_by_attrs(kind="forecast")
-    m.add_check("FC-POS", coords={"period": FORECAST}, expect=lambda x: x["revenue"] > 0)
-    m.add_check("NOTES", coords={"period": tm.filter_by_attrs(kind="actual")}, expect=lambda x: x["notes"] >= 0)
+    m.add_check("FC-POS", coords={"period": FORECAST}, expect=lambda revenue: revenue > 0)
+    m.add_check("NOTES", coords={"period": tm.filter_by_attrs(kind="actual")}, expect=lambda notes: notes >= 0)
     assert [r["period"] for r in m.checks["FC-POS"].runs()] == ["FY2026"]
     assert "per period (kind=forecast)" in repr(m)
     m.add_coords("period", [("FY2027", None, {"kind": "forecast"}), ("FY2028", None, {"kind": "plan"})])
@@ -977,8 +979,8 @@ def test_check_coords_filter_by_attrs():
 
 def test_report_filter():
     m = _actuals_and_forecast()
-    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda x: x["revenue"] > 0)
-    m.add_check("NOTES", coords={"period": tm.ANY}, expect=lambda x: x["notes"] >= 0)    # missing in every year
+    m.add_check("POS", coords={"period": tm.ANY}, expect=lambda revenue: revenue > 0)
+    m.add_check("NOTES", coords={"period": tm.ANY}, expect=lambda notes: notes >= 0)    # missing in every year
     report = m.check()
     assert not report.ok
     forecast = report.filter(check="POS", period=tm.filter_by_attrs(kind="forecast"))
@@ -991,7 +993,7 @@ def test_report_filter():
 
 def test_filter_by_attrs_saves_and_loads(tmp_path):
     m = _actuals_and_forecast()
-    m.add_check("FC-POS", coords={"period": tm.filter_by_attrs(kind="forecast")}, expect=lambda x: x["revenue"] > 0)
+    m.add_check("FC-POS", coords={"period": tm.filter_by_attrs(kind="forecast")}, expect=lambda revenue: revenue > 0)
     m.save(tmp_path / "m.json")
     assert '"coords": {"period": {"filter_by_attrs": {"kind": "forecast"}}}' in (tmp_path / "m.json").read_text()
     loaded = tm.load(tmp_path / "m.json")
@@ -999,7 +1001,7 @@ def test_filter_by_attrs_saves_and_loads(tmp_path):
     assert [r["period"] for r in loaded.checks["FC-POS"].runs()] == ["FY2026", "FY2027"]
 
 
-def test_x_attrs_lets_one_item_formula_cover_forecast_lines():
+def test_attrs_lets_one_item_formula_cover_forecast_lines():
     m = tm.Model()
     m.add_dimension("period", [("FY2025", None, {"kind": "actual"}), ("FY2026", None, {"kind": "forecast"})])
     m.add_dimension("bs_line", tm.Hierarchy(["/current", "/current/receivables", "/current/inventory", "/other"]))
@@ -1009,10 +1011,12 @@ def test_x_attrs_lets_one_item_formula_cover_forecast_lines():
         m.set_value("sales", {"period": p}, s_, SO)
         m.set_value("cogs", {"period": p}, c, SO)
     m.add_item("bs", ("bs_line", "period"),
-               formula=lambda x: None if x.attrs("period")["kind"] != "forecast"
-               else x["sales"] * 30 / 365 if x.coords["bs_line"] == "/current/receivables"
-               else x["cogs"] * 73 / 365 if x.coords["bs_line"] == "/current/inventory"
-               else x["/current/receivables"] + x["/current/inventory"] if x.coords["bs_line"] == "/current"
+               formula=lambda bs, sales, cogs, coords: None if bs.attrs("period")["kind"] != "forecast"
+               else sales * 30 / 365 if coords["bs_line"] == "/current/receivables"
+               else cogs * 73 / 365 if coords["bs_line"] == "/current/inventory"
+               # its children: bs.sel(bs_line="/current/receivables") would read, by read pattern, that cell's own
+               # cell too (the patterns don't weigh the branch on coords), which the loop check refuses
+               else sum(bs.sel(bs_line=c) for c in bs.children("bs_line")) if coords["bs_line"] == "/current"
                else None)
     m.set_value("bs", {"bs_line": "/current/receivables", "period": "FY2025"}, 31, SO)
     t = {row[0]: row[1:] for row in m.table("bs").rows}
@@ -1020,8 +1024,8 @@ def test_x_attrs_lets_one_item_formula_cover_forecast_lines():
     assert t["/current/inventory"] == [None, 80]                 # no actual entered: missing, not forecast
     assert t["/current"] == [None, 140]
     assert t["/other"] == [None, None]
-    with pytest.raises(tm.DefinitionError, match="has no 'year' label"):
-        m.add_item("bad", ("period",), formula=lambda x: 1 if x.attrs("year") else 0)
+    with pytest.raises(tm.DefinitionError, match="no dimension 'year'"):
+        m.add_item("bad", ("period",), formula=lambda bad: 1 if bad.attrs("year") else 0)
         m.get("bad", period="FY2025")
 
 
@@ -1032,20 +1036,20 @@ def test_int_item_formula_results_must_be_whole():
     m.add_item("price", ("period",))
     m.set_value("buyback", {"period": "FY2026"}, 10_000.0, SO)
     m.set_value("price", {"period": "FY2026"}, 3.0, SO)
-    m.add_item("shares", ("period",), dtype=int, formula=lambda x: x["buyback"] / x["price"])
+    m.add_item("shares", ("period",), dtype=int, formula=lambda buyback, price: buyback / price)
     with pytest.raises(tm.DefinitionError, match=r"shares\[period=FY2026\] is int, .* gave 3333.33"):
         m.get("shares", period="FY2026")
     m2 = tm.Model()
     m2.add_dimension("period", ["FY2026"])
     m2.add_item("a", ("period",))
     m2.set_value("a", {"period": "FY2026"}, 0.1, SO)
-    m2.add_item("tenths", ("period",), dtype=int, formula=lambda x: (x["a"] * 3 + 0.7) * 10)   # 9.999999999999998
+    m2.add_item("tenths", ("period",), dtype=int, formula=lambda a: (a * 3 + 0.7) * 10)   # 9.999999999999998
     assert m2.get("tenths", period="FY2026") == 10 and isinstance(m2.get("tenths", period="FY2026"), int)
-    m2.add_item("rounded", ("period",), dtype=int, formula=lambda x: round(x["a"] * 12_345))
+    m2.add_item("rounded", ("period",), dtype=int, formula=lambda a: round(a * 12_345))
     assert m2.get("rounded", period="FY2026") == 1_234
 
 
-# == checks with plain Python: expect=lambda x: ... ===========================
+# == checks with plain Python: expect=lambda margin: ... =====================
 
 def _margins():
     m = tm.Model()
@@ -1060,25 +1064,25 @@ def _margins():
 
 def test_value_check_pass_and_fail_with_plain_python():
     m = _margins()
-    m.add_check("MARGIN", coords={"period": ["FY2024", "FY2025"]}, expect=lambda x: 0 <= x["margin"] <= 1)
+    m.add_check("MARGIN", coords={"period": ["FY2024", "FY2025"]}, expect=lambda margin: 0 <= margin <= 1)
     by_period = {r.at["period"]: r for r in m.check().results}
     assert by_period["FY2024"].passed and not by_period["FY2025"].passed
     r = by_period["FY2025"]
     assert (r.lhs, r.rhs, r.diff) == (None, None, None)          # a chained comparison has no two sides
     assert [(c.item, c.coords, c.value) for c in r.cells] == [("margin", {"period": "FY2025"}, 1.2)]
     explained = m.check().explain("MARGIN")
-    assert "0 <= x['margin'] <= 1" in explained and "margin[period=FY2025] = 1.2" in explained
-    assert "0 <= x['margin'] <= 1" in repr(m)
+    assert "0 <= margin <= 1" in explained and "margin[period=FY2025] = 1.2" in explained
+    assert "0 <= margin <= 1" in repr(m)
 
 
 def test_value_check_and_or_max_if_else_and_coords():
     m = _margins()
     m.set_value("cash", {"period": "FY2024"}, 10, SO)
     m.add_check("MIX", coords={"period": ["FY2024"]},
-                expect=lambda x: (x["margin"] > 0 and x["cash"] > 0) or not x["cash"] >= 0)
+                expect=lambda margin, cash: (margin > 0 and cash > 0) or not cash >= 0)
     m.add_check("BRANCH", coords={"period": tm.ANY},
-                expect=lambda x: True if x.attrs("period")["kind"] == "forecast"
-                else max(0, x["margin"]) <= 1 and x.coords["period"].startswith("FY"))
+                expect=lambda margin, coords: True if margin.attrs("period")["kind"] == "forecast"
+                else max(0, margin) <= 1 and coords["period"].startswith("FY"))
     report = m.check()
     assert report.filter(check="MIX").ok
     assert [r.passed for r in report.filter(check="BRANCH").results] == [True, False, True]
@@ -1086,7 +1090,7 @@ def test_value_check_and_or_max_if_else_and_coords():
 
 def test_a_single_comparison_reports_left_and_right():
     m = _margins()
-    m.add_check("POS", coords={"period": ["FY2024"]}, expect=lambda x: x["margin"] >= 0)
+    m.add_check("POS", coords={"period": ["FY2024"]}, expect=lambda margin: margin >= 0)
     assert m.checks["POS"].expect.rule == ">="
     r = m.check().results[0]
     assert r.passed and (r.lhs, r.rhs) == (0.46, 0)
@@ -1094,7 +1098,7 @@ def test_a_single_comparison_reports_left_and_right():
 
 def test_value_check_missing_cell_fails_and_is_listed():
     m = _margins()
-    m.add_check("CASH", coords={"period": tm.ANY}, expect=lambda x: x["cash"] >= 0 or x["margin"] > 0)
+    m.add_check("CASH", coords={"period": tm.ANY}, expect=lambda cash, margin: cash >= 0 or margin > 0)
     r = m.check().results[0]
     assert not r.passed and [(c.item, c.value) for c in r.missing] == [("cash", None)]
     assert "missing" in str(m.check())
@@ -1102,21 +1106,21 @@ def test_value_check_missing_cell_fails_and_is_listed():
 
 def test_value_check_non_bool_or_exception_fails_with_the_error():
     m = _margins()
-    m.add_check("NUM", coords={"period": ["FY2024"]}, expect=lambda x: x["margin"] * 2 if x.coords else 0)
-    m.add_check("BOOM", coords={"period": ["FY2024"]}, expect=lambda x: x["margin"] / 0 > 1 or x.coords)
+    m.add_check("NUM", coords={"period": ["FY2024"]}, expect=lambda margin, coords: margin * 2 if coords else 0)
+    m.add_check("BOOM", coords={"period": ["FY2024"]}, expect=lambda margin, coords: margin / 0 > 1 or coords)
     by_id = {r.check.id: r for r in m.check().results}
     assert not by_id["NUM"].passed and "must return True or False" in by_id["NUM"].error
     assert not by_id["BOOM"].passed and by_id["BOOM"].error.startswith("ZeroDivisionError")
     assert "error: ZeroDivisionError" in m.check().explain("BOOM")
-    with pytest.raises(tm.UnknownItem, match="no item 'margn'"):              # a typo is caught when added
-        m.add_check("TYPO", coords={"period": ["FY2024"]}, expect=lambda x: x["margn"] > 0 or x.coords)
+    with pytest.raises(tm.DefinitionError, match="'margn' is not an item"):  # a typo is caught when added
+        m.add_check("TYPO", coords={"period": ["FY2024"]}, expect=lambda margn, coords: margn > 0 or coords)
 
 
 def test_a_dim_named_x_is_fine():
     m = tm.Model()
     m.add_dimension("x", ["a", "b"])
     m.add_item("v", ("x",))
-    m.add_check("X", coords={"x": tm.ANY}, expect=lambda x: x["v"] >= 0)
+    m.add_check("X", coords={"x": tm.ANY}, expect=lambda v: v >= 0)
     m.set_value("v", {"x": "a"}, 1, SO)
     m.set_value("v", {"x": "b"}, -1, SO)
     assert [r.passed for r in m.check().results] == [True, False]
@@ -1125,7 +1129,7 @@ def test_a_dim_named_x_is_fine():
 def test_value_check_follows_add_coords_and_filter_by_attrs():
     m = _margins()
     m.add_check("FC", coords={"period": tm.filter_by_attrs(kind="forecast")},
-                expect=lambda x: not x["margin"] >= 1)
+                expect=lambda margin: not margin >= 1)
     m.add_coords("period", [("FY2027", None, {"kind": "forecast"})])
     assert [r["period"] for r in m.checks["FC"].runs()] == ["FY2026", "FY2027"]
     m.set_value("margin", {"period": "FY2027"}, 0.5, SO)
@@ -1135,7 +1139,7 @@ def test_value_check_follows_add_coords_and_filter_by_attrs():
 def test_value_check_warning_severity():
     m = _margins()
     m.add_check("SANE", coords={"period": ["FY2024", "FY2025"]}, severity="warning",
-                expect=lambda x: 0 <= x["margin"] <= 1)
+                expect=lambda margin: 0 <= margin <= 1)
     report = m.check()
     assert report.ok and [r.at["period"] for r in report.warnings] == ["FY2025"]
     assert "warn" in str(report)
@@ -1144,11 +1148,11 @@ def test_value_check_warning_severity():
 def test_check_save_and_load(tmp_path):
     m = _margins()
     LIMIT = 1
-    m.add_check("MARGIN", coords={"period": tm.ANY}, expect=lambda x: 0 <= x["margin"] <= LIMIT)
+    m.add_check("MARGIN", coords={"period": tm.ANY}, expect=lambda margin: 0 <= margin <= LIMIT)
     m.save(tmp_path / "m.json")
     data = json.loads((tmp_path / "m.json").read_text())
     saved = data["checks"][0]
-    assert (saved["expect"], saved["env"]) == ("lambda x: 0 <= x['margin'] <= LIMIT", {"LIMIT": 1})
+    assert (saved["expect"], saved["env"]) == ("lambda margin: 0 <= margin <= LIMIT", {"LIMIT": 1})
     loaded = tm.load(tmp_path / "m.json")
     for p, v in [("FY2024", 0.46), ("FY2025", 1.2), ("FY2026", 0.3)]:
         loaded.set_value("margin", {"period": p}, v, SO)
@@ -1170,10 +1174,10 @@ def _quarters():
 
 def test_check_run_that_cant_be_calculated_fails_instead_of_raising():
     m = _quarters()
-    m.add_item("growth", ["period"], formula=lambda x: x["rev"] / x["rev"].lag("period") - 1)
-    m.add_item("thirds", ["period"], dtype=int, formula=lambda x: x["rev"] / 3)
-    m.add_check("G", coords={"period": tm.ANY}, expect=lambda x: x["growth"] < 1)
-    m.add_check("T", coords={"period": ["Q2"]}, expect=lambda x: x["thirds"] > 0)
+    m.add_item("growth", ["period"], formula=lambda rev: rev / rev.lag("period") - 1)
+    m.add_item("thirds", ["period"], dtype=int, formula=lambda rev: rev / 3)
+    m.add_check("G", coords={"period": tm.ANY}, expect=lambda growth: growth < 1)
+    m.add_check("T", coords={"period": ["Q2"]}, expect=lambda thirds: thirds > 0)
     report = m.check()
     assert [r.passed for r in report.filter(check="G").results] == [False, True, True]
     assert [c.item for c in report.filter(check="G").results[0].missing] == ["growth"]  # Q1 has no Q0
@@ -1186,8 +1190,8 @@ def test_function_formula_branching_on_labels_or_cells_runs_per_cell():
     for p, v in [("Q1", 0), ("Q2", 1), ("Q3", 1)]:
         m.set_value("flag", {"period": p}, v, SO)
     m.add_item("q3_double", ["period"],
-               formula=lambda x: x["rev"] * 2 if x.coords["period"] == "Q3" else x["rev"])
-    m.add_item("flagged", ["period"], formula=lambda x: x["rev"] if x["flag"] else 0)
+               formula=lambda rev, coords: rev * 2 if coords["period"] == "Q3" else rev)
+    m.add_item("flagged", ["period"], formula=lambda rev, flag: rev if flag else 0)
     assert [m.get("q3_double", period=p) for p in ["Q1", "Q3"]] == [100, 240]
     assert [m.get("flagged", period=p) for p in ["Q1", "Q2"]] == [0, 110]
     with pytest.raises(tm.DefinitionError, match="no single truth value"):
@@ -1197,28 +1201,28 @@ def test_function_formula_branching_on_labels_or_cells_runs_per_cell():
 def test_value_check_branching_on_a_cell_runs_with_numbers():
     m = _quarters()
     m.set_value("rev", {"period": "Q1"}, 0, SO)
-    m.add_check("C", coords={"period": tm.ANY}, expect=lambda x: x["rev"] > 105 if x["rev"] else True)
+    m.add_check("C", coords={"period": tm.ANY}, expect=lambda rev: rev > 105 if rev else True)
     assert [r.passed for r in m.check().results] == [True, True, True]   # Q1 is 0: no test
 
 
 def test_readding_an_item_with_an_edited_formula_raises():
     m = _quarters()
-    f = lambda x: max(x["rev"], 0)
+    f = lambda rev: max(rev, 0)
     m.add_item("d", ["period"], formula=f)
     m.add_item("d", ["period"], formula=f)                                   # the same again is fine
-    m.add_item("d", ["period"], formula="lambda x: max(x['rev'], 0)")         # the same text too
+    m.add_item("d", ["period"], formula="lambda rev: max(rev, 0)")         # the same text too
     with pytest.raises(tm.DefinitionError, match="different formula"):
-        m.add_item("d", ["period"], formula=lambda x: max(x["rev"], 0) * 100)
+        m.add_item("d", ["period"], formula=lambda rev: max(rev, 0) * 100)
 
-    def g(x):
-        return x["rev"]
+    def g(rev):
+        return rev
     with pytest.raises(tm.DefinitionError, match="a formula is one lambda"):
         m.add_item("e", ["period"], formula=g)
 
 
 def test_saved_formula_that_doesnt_parse_raises_at_load():
     m = _quarters()
-    m.add_item("double", ["period"], formula=lambda x: x["rev"] * 2)
+    m.add_item("double", ["period"], formula=lambda rev: rev * 2)
     data = m.to_dict()
     next(i for i in data["items"] if i["name"] == "double")["formula"] = "rev ** 2"
     with pytest.raises(tm.DefinitionError):
@@ -1228,7 +1232,7 @@ def test_saved_formula_that_doesnt_parse_raises_at_load():
 def test_function_formula_default_values_save_and_load(tmp_path):
     m = _quarters()
     for k in [2]:
-        m.add_item("scaled", ["period"], formula=lambda x, k=k: max(x["rev"], 0) * k)
+        m.add_item("scaled", ["period"], formula=lambda rev, k=k: max(rev, 0) * k)
     m.save(tmp_path / "m.json")
     loaded = tm.load(tmp_path / "m.json")
     loaded.set_value("rev", {"period": "Q1"}, 5, SO)
@@ -1237,7 +1241,7 @@ def test_function_formula_default_values_save_and_load(tmp_path):
 
 def test_a_cell_formula_without_source_is_refused_and_changes_nothing():
     m = _quarters()
-    code = "m.set_value('rev', {'period': 'Q1'}, lambda x: max(x.lag('period'), 0), SO)"
+    code = "m.set_value('rev', {'period': 'Q1'}, lambda rev: max(rev.lag('period'), 0), SO)"
     with pytest.raises(tm.DefinitionError, match="source isn't available"):
         exec(code, {"m": m, "SO": SO})  # noqa: S102 - built with exec, it has no source text
     assert m.get("rev", period="Q1") == 100
@@ -1252,18 +1256,18 @@ def test_item_names_must_be_identifiers():
 def test_formulas_use_math_but_not_the_model_or_its_cells():
     m = _quarters()
     model, base = m, m["rev"]
-    m.add_item("logged", ["period"], formula=lambda x: math.log(max(x["rev"], 1)))
+    m.add_item("logged", ["period"], formula=lambda rev: math.log(max(rev, 1)))
     assert m.items["logged"].formula.env == {}                     # math is built in
-    with pytest.raises(tm.DefinitionError, match="read cells through x"):
-        m.add_item("via_model", ["period"], formula=lambda x: max(model.get("rev", **x.coords), 0))
-    with pytest.raises(tm.DefinitionError, match="read cells through x"):
-        m.add_item("via_cell", ["period"], formula=lambda x: max(x[base.item.name], 0) + 1)
+    with pytest.raises(tm.DefinitionError, match="name the item as an input instead"):
+        m.add_item("via_model", ["period"], formula=lambda coords: max(model.get("rev", **coords), 0))
+    with pytest.raises(tm.DefinitionError, match="name the item as an input instead"):
+        m.add_item("via_cell", ["period"], formula=lambda coords: max(base, 0) + 1)
     assert m.get("logged", period="Q2") == pytest.approx(math.log(110))
 
 
 def test_two_function_formulas_on_one_line_each_save_their_own_source(tmp_path):
     m = _quarters()
-    up, down = (lambda x: max(x["rev"], 0) + 1), (lambda x: max(x["rev"], 0) - 1)
+    up, down = (lambda rev: max(rev, 0) + 1), (lambda rev: max(rev, 0) - 1)
     m.add_item("up", ["period"], formula=up)
     m.add_item("down", ["period"], formula=down)
     m.save(tmp_path / "m.json")

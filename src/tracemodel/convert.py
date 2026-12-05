@@ -1,12 +1,15 @@
-"""Old saved formulas as lambdas of the cell.
+"""Old saved formulas as lambdas that name their inputs.
 
 Before formulas were lambdas, a definition file saved them as expression text, "revenue * 0.6"
 or "(a >= 0) & ~b.is_nil()", and a check built per label as one text per label combination
-(`expect_by_label`). Each becomes the source of one lambda of `x`:
+(`expect_by_label`). Each becomes the source of one lambda whose parameters are the items it reads:
 
-    "revenue * 0.6"                 -> lambda x: x['revenue'] * 0.6
-    "(a >= 0) & ~b.is_nil()"        -> lambda x: all([x['a'] >= 0, not x['b'].is_nil()])
+    "revenue * 0.6"                 -> lambda revenue: revenue * 0.6
+    "(a >= 0) & ~b.is_nil()"        -> lambda a, b: all([a >= 0, not b.is_nil()])
+    "cost['/a']"                    -> lambda cost: cost.sel(seg='/a')
 
+A label read from an item (cost['/a']) becomes .sel() on the dim that has the label, when the caller says which
+(`label_dim`); otherwise it stays an item[label] read, which a one-dim item reads as before.
 `&` and `|` become all([...]) and any([...]), not `and` and `or`, so every part is still read:
 a missing cell fails the check rather than being skipped. The text is only parsed and
 rewritten, never run.
@@ -15,10 +18,12 @@ rewritten, never run.
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from .errors import DefinitionError
 from .formula import MAX_SOURCE
+
+LabelDim = Callable[[str, str], "str | None"]  # (item, label) -> the item's dim that has the label, or None
 
 _CALLS = {"abs", "date", "datetime", "timedelta"}
 _ALLOWED = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Compare, ast.Call, ast.Attribute, ast.Subscript,
@@ -27,8 +32,27 @@ _ALLOWED = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Compare, ast.Call, ast.A
 
 
 class _Rewrite(ast.NodeTransformer):
-    def visit_Name(self, node: ast.Name) -> ast.AST:  # an item: x['item']
-        return ast.Subscript(ast.Name("x", ast.Load()), ast.Constant(node.id), ast.Load())
+    def __init__(self, label_dim: LabelDim | None) -> None:
+        self.label_dim = label_dim
+        self.names: list[str] = []  # the items read, in order: the lambda's parameters
+
+    def visit_Name(self, node: ast.Name) -> ast.AST:  # an item: an input of the lambda
+        if node.id not in self.names:
+            self.names.append(node.id)
+        return node
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:  # cost['/a']: the label, on its dim
+        self.generic_visit(node)
+        root = node.value
+        while isinstance(root, ast.Call) and isinstance(root.func, ast.Attribute):
+            root = root.func.value  # cost.lag('period')['/a']
+        if (self.label_dim is not None and isinstance(root, ast.Name) and isinstance(node.slice, ast.Constant)
+                and isinstance(node.slice.value, str)):
+            dim = self.label_dim(root.id, node.slice.value)
+            if dim is not None:
+                return ast.Call(ast.Attribute(node.value, "sel", ast.Load()), [],
+                                [ast.keyword(dim, ast.Constant(node.slice.value))])
+        return node
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
         if (isinstance(node.func, ast.Name) and node.func.id in ("date", "datetime") and len(node.args) == 1
@@ -60,7 +84,7 @@ def _flatten(node: ast.AST, op: type) -> list[ast.AST]:
     return [node]
 
 
-def _body(text: str, where: str) -> ast.expr:
+def _body(text: str, where: str, rewrite: _Rewrite) -> ast.expr:
     if not isinstance(text, str):
         raise DefinitionError(f"{where}: a saved formula must be text, got {text!r}")
     if len(text) > MAX_SOURCE:
@@ -76,34 +100,40 @@ def _body(text: str, where: str) -> ast.expr:
                                            and (getattr(n, "id", "") or getattr(n, "attr", "")).startswith("_")):
             raise DefinitionError(f"{where}: can't read expression {text!r}: {ast.unparse(n)!r} "
                                   "is not part of the expression grammar")
-    return _Rewrite().visit(tree).body
+    return rewrite.visit(tree).body
 
 
-def _lambda(body: ast.expr) -> str:
-    args = ast.arguments(posonlyargs=[], args=[ast.arg("x")], kwonlyargs=[], kw_defaults=[], defaults=[])
+def _lambda(params: Sequence[str], body: ast.expr) -> str:
+    args = ast.arguments(posonlyargs=[], args=[ast.arg(p) for p in params or ["coords"]], kwonlyargs=[],
+                         kw_defaults=[], defaults=[])
     return ast.unparse(ast.fix_missing_locations(ast.Lambda(args, body)))
 
 
-def from_text(text: str, where: str = "formula") -> str:
-    """The lambda source for an expression's saved text."""
+def from_text(text: str, where: str = "formula", label_dim: LabelDim | None = None) -> str:
+    """The lambda source for an expression's saved text; `label_dim` says which dim of an item a label read from
+    it (cost['/a']) belongs to."""
     if isinstance(text, str) and text.lstrip().startswith("lambda"):
         return text.strip()
-    return _lambda(_body(text, where))
+    rewrite = _Rewrite(label_dim)
+    body = _body(text, where, rewrite)
+    return _lambda(rewrite.names, body)
 
 
-def from_expr(expr: object) -> str:
+def from_expr(expr: object, label_dim: LabelDim | None = None) -> str:
     """The lambda source for an expression or condition built in Python (model['a'] * 0.6)."""
-    return from_text(repr(expr), f"formula {expr!r}")
+    return from_text(repr(expr), f"formula {expr!r}", label_dim)
 
 
-def from_by_label(params: Sequence[str], rows: Iterable[Mapping[str, object]], where: str = "check") -> str:
-    """A check saved per label combination, as one lambda choosing its condition by x.coords:
+def from_by_label(params: Sequence[str], rows: Iterable[Mapping[str, object]], where: str = "check",
+                  label_dim: LabelDim | None = None) -> str:
+    """A check saved per label combination, as one lambda choosing its condition by coords:
     (key == L1 and cond1) or (key == L2 and cond2) or ..., flat however many labels there are."""
     if not isinstance(rows, (list, tuple)) or not rows:
         raise DefinitionError(f"{where}: expect_by_label must be a non-empty list")
     params = list(params)
     key: ast.expr = (ast.Subscript(_coords(), ast.Constant(params[0]), ast.Load()) if len(params) == 1
                      else ast.Tuple([ast.Subscript(_coords(), ast.Constant(p), ast.Load()) for p in params], ast.Load()))
+    rewrite = _Rewrite(label_dim)
     arms: list[ast.expr] = []
     for row in rows:
         labels = list(row.get("labels", ())) if isinstance(row, Mapping) else []  # type: ignore[call-overload]
@@ -112,12 +142,12 @@ def from_by_label(params: Sequence[str], rows: Iterable[Mapping[str, object]], w
         value: ast.expr = (ast.Constant(labels[0]) if len(params) == 1
                            else ast.Tuple([ast.Constant(v) for v in labels], ast.Load()))
         arms.append(ast.BoolOp(ast.And(), [ast.Compare(key, [ast.Eq()], [value]),
-                                           _body(row.get("expect"), where)]))  # type: ignore[arg-type]
-    return _lambda(ast.BoolOp(ast.Or(), arms) if len(arms) > 1 else arms[0])
+                                           _body(row.get("expect"), where, rewrite)]))  # type: ignore[arg-type]
+    return _lambda([*rewrite.names, "coords"], ast.BoolOp(ast.Or(), arms) if len(arms) > 1 else arms[0])
 
 
 def _coords() -> ast.expr:
-    return ast.Attribute(ast.Name("x", ast.Load()), "coords", ast.Load())
+    return ast.Name("coords", ast.Load())
 
 
 __all__ = ["from_by_label", "from_expr", "from_text"]

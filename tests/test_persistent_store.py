@@ -20,8 +20,8 @@ def build():
     m.add_dimension("t", ["Q1", "Q2", "Q3"])
     m.add_item("sales", ("t",), description="Sales")
     m.add_item("cost", ("t",))
-    m.add_item("margin", ("t",), formula=lambda x: x["sales"] - x["cost"])
-    m.add_check("margin_positive", lambda x: x["margin"] > 0, coords={"t": "Q1"}, description="margin stays above zero")
+    m.add_item("margin", ("t",), formula=lambda sales, cost: sales - cost)
+    m.add_check("margin_positive", lambda margin: margin > 0, coords={"t": "Q1"}, description="margin stays above zero")
     for t, sales, cost in (("Q1", 100, 60), ("Q2", 120, 70), ("Q3", 90, 95)):
         m.set_value("sales", {"t": t}, sales, {"document": "Report", "page": 3})
         m.set_value("cost", {"t": t}, cost, {"document": "Report"})
@@ -255,8 +255,8 @@ def small_model():
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("sales", ("t",))
     m.add_item("cost", ("t",))
-    m.add_item("margin", ("t",), formula='lambda x: x["sales"] - x["cost"]')
-    m.add_check("margin_positive", 'lambda x: x["margin"] > 0', coords={"t": "Q2"})
+    m.add_item("margin", ("t",), formula='lambda sales, cost: sales - cost')
+    m.add_check("margin_positive", 'lambda margin: margin > 0', coords={"t": "Q2"})
     for name, (a, x, b, y) in {"sales": ("Q1", 10, "Q2", 3), "cost": ("Q1", 4, "Q2", 9)}.items():
         m.set_value(name, {"t": a}, x, {"document": "Report"})
         m.set_value(name, {"t": b}, y, {"document": "Report"})
@@ -274,7 +274,7 @@ def test_calculated_values_are_kept_and_read_without_the_model(store, tmp_path):
 def test_a_cell_says_what_is_behind_it(store, tmp_path):
     store.import_model("m", *parts(small_model(), tmp_path))
     calc = store.read_cell("m", "margin", {"t": "Q1"})
-    assert calc["kind"] == "calc" and calc["v"] == 6 and calc["formula"] == "lambda x: x['sales'] - x['cost']"
+    assert calc["kind"] == "calc" and calc["v"] == 6 and calc["formula"] == "lambda sales, cost: sales - cost"
     assert sorted((r["item"], r["v"]) for r in calc["reads"]) == [("cost", 4), ("sales", 10)]
     entered = store.read_cell("m", "sales", {"t": "Q2"})
     assert entered["kind"] == "entered" and entered["v"] == 3 and entered["formula"] is None
@@ -358,9 +358,9 @@ def chain_model():
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: 10 / x["a"]')   # missing when a is 0
-    m.add_item("c", ("t",), formula='lambda x: x["b"] + 1')
-    m.add_item("d", ("t",), formula='lambda x: x["a"] * 2')
+    m.add_item("b", ("t",), formula='lambda a: 10 / a')   # missing when a is 0
+    m.add_item("c", ("t",), formula='lambda b: b + 1')
+    m.add_item("d", ("t",), formula='lambda a: a * 2')
     return m.to_dict()
 
 
@@ -389,7 +389,7 @@ def test_a_cell_that_becomes_missing_leaves_no_stale_value_and_its_dependents_fo
 
 
 def test_an_appended_cell_formula_is_calculated_and_its_dependents_follow(loaded):
-    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {"d": "w"}}])
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda coords: 100", "source": {"d": "w"}}])
     now = got(loaded)
     assert now[("b", "Q1")] == 100 and now[("c", "Q1")] == 101
     loaded.append("m", [r("a", "Q1", 1)])
@@ -397,7 +397,7 @@ def test_an_appended_cell_formula_is_calculated_and_its_dependents_follow(loaded
 
 
 def test_a_cell_formula_replaced_by_a_value_stops_being_calculated(loaded):
-    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda x: 100", "source": {}}])
+    loaded.append("m", [{"line_item": "b", "coords": {"t": "Q1"}, "formula": "lambda coords: 100", "source": {}}])
     loaded.append("m", [r("b", "Q1", 7)])
     cells = [c for c in loaded.read_cells("m", ["b"]) if c["coords"] == {"t": "Q1"}]
     assert [c["v"] for c in cells] == [7]
@@ -433,7 +433,7 @@ def test_names_with_dots_and_quotes_are_just_names(store):
     m = tm.Model()
     m.add_dimension("a.b", ["it's", "x y"])
     m.add_item("n", ("a.b",))
-    m.add_item("twice", ("a.b",), formula='lambda x: x["n"] * 2')
+    m.add_item("twice", ("a.b",), formula='lambda n: n * 2')
     store.import_model("m", m.to_dict(), [{"line_item": "n", "coords": {"a.b": "it's"}, "value": 3, "source": {}}])
     store.append("m", [{"line_item": "n", "coords": {"a.b": "x y"}, "value": 4, "source": {}}])
     cell = store.read_cell("m", "twice", {"a.b": "x y"})
@@ -457,7 +457,7 @@ def test_a_date_item_calculates_from_its_stored_text(store):
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("start", ("t",), dtype=date)
-    m.add_item("end", ("t",), dtype=date, formula='lambda x: x["start"] + timedelta(days=30)')
+    m.add_item("end", ("t",), dtype=date, formula='lambda start: start + timedelta(days=30)')
     store.import_model("m", m.to_dict(), [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-01-01", "source": {}}])
     assert [c["v"] for c in store.read_cells("m", ["end"])] == ["2026-01-31"]
     store.append("m", [{"line_item": "start", "coords": {"t": "Q1"}, "value": "2026-03-01", "source": {}}])
@@ -507,8 +507,8 @@ def test_a_check_goes_from_passing_to_failing_and_back(store):
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: x["a"] * 2')
-    m.add_check("small", 'lambda x: x["b"] < 10', coords={"t": "Q1"})
+    m.add_item("b", ("t",), formula='lambda a: a * 2')
+    m.add_check("small", 'lambda b: b < 10', coords={"t": "Q1"})
     store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
     assert store.check_failures("m") == []
     store.append("m", [r("a", "Q1", 9)])
@@ -550,8 +550,8 @@ def test_a_write_looks_at_the_same_cells_whatever_the_size_of_the_model(tmp_path
         m.add_dimension("t", ["Q1", "Q2", "Q3"])
         m.add_dimension("s", [f"c{i}" for i in range(companies)])
         m.add_item("a", ("t", "s"))
-        m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
-        m.add_item("c", ("t", "s"), formula='lambda x: x["b"].lag("t") + 1')
+        m.add_item("b", ("t", "s"), formula='lambda a: a * 2')
+        m.add_item("c", ("t", "s"), formula='lambda b: b.lag("t") + 1')
         rows = [{"line_item": "a", "coords": {"t": t, "s": f"c{i}"}, "value": 1, "source": {}} for t in ("Q1", "Q2", "Q3") for i in range(companies)]
         with PersistentStore(tmp_path / f"{companies}.sqlite", write=True) as s:
             s.import_model("m", m.to_dict(), rows)
@@ -573,7 +573,7 @@ def test_a_second_connection_that_replaced_the_model_is_seen_by_the_first(tmp_pa
         redefined = tm.Model()
         redefined.add_dimension("t", ["Q1", "Q2"])
         redefined.add_item("a", ("t",))
-        redefined.add_item("d", ("t",), formula='lambda x: x["a"] * 100')
+        redefined.add_item("d", ("t",), formula='lambda a: a * 100')
         b.import_model("m", redefined.to_dict(), [r("a", "Q1", 1)])
         a.append("m", [r("a", "Q1", 3)])
         assert [c["v"] for c in a.read_cells("m", ["d"])] == [300]
@@ -593,9 +593,9 @@ def test_a_loop_through_cell_formulas_is_refused(store):
     m.add_item("p", ("t",))
     m.add_item("q", ("t",))
     store.import_model("m", m.to_dict(), [r("p", "Q1", 1)])
-    store.append("m", [{"line_item": "p", "coords": {"t": "Q1"}, "formula": 'lambda x: x["q"]', "source": {}}])
+    store.append("m", [{"line_item": "p", "coords": {"t": "Q1"}, "formula": 'lambda q: q', "source": {}}])
     with pytest.raises(tm.errors.DefinitionError, match="circular"):
-        store.append("m", [{"line_item": "q", "coords": {"t": "Q1"}, "formula": 'lambda x: x["p"]', "source": {}}])
+        store.append("m", [{"line_item": "q", "coords": {"t": "Q1"}, "formula": 'lambda p: p', "source": {}}])
     assert store.repo("m") and store.commits("m") == [(1, ""), (2, "")]
 
 
@@ -609,7 +609,7 @@ def test_any_error_in_a_formula_is_that_cells_error_not_the_writes(store):
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: [1, 2][int(x["a"])]')
+    m.add_item("b", ("t",), formula='lambda a: [1, 2][int(a)]')
     store.import_model("m", m.to_dict(), [r("a", "Q1", 1)])
     store.append("m", [r("a", "Q1", 5)])
     (cell,) = store.read_cells("m", ["b"])
@@ -620,8 +620,8 @@ def test_a_batch_writes_each_cell_once_even_when_an_input_errors(store):
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_item("e", ("t",), formula='lambda x: [1][int(x["a"])]')
-    m.add_item("z", ("t",), formula='lambda x: x["e"] + 1')
+    m.add_item("e", ("t",), formula='lambda a: [1][int(a)]')
+    m.add_item("z", ("t",), formula='lambda e: e + 1')
     store.import_model("m", m.to_dict(), [r("a", "Q1", 5), r("a", "Q2", 0)])
     rows = sql(store, "SELECT item, coord_id, state FROM calc WHERE mv = ?", version_of(store, "m"))
     assert len(rows) == len({(i, c) for i, c, _ in rows})                              # one current row for each cell
@@ -678,7 +678,7 @@ def wide_model(companies=6, columns=5):
     m.add_dimension("company", [f"co{i}" for i in range(companies)])
     m.add_dimension("column", [f"col{i}" for i in range(columns)])
     m.add_item("amount", ("company", "column"))
-    m.add_item("double", ("company", "column"), formula='lambda x: x["amount"] * 2')
+    m.add_item("double", ("company", "column"), formula='lambda amount: amount * 2')
     m.add_item("other", ("company",))
     rows = [{"line_item": "amount", "coords": {"company": f"co{i}", "column": f"col{j}"}, "value": i * 10 + j, "source": {"p": 1}}
             for i in range(companies) for j in range(columns) if (i + j) % 3]
@@ -1071,12 +1071,12 @@ def test_a_formula_in_a_log_is_run_only_through_the_guarded_compiler(tmp_path):
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula="lambda x: x['a'] + 1")
+    m.add_item("b", ("t",), formula="lambda a: a + 1")
     path = tmp_path / "g.store"
     with PersistentStore(path, write=True) as s:
         s.import_model("m", m.to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
     log = path.with_name(path.name + ".log")
-    hostile = f"lambda x: [open({str(marker)!r}, 'w').write('x'), 1][1]"
+    hostile = f"lambda coords: [open({str(marker)!r}, 'w').write('x'), 1][1]"
     lines = log.read_text().splitlines()
     head = json.loads(lines[1])
     head["definition"]["items"][1]["formula"] = hostile
@@ -1254,7 +1254,7 @@ def test_an_imported_row_that_carries_a_value_and_a_formula_is_stored_as_its_for
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    both = {"line_item": "a", "coords": {"t": "Q1"}, "value": 5, "formula": "lambda x: 9", "source": {}}
+    both = {"line_item": "a", "coords": {"t": "Q1"}, "value": 5, "formula": "lambda coords: 9", "source": {}}
     with PersistentStore(tmp_path / "f.store", write=True) as s:
         s.import_model("imported", m.to_dict(), [both])
         s.import_model("appended", m.to_dict(), [])
@@ -1269,7 +1269,7 @@ def test_what_a_cell_read_after_a_reimport_comes_from_the_new_definition_in_ever
         m.add_dimension("t", ["Q1"])
         for it in ("a", "c"):
             m.add_item(it, ("t",))
-        m.add_item("b", ("t",), formula=f'lambda x: x["{reads}"] + 1')
+        m.add_item("b", ("t",), formula=f'lambda {reads}: {reads} + 1')
         return m.to_dict()
 
     rows = [{"line_item": it, "coords": {"t": "Q1"}, "value": v, "source": {}} for it, v in (("a", 1), ("c", 10))]
@@ -1342,7 +1342,7 @@ def test_a_stored_formula_with_a_malformed_env_is_that_cells_error_not_a_crash(t
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("a", ("t",))
-    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda x: 1", "env": "oops"}, "source": {}}
+    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda coords: 1", "env": "oops"}, "source": {}}
     with PersistentStore(tmp_path / "env.store", write=True) as s:
         s.import_model("m", m.to_dict(), [row])
         (cell,) = s.read_cells("m", ["a"])
@@ -1370,8 +1370,8 @@ def _scale_model(tmp_path):
     m.add_dimension("c", [f"c{i}" for i in range(1000)])
     m.add_dimension("u", [f"u{i}" for i in range(5)])
     m.add_item("a", ("c", "u"))
-    m.add_item("f", ("c", "u"), formula='lambda x: x["a"] + 1')
-    m.add_item("only_calc", ("c", "u"), formula="lambda x: 1")
+    m.add_item("f", ("c", "u"), formula='lambda a: a + 1')
+    m.add_item("only_calc", ("c", "u"), formula="lambda coords: 1")
     rows = [{"line_item": "a", "coords": {"c": f"c{i}", "u": f"u{i % 5}"}, "value": i} for i in range(1000)]
     path = tmp_path / "scale.store"
     with PersistentStore(path, write=True) as s:
@@ -1421,7 +1421,7 @@ def _override_model():
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: x["a"] + 1')
+    m.add_item("b", ("t",), formula='lambda a: a + 1')
     return m
 
 
@@ -1433,7 +1433,7 @@ def test_a_formula_may_read_a_cell_a_value_overrides_whether_or_not_the_process_
         s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1), row("b", "Q1", value=5), row("a", "Q2", value=2)])
     for _ in range(2):   # a store opened afresh, and again
         with PersistentStore(path, write=True) as s:
-            s.append("m", [row("a", "Q1", formula='lambda x: x["b"]')])
+            s.append("m", [row("a", "Q1", formula='lambda b: b')])
             assert {(c["item"], c["coords"]["t"]): c["v"] for c in s.read_cells("m", ["a", "b"])}[("a", "Q1")] == 5
 
 
@@ -1444,15 +1444,15 @@ def test_a_loop_a_value_does_not_cut_is_still_refused_and_leaves_nothing(tmp_pat
         s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1), row("a", "Q2", value=2)])
         before = (s.commits("m"), s.read_cells("m", ["a", "b"]))
         with pytest.raises(DefinitionError, match="circular formula"):
-            s.append("m", [row("a", "Q1", formula='lambda x: x["b"]')])       # b[Q1] is calculated from a[Q1]: a real loop
+            s.append("m", [row("a", "Q1", formula='lambda b: b')])       # b[Q1] is calculated from a[Q1]: a real loop
         assert (s.commits("m"), s.read_cells("m", ["a", "b"])) == before
 
 
 def test_a_cell_formula_that_reads_an_item_the_model_does_not_have_is_still_refused_when_appended(tmp_path):
     with PersistentStore(tmp_path / "rd.store", write=True) as s:
         s.import_model("m", _override_model().to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
-        with pytest.raises(tm.UnknownItem):
-            s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda x: x["nope"]', "source": {}}])
+        with pytest.raises(tm.DefinitionError, match="'nope' is not an item"):
+            s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda nope: nope', "source": {}}])
         assert s.commits("m") == [(1, "")]
 
 
@@ -1462,8 +1462,8 @@ def test_the_shared_model_is_clean_after_a_write_validation_refuses(tmp_path):
     with PersistentStore(tmp_path / "cl.store", write=True) as s:
         s.import_model("m", _override_model().to_dict(), [row("a", "Q1", value=1)])
         d = s._definition("m")
-        for bad in ([row("a", "Q2", formula='lambda x: x["nope"]')], [row("a", "Q9", value=1)], [row("a", "Q2", value="text")],
-                    [row("a", "Q1", formula='lambda x: x["b"]')]):
+        for bad in ([row("a", "Q2", formula='lambda nope: nope')], [row("a", "Q9", value=1)], [row("a", "Q2", value="text")],
+                    [row("a", "Q1", formula='lambda b: b')]):
             with pytest.raises((tm.TraceModelError, DefinitionError)):
                 s.append("m", bad)
             assert d.model._tx is None and not d.model._entries and not d.model._cache      # no open transaction, nothing left seeded
@@ -1504,8 +1504,8 @@ def test_a_formula_that_reads_a_missing_item_is_refused_when_appended_before_any
         s.import_model("m", _override_model().to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}])
         with monkeypatch.context() as mp:
             mp.setattr(calc, "recalculate", lambda *a, **k: (_ for _ in ()).throw(AssertionError("the write reached the calculation")))
-            with pytest.raises(tm.UnknownItem):                       # the validation refuses it first
-                s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda x: x["nope"]', "source": {}}])
+            with pytest.raises(tm.DefinitionError, match="'nope' is not an item"):   # the validation refuses it first
+                s.append("m", [{"line_item": "a", "coords": {"t": "Q2"}, "formula": 'lambda nope: nope', "source": {}}])
 
 
 @pytest.mark.parametrize("env", ["oops", [1], 5])
@@ -1513,7 +1513,7 @@ def test_a_stored_formula_whose_env_is_not_an_env_is_that_cells_error(tmp_path, 
     m = tm.Model()
     m.add_dimension("t", ["Q1"])
     m.add_item("a", ("t",))
-    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda x: 1", "env": env}, "source": {}}
+    row = {"line_item": "a", "coords": {"t": "Q1"}, "formula": {"python": "lambda coords: 1", "env": env}, "source": {}}
     with PersistentStore(tmp_path / "env.store", write=True) as s:
         s.import_model("m", m.to_dict(), [row])
         (cell,) = s.read_cells("m", ["a"])

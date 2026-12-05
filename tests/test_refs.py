@@ -30,8 +30,8 @@ def m():
 
 def add_amount(m):
     """A line's amount: its rate times the factor of its project, reached through two pointers."""
-    m.add_item("amount", ("line",), formula=lambda x: x["rate"] * x["factor"].sel(
-        project=x["engagement_project"].sel(engagement=x["line_engagement"])))
+    m.add_item("amount", ("line",), formula=lambda rate, factor, engagement_project, line_engagement: rate * factor.sel(
+        project=engagement_project.sel(engagement=line_engagement)))
 
 
 # == the type ==
@@ -134,14 +134,14 @@ def test_a_pointer_can_be_followed_by_a_str_item_too(m):
     """Any str item holding a label works; tm.Ref also checks it."""
     m.add_item("which", ("line",), dtype=str)
     m.set_value("which", {"line": "L1"}, "PB", SRC)
-    m.add_item("picked", ("line",), formula=lambda x: x["factor"].sel(project=x["which"]))
+    m.add_item("picked", ("line",), formula=lambda factor, which: factor.sel(project=which))
     assert m.get("picked", line="L1") == 100
 
 
 def test_a_value_that_is_not_a_label_is_an_error_when_run(m):
     m.add_item("which", ("line",), dtype=str)
     m.set_value("which", {"line": "L1"}, "nowhere", SRC)
-    m.add_item("picked", ("line",), formula=lambda x: x["factor"].sel(project=x["which"]))
+    m.add_item("picked", ("line",), formula=lambda factor, which: factor.sel(project=which))
     with pytest.raises(tm.UnknownCoord):
         m.get("picked", line="L1")
 
@@ -149,10 +149,12 @@ def test_a_value_that_is_not_a_label_is_an_error_when_run(m):
 # == tracing ==
 def test_precedents_name_the_pointer_and_every_cell_it_could_reach(m):
     add_amount(m)
-    names = {(t.item if hasattr(t, "item") else t.name, tuple(t.coords.values())) for t in m.precedents("amount", line="L1")}
+    traces = m.precedents("amount", deep=True, line="L1")
+    names = {(t.name, tuple(t.coords.values())) for t in traces if t.kind != "slice"}
     assert ("line_engagement", ("L1",)) in names and ("rate", ("L1",)) in names
-    assert {("factor", ("PA",)), ("factor", ("PB",))} <= names  # the whole target: which one is known only when run
-    assert {("engagement_project", (e,)) for e in ("E1", "E2", "E3")} <= names
+    # the whole target, as a slice: which cell is known only when run
+    slices = {t.name: {tuple(c.coords.values()) for c in t.children} for t in traces if t.kind == "slice"}
+    assert slices == {"factor": {("PA",), ("PB",)}, "engagement_project": {("E1",), ("E2",), ("E3",)}}
 
 
 def test_dependents_of_a_target_include_the_lines_that_read_it_through_a_pointer(m):
@@ -164,4 +166,4 @@ def test_dependents_of_a_target_include_the_lines_that_read_it_through_a_pointer
 def test_a_formula_that_reads_itself_through_a_pointer_is_circular(m):
     m.add_item("next_line", ("line",), dtype=tm.Ref("line"))
     with pytest.raises(tm.DefinitionError, match="circular formula"):
-        m.add_item("running", ("line",), formula=lambda x: x["rate"] + x["running"].sel(line=x["next_line"]))
+        m.add_item("running", ("line",), formula=lambda rate, running, next_line: rate + running.sel(line=next_line))

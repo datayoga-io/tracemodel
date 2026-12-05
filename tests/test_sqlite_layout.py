@@ -179,8 +179,8 @@ def test_a_model_imported_again_leaves_nothing_of_the_old_one_in_any_table(store
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: x["a"] * 2')
-    m.add_check("b_small", lambda x: x["b"] < 10, coords={"t": "Q1"}, description="small")
+    m.add_item("b", ("t",), formula='lambda a: a * 2')
+    m.add_check("b_small", lambda b: b < 10, coords={"t": "Q1"}, description="small")
     rows = [fact("a", "Q1", value=3) | {"coords": {"t": "Q1"}}, {"line_item": "a", "coords": {"t": "Q1"}, "value": 9, "commit": 2, "source": {}}]
     store.import_model("m", m.to_dict(), rows, commits=["one", "two"])
     old = version_of(store, "m")
@@ -207,7 +207,7 @@ def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order(tmp_p
         "import sys, json, tracemodel as tm\n"
         "from tracemodel.store.persistent import PersistentStore\n"
         "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(12)]); m.add_dimension('s', ['x', 'y', 'z', 'w'])\n"
-        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + 1')\n"
+        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda a: a + 1')\n"
         "rows = [{'line_item': 'a', 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}} for i in (3, 1, 2, 7, 5) for s in ('z', 'x', 'w')]\n"
         "with PersistentStore(sys.argv[1], write=True) as st:\n"
         "    st.import_model('m', m.to_dict(), [])\n"
@@ -269,7 +269,7 @@ def test_label_ids_and_names_stay_right_when_the_memos_are_tiny(tmp_path, monkey
     m.add_dimension("t", [f"p{i}" for i in range(40)])
     m.add_dimension("s", ["x", "y", "z"])
     m.add_item("a", ("t", "s"))
-    m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
+    m.add_item("b", ("t", "s"), formula='lambda a: a * 2')
     rows = [{"line_item": "a", "coords": {"t": f"p{i}", "s": "xyz"[i % 3]}, "value": i, "source": {}} for i in range(40)]
     with PersistentStore(tmp_path / "t.store", write=True) as s:
         s.import_model("m", m.to_dict(), rows[:20])
@@ -287,7 +287,7 @@ def test_a_cell_formula_that_reads_a_missing_cell_creates_its_coordinates_in_the
         "from tracemodel.store.persistent import PersistentStore\n"
         "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(10)]); m.add_dimension('s', ['x', 'y', 'z'])\n"
         "m.add_item('a', ('t', 's')); m.add_item('c', ('t', 's'))\n"
-        "m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + x[\"c\"].lag(\"t\")')\n"
+        "m.add_item('b', ('t', 's'), formula='lambda a, c: a + c.lag(\"t\")')\n"
         "row = lambda it, i, s: {'line_item': it, 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}}\n"
         "with PersistentStore(sys.argv[1], write=True) as st:\n"
         "    st.import_model('m', m.to_dict(), [])\n"
@@ -338,7 +338,7 @@ def test_the_order_cells_come_back_in_does_not_depend_on_python_hash_order_in_th
         "from dict_layout import DictLayout\n"
         "from tracemodel.store.persistent import PersistentStore\n"
         "m = tm.Model(); m.add_dimension('t', [f'p{i}' for i in range(12)]); m.add_dimension('s', ['x', 'y', 'z', 'w'])\n"
-        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda x: x[\"a\"] + 1')\n"
+        "m.add_item('a', ('t', 's')); m.add_item('b', ('t', 's'), formula='lambda a: a + 1')\n"
         "rows = [{'line_item': 'a', 'coords': {'t': f'p{i}', 's': s}, 'value': i, 'source': {}} for i in (3, 1, 2, 7, 5) for s in ('z', 'x', 'w')]\n"
         "with PersistentStore(sys.argv[1], write=True, layout=DictLayout()) as st:\n"
         "    st.import_model('m', m.to_dict(), [])\n"

@@ -1,4 +1,4 @@
-"""Static lineage: what a formula that names its inputs reads, from its source, before any cell exists.
+"""Static lineage: what a formula reads, from its source, before any cell exists.
 
 `read_patterns` reads the lambda once and says, for each item it reads, which cells: a point read (one label per
 dimension: `cost`, `revenue.shift(month=1)`, `price[coords["product"]]`, `sales.sel(region="/EU")`), a slice (a loop
@@ -15,7 +15,7 @@ arithmetic, and a date's `year`, `month`, `day` and `replace`.
 `readers` goes the other way: from a new or changed cell of the read item to the reader cells that read it, by
 evaluating each function on the new cell's labels, without scanning the reader's cells.
 
-With `CHECK_SUBSET` on (the test suite turns it on in tests/conftest.py), every calculation of a formula in this form
+With `CHECK_SUBSET` on (the test suite turns it on in tests/conftest.py), every calculation of a formula
 checks that each cell it read matches one of its patterns.
 """
 
@@ -392,20 +392,15 @@ _BUILTIN_NAMES = {id(v): k for k, v in BUILTINS.items()}
 
 def read_patterns(formula: Formula, model: Model, item: Item | None = None,
                   dims: Iterable[str] | None = None) -> list[Read]:
-    """The reads of a formula that names its inputs, for any cell of `item` (or a check run over `dims`)."""
-    found = analyse(formula, model, item, dims)
-    if found is None:
-        raise DefinitionError(f"formula {formula.body!r} takes x: lineage reads formulas that name their inputs")
-    return found.reads
+    """The reads of a formula, for any cell of `item` (or a check run over `dims`)."""
+    return analyse(formula, model, item, dims).reads
 
 
 def analyse(formula: Formula, model: Model, item: Item | None = None, dims: Iterable[str] | None = None,
-            check: str | None = None) -> Lineage | None:
-    """The formula's lineage; None for a lambda of x. `dims` are the reader's dims (the item's by default; a check
-    run's coords). DefinitionError for a read the formula can't make (a dim left open, an unknown label ...)."""
+            check: str | None = None) -> Lineage:
+    """The formula's lineage. `dims` are the reader's dims (the item's by default; a check run's coords).
+    DefinitionError for a read the formula can't make (an unknown input, a dim left open, an unknown label ...)."""
     names = inputs(formula, model, item)
-    if names is None:
-        return None
     reader_dims = tuple(dims) if dims is not None else (item.dims if item is not None else ())
     return _Analysis(formula, model, item, reader_dims, check).run(names)
 
@@ -567,7 +562,9 @@ class _Analysis:
                 return self.call(node, self.walk(func, scope), [self.walk(a, scope) for a in args],
                                  {k.arg: self.walk(k.value, scope) for k in keywords})
             case ast.BinOp(left=left, op=op, right=right):
-                a, b = self.walk(left, scope), self.walk(right, scope)
+                a = self.walk(left, scope)
+                self.use(a)  # read before what the right side reads, as a run does (a label is used by nothing)
+                b = self.walk(right, scope)
                 if not _abstract(a) and not _abstract(b):
                     return BINARY[type(op)](a, b)
                 for side, other, on_left in ((a, b, True), (b, a, False)):
@@ -588,9 +585,10 @@ class _Analysis:
                 self.use(a)
                 return _UNKNOWN
             case ast.Compare(left=left, ops=ops, comparators=comparators):
-                values = [self.walk(n, scope) for n in [left, *comparators]]
-                for v in values:
-                    self.use(v)
+                values = []
+                for n in [left, *comparators]:
+                    values.append(self.walk(n, scope))
+                    self.use(values[-1])
                 if len(ops) == 1 and isinstance(ops[0], ast.Eq):
                     test = self.test(*values)
                     if test is not None:
@@ -598,9 +596,10 @@ class _Analysis:
                 return _UNKNOWN
             case ast.BoolOp(values=values):
                 self.branched = True
-                found = [self.walk(n, scope) for n in values]
-                for v in found:
-                    self.use(v)
+                found = []
+                for n in values:
+                    found.append(self.walk(n, scope))
+                    self.use(found[-1])
                 return _Unknown(tuple(v for v in found if _abstract(v)), bare=True)
             case ast.IfExp(test=test, body=body, orelse=orelse):
                 t = self.walk(test, scope)
@@ -656,6 +655,9 @@ class _Analysis:
         scope = dict(scope)
         for gen in gens:
             it = self.walk(gen.iter, scope)
+            if isinstance(it, _Ref):  # a run can't loop over a cell either
+                raise self.fail(gen.iter, f"a formula can't loop over a cell; go through its cells with "
+                                          f"{it.item.name}.items()")
             self.bind_loop(gen.target, it, scope)
             for cond in gen.ifs:
                 for part in _conjuncts(cond):
@@ -760,6 +762,9 @@ class _Analysis:
             if isinstance(k.source, _LabelVar) and not k.fn.steps:
                 return k.source.constraint
             return ANY
+        if isinstance(k, _Ref) and k.item.dtype is not str:  # a run refuses it too
+            raise self.fail(node, f"{k.item.name!r} is {k.item.dtype.__name__}, not a label of {d!r}; read a str "
+                                  f"item, or one of type tm.Ref({d!r})")
         if _abstract(k):
             self.use(k)  # a label read from a cell (a pointer): that cell is read, and the label is any
             return ANY
@@ -787,8 +792,9 @@ class _Analysis:
             if attr in ("dt", "str"):
                 self.use(target)
                 return _UNKNOWN
-            hint = ('; to total across a dimension, loop over its rows: sum(v for _, v in '
-                    f'{target.item.name}.items())' if attr in _TOTALLING else "")
+            name, dim = target.item.name, (target.item.dims or ("dim",))[0]
+            hint = (f'; to total across a dimension, sum over its labels: sum({name}.sel({dim}=c) for c in '
+                    f'{name}.labels("{dim}"))' if attr in _TOTALLING else "")
             raise self.fail(node, f"a formula can't use .{attr} on a cell{hint}")
         if isinstance(target, _LabelExpr):
             if attr in _DATE_FIELDS:
@@ -896,6 +902,9 @@ class _Analysis:
                     raise UnknownCoord(f"{item.name!r} has no dim {d!r}")
                 if self.model.dimensions[d].hierarchy:
                     raise self.fail(node, f"can't shift along {d!r}: a hierarchy has no previous or next label")
+                if isinstance(n, _Ref):  # a run refuses a cell as a number of steps too
+                    raise self.fail(node, f"the number of steps of .{name}() depends on a value: {n.item.name} is a cell, not a "
+                                          f"whole number; int({n.item.name}) reads it as one")
                 if _abstract(n):
                     self.use(n)
                     shifts[d] = None

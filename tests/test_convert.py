@@ -12,17 +12,26 @@ SRC = {"document": "D", "url": "https://example.com/d.pdf", "section": "1"}
 
 
 @pytest.mark.parametrize("text, source", [
-    ("revenue * 0.6", "lambda x: x['revenue'] * 0.6"),
-    ("abs(a['/'] - (a['/x'] + a['/y'])) <= 0.2", "lambda x: abs(x['a']['/'] - (x['a']['/x'] + x['a']['/y'])) <= 0.2"),
-    ("(a >= 0) & ~b.is_nil()", "lambda x: all([x['a'] >= 0, not x['b'].is_nil()])"),
-    ("(a > 0) | (a == 0) | b.is_nil()", "lambda x: any([x['a'] > 0, x['a'] == 0, x['b'].is_nil()])"),
-    ("rev.lag('period') * 1.03", "lambda x: x['rev'].lag('period') * 1.03"),
-    ("v.sel(a='x', b='z')", "lambda x: x['v'].sel(a='x', b='z')"),
-    ("d <= date('2026-03-31') + timedelta(days=30)", "lambda x: x['d'] <= date.fromisoformat('2026-03-31') + timedelta(days=30)"),
-    ("lambda x: x['a'] + 1", "lambda x: x['a'] + 1"),
+    ("revenue * 0.6", "lambda revenue: revenue * 0.6"),
+    ("abs(a['/'] - (a['/x'] + a['/y'])) <= 0.2", "lambda a: abs(a['/'] - (a['/x'] + a['/y'])) <= 0.2"),
+    ("(a >= 0) & ~b.is_nil()", "lambda a, b: all([a >= 0, not b.is_nil()])"),
+    ("(a > 0) | (a == 0) | b.is_nil()", "lambda a, b: any([a > 0, a == 0, b.is_nil()])"),
+    ("rev.lag('period') * 1.03", "lambda rev: rev.lag('period') * 1.03"),
+    ("v.sel(a='x', b='z')", "lambda v: v.sel(a='x', b='z')"),
+    ("d <= date('2026-03-31') + timedelta(days=30)", "lambda d: d <= date.fromisoformat('2026-03-31') + timedelta(days=30)"),
+    ("lambda a: a + 1", "lambda a: a + 1"),
 ])
 def test_expression_text_becomes_a_lambda(text, source):
     assert from_text(text) == source
+
+
+def test_a_label_read_becomes_sel_on_the_dim_that_has_it():
+    def label_dim(item, label):
+        return "seg" if item == "a" and label.startswith("/") else None
+
+    assert from_text("abs(a['/'] - (a['/x'] + b['/y'])) <= 0.2", label_dim=label_dim) == (
+        "lambda a, b: abs(a.sel(seg='/') - (a.sel(seg='/x') + b['/y'])) <= 0.2")
+    assert from_text("a.lag('period')['/x']", label_dim=label_dim) == "lambda a: a.lag('period').sel(seg='/x')"
 
 
 @pytest.mark.parametrize("text", ["__import__('os')", "a.__class__", "(lambda: 1)()", "a ** 2", "[a]", "a if b else c"])
@@ -41,7 +50,7 @@ def _old_model():
             {"name": "double", "dims": ["seg", "period"], "dtype": "float", "formula": "cost * 2"},  # before cost
             {"name": "cost", "dims": ["seg", "period"], "dtype": "float"},
             {"name": "capped", "dims": ["period"], "dtype": "float",
-             "formula": {"python": 'lambda x: min(x["cost"]["/"], CAP)', "env": {"CAP": 5, "math": {"$module": "math"}}}},
+             "formula": {"python": 'lambda cost: min(cost.sel(seg="/"), CAP)', "env": {"CAP": 5, "math": {"$module": "math"}}}},
         ],
         "checks": [
             {"id": "SUM", "coords": {"period": "ANY"}, "expect": "cost['/'] == cost['/a'] + cost['/b']"},
@@ -69,15 +78,15 @@ def test_an_old_definition_file_loads_and_checks_without_allow_code():
     assert {(r.check.id, r.at.get("seg")) for r in m.check().failures} == {("SUM", None), ("PER", "/a")}
     saved = m.to_dict()
     assert {c["id"]: c["expect"] for c in saved["checks"]}["BOTH"] == (
-        "lambda x: all([x['cost']['/a'] >= 0, x['cost']['/b'] >= 0])")
+        "lambda cost: all([cost.sel(seg='/a') >= 0, cost.sel(seg='/b') >= 0])")
     assert "expect_by_label" not in json.dumps(saved)
     assert tm.Model.from_dict(saved).to_dict() == saved             # converted once; stable after
 
 
 def test_by_label_conversion_keys_on_the_runs_labels():
     source = from_by_label(["seg"], [{"labels": ["/a"], "expect": "c['/a'] <= 3"}, {"labels": ["/b"], "expect": "c['/b'] <= 10"}])
-    assert source == ("lambda x: x.coords['seg'] == '/a' and x['c']['/a'] <= 3 or "
-                      "(x.coords['seg'] == '/b' and x['c']['/b'] <= 10)")
+    assert source == ("lambda c, coords: coords['seg'] == '/a' and c['/a'] <= 3 or "
+                      "(coords['seg'] == '/b' and c['/b'] <= 10)")
 
 
 def test_a_by_label_check_keeps_running_over_its_labels():
@@ -104,10 +113,20 @@ def test_an_old_values_file_loads(tmp_path):
             {"line_item": "cost", "coords": {"seg": "/a", "period": "FY24"}, "value": 1, "source": SRC},
             {"line_item": "cost", "coords": {"seg": "/b", "period": "FY24"}, "value": 2, "source": SRC},
             {"line_item": "cost", "coords": {"seg": "/", "period": "FY25"},
-             "formula": {"python": "lambda x: x.lag('period') * 2", "env": {}}, "source": SRC}]
+             "formula": {"python": "lambda cost: cost.lag('period') * 2", "env": {}}, "source": SRC}]
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     m.load_jsonl(path)
     assert m.get("cost", seg="/", period="FY24") == 3 and m.get("cost", seg="/", period="FY25") == 6
+    assert m.entry("cost", seg="/", period="FY24").value.source == "lambda cost: cost.sel(seg='/a') + cost.sel(seg='/b')"
+
+
+def test_an_old_values_file_with_a_lambda_of_x_says_what_to_write(tmp_path):
+    m = tm.Model.from_dict(_old_model())
+    path = tmp_path / "v.jsonl"
+    path.write_text(json.dumps({"line_item": "cost", "coords": {"seg": "/", "period": "FY25"},
+                                "formula": {"python": "lambda x: x['cost'] * 2", "env": {}}, "source": SRC}) + "\n")
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs.*write lambda cost: cost \\* 2"):
+        m.load_jsonl(path)
 
 
 def test_allow_code_is_accepted_ignored_and_warned(tmp_path):

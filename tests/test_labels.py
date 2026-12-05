@@ -80,7 +80,7 @@ def test_a_label_goes_wherever_a_label_string_does(dim):
     m = tm.Model()
     m.add_dimension("unit_type", ["Studio", "2-bed"])
     m.add_item("count", ("unit_type",))
-    m.add_item("double", ("unit_type",), formula=lambda x: x["count"] * 2)
+    m.add_item("double", ("unit_type",), formula=lambda count: count * 2)
     label = m.dimensions["unit_type"]["Studio"]
     m.set_value("count", {"unit_type": label}, 4, SRC)
     assert m.get("count", unit_type="Studio") == 4
@@ -92,7 +92,7 @@ def test_a_label_goes_wherever_a_label_string_does(dim):
 def test_a_formula_may_use_text_methods_on_a_label_it_reads():
     m = tm.Model()
     m.add_dimension("unit_type", ["Studio"])
-    m.add_item("shout", ("unit_type",), dtype=str, formula=lambda x: x.coords["unit_type"].upper())
+    m.add_item("shout", ("unit_type",), dtype=str, formula=lambda coords: coords["unit_type"].upper())
     assert m.get("shout", unit_type="Studio") == "STUDIO"
 
 
@@ -105,8 +105,8 @@ def test_a_dimension_has_its_own_description_and_attrs_apart_from_its_labels():
 def test_the_library_raises_no_deprecation_warnings(dim, tmp_path):
     m = tm.Model()
     m.add_dimension("unit_type", [("Studio", "Studio apartment", {"beds": 0}), "Retail"])
-    m.add_item("count", ("unit_type",), formula=lambda x: x.attrs("unit_type").get("beds", 1))
-    m.add_check("beds", lambda x: x["count"] >= 0, {"unit_type": tm.filter_by_attrs(beds=0)})
+    m.add_item("count", ("unit_type",), formula=lambda count: count.attrs("unit_type").get("beds", 1))
+    m.add_check("beds", lambda count: count >= 0, {"unit_type": tm.filter_by_attrs(beds=0)})
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
         repr(m)

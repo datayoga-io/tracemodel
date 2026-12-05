@@ -27,9 +27,9 @@ def test_each_verb_records_one_op():
         m.add_item("rate", ("term",))
         m.set_value("rate", {"term": "T1"}, 5.0, SRC)
         m.set_value("rate", {"term": "T1"}, 6.0, SRC)
-        m.add_check("POS", coords={"term": tm.ANY}, expect=lambda x: x["rate"] > 0)
+        m.add_check("POS", coords={"term": tm.ANY}, expect=lambda rate: rate > 0)
         m.add_coords("term", ["T3"])  # re-expands POS: a detail, not an op of its own
-        m.set_formula("rate", lambda x: 1.0)
+        m.set_formula("rate", lambda coords: 1.0)
         m.remove_check("POS")
         m.remove_item("rate")  # clears its value first: one op per value, then the item
     assert [(o.kind, o.target) for o in ops] == [
@@ -47,7 +47,7 @@ def test_a_refused_verb_records_nothing():
     m = tm.Model()
     m.add_dimension("term", ["T1"])
     m.add_item("a", ("term",))
-    m.add_item("b", ("term",), formula=lambda x: x["a"])
+    m.add_item("b", ("term",), formula=lambda a: a)
     m.set_value("a", {"term": "T1"}, 1.0, SRC)
     with m.recording() as ops:
         with pytest.raises(tm.DefinitionError):
@@ -64,8 +64,8 @@ def test_ops_are_plain_data():
         m.add_dimension("month", tm.period_range("2026-01", periods=2, freq="M"))
         m.add_item("start", (), dtype="date")
         m.set_value("start", {}, "2026-01-16", SRC)
-        m.add_item("charge", ("month",), formula=lambda x: 100 * x.period.overlap(x["start"], None))
-        m.set_value("charge", {"month": "2026-02"}, lambda x: 90.0, SRC)
+        m.add_item("charge", ("month",), formula=lambda start: 100 * start.period.overlap(start, None))
+        m.set_value("charge", {"month": "2026-02"}, lambda coords: 90.0, SRC)
     again = [Op.from_data(json.loads(json.dumps(o.to_data()))) for o in ops]
     assert again == ops
     assert replay(tm.Model(), again).get("charge", month="2026-01") == pytest.approx(100 * 16 / 31)
@@ -79,7 +79,7 @@ def test_invert_undoes():
     with m.recording() as ops:
         m.set_value("rate", {"term": "T1"}, 5.0, SRC)
         m.add_coords("term", [("T3", "Third term")])
-        m.add_check("POS", coords={"term": tm.ANY}, expect=lambda x: x["rate"] > 0)
+        m.add_check("POS", coords={"term": tm.ANY}, expect=lambda rate: rate > 0)
         m.remove_coords("term", ["T2"])
     for op in reversed(ops):
         apply(m, invert(op))
@@ -122,12 +122,12 @@ def _session(rng: random.Random, m: tm.Model, steps: int) -> None:
         try:
             if verb == 0:
                 other = rng.choice(NAMES)
-                formula = rng.choice([None, f"lambda x: x['{other}'] * 2", "lambda x: 1.5"])
+                formula = rng.choice([None, f"lambda {other}: {other} * 2", "lambda coords: 1.5"])
                 m.add_item(name, dims, formula=formula, attrs=rng.choice([None, {"units": "USD"}]))
             elif verb in (1, 2, 3) and m.items:
                 item = m.items[rng.choice(list(m.items))]
                 coords = {d: rng.choice(m.dimensions[d].coords) for d in item.dims}
-                value = rng.choice([rng.uniform(-5, 5), tm.NIL, "lambda x: 3.0"])
+                value = rng.choice([rng.uniform(-5, 5), tm.NIL, "lambda coords: 3.0"])
                 m.set_value(item.name, coords, value, SRC)
             elif verb == 4 and len(m):
                 e = rng.choice(list(m))
@@ -135,13 +135,13 @@ def _session(rng: random.Random, m: tm.Model, steps: int) -> None:
             elif verb == 5:
                 m.remove_item(name)
             elif verb == 6 and name in m.items:
-                m.set_formula(name, rng.choice([None, "lambda x: 2.0", f"lambda x: x['{rng.choice(NAMES)}'] + 1"]))
+                m.set_formula(name, rng.choice([None, "lambda coords: 2.0", f"lambda {(n := rng.choice(NAMES))}: {n} + 1"]))
             elif verb == 7 and name in m.items:
                 m.update_item(name, description=rng.choice([None, "described"]))
             elif verb == 8 and m.items:
                 item = m.items[rng.choice(list(m.items))]
                 m.add_check(f"K{rng.randrange(3)}", coords={d: tm.ANY for d in item.dims} or None,
-                            expect=f"lambda x: x['{item.name}'] >= -10")
+                            expect=f"lambda {item.name}: {item.name} >= -10")
             elif verb == 9 and m.checks:
                 m.remove_check(rng.choice(list(m.checks)))
             elif verb == 10:

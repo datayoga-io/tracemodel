@@ -13,9 +13,9 @@ def m():
     m.add_dimension("term", ["T1", "T2", "T3"])
     m.add_item("amount", ("term",))
     m.add_item("firm", ("term",), dtype=bool)
-    m.add_item("firm_amount", ("term",), formula=lambda x: x["firm"] * x["amount"])
-    m.add_item("label", ("term",), dtype=str, formula=lambda x: "firm" if x["firm"] else "contingent")
-    m.add_item("big", ("term",), dtype=bool, formula=lambda x: x["amount"] > 100)
+    m.add_item("firm_amount", ("term",), formula=lambda firm, amount: firm * amount)
+    m.add_item("label", ("term",), dtype=str, formula=lambda firm: "firm" if firm else "contingent")
+    m.add_item("big", ("term",), dtype=bool, formula=lambda amount: amount > 100)
     with m.transaction():
         for t, amount, firm in [("T1", 150, True), ("T2", 80, False), ("T3", 40, True)]:
             m.set_value("amount", {"term": t}, amount, SRC)
@@ -50,13 +50,13 @@ def test_a_bool_is_not_a_number_item_value(m):
 
 
 def test_a_formula_must_give_a_bool(m):
-    m.add_item("bad", ("term",), dtype=bool, formula=lambda x: x["amount"])
+    m.add_item("bad", ("term",), dtype=bool, formula=lambda amount: amount)
     with pytest.raises(tm.DefinitionError, match="bad.*is bool, but its formula.*gave a number"):
         m.get("bad", term="T1")
 
 
 def test_a_number_item_does_not_take_a_bool_formula(m):
-    m.add_item("worse", ("term",), formula=lambda x: x["amount"] > 100)
+    m.add_item("worse", ("term",), formula=lambda amount: amount > 100)
     with pytest.raises(tm.DefinitionError, match="gave a bool"):
         m.get("worse", term="T1")
 
@@ -64,16 +64,16 @@ def test_a_number_item_does_not_take_a_bool_formula(m):
 def test_nil_is_not_false(m):
     m.set_value("firm", {"term": "T2"}, tm.NIL, SRC)
     assert m.get("firm", term="T2") is tm.NIL
-    m.add_item("known", ("term",), dtype=bool, formula=lambda x: not x["firm"].is_nil())
+    m.add_item("known", ("term",), dtype=bool, formula=lambda firm: not firm.is_nil())
     assert m.get("known", term="T2") is False and m.get("known", term="T1") is True
     with pytest.raises(tm.DefinitionError, match="is nil.*is_nil"):
         m.get("label", term="T2")
 
 
 def test_a_check_may_read_a_bool_item(m):
-    m.add_check("firm_when_big", lambda x: x["firm"] or x["amount"] < 100, coords={"term": tm.ANY})
+    m.add_check("firm_when_big", lambda firm, amount: firm or amount < 100, coords={"term": tm.ANY})
     assert m.check().ok
-    m.add_check("all_firm", lambda x: x["firm"], coords={"term": tm.ANY})
+    m.add_check("all_firm", lambda firm: firm, coords={"term": tm.ANY})
     assert {f.check.id for f in m.check().failures} == {"all_firm"}
 
 

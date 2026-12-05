@@ -22,7 +22,7 @@ def first_commit(repo):
     m.add_dimension("term", ["T1", "T2"])
     m.add_item("price", ("term",))
     m.add_item("qty", ("term",), dtype=int)
-    m.add_item("revenue", ("term",), formula=lambda x: x["price"] * x["qty"])
+    m.add_item("revenue", ("term",), formula=lambda price, qty: price * qty)
     with m.transaction():
         for t, price, qty in [("T1", 10.0, 40), ("T2", 9.0, 3)]:
             m.set_value("price", {"term": t}, price, SRC)
@@ -97,7 +97,7 @@ def test_the_model_at_a_commit_is_read_only(repo):
 def test_history_of_a_value_and_of_a_definition(repo):
     repo.model.set_value("qty", {"term": "T1"}, 48, SRC)
     repo.commit("revised")
-    repo.model.set_formula("revenue", lambda x: x["price"] * x["qty"] * 1.17)
+    repo.model.set_formula("revenue", lambda price, qty: price * qty * 1.17)
     repo.commit("with tax")
     versions = repo.history("qty", term="T1")
     assert [(v.commit.message, v.value["value"]) for v in versions] == [

@@ -18,12 +18,12 @@ def model():
     m.add_dimension("t", T)
     m.add_dimension("s", S)
     m.add_item("a", ("t", "s"))
-    m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
-    m.add_item("c", ("t", "s"), formula='lambda x: x["b"].lag("t") + 1')
+    m.add_item("b", ("t", "s"), formula='lambda a: a * 2')
+    m.add_item("c", ("t", "s"), formula='lambda b: b.lag("t") + 1')
     m.add_item("d", ("t",))
-    m.add_item("e", ("t",), formula='lambda x: x["d"] + 1')
+    m.add_item("e", ("t",), formula='lambda d: d + 1')
     m.add_item("fee", ())
-    m.add_check("b_small", lambda x: x["b"] < 150, coords={"t": "Q2", "s": tm.ANY}, description="b stays small")
+    m.add_check("b_small", lambda b: b < 150, coords={"t": "Q2", "s": tm.ANY}, description="b stays small")
     return m
 
 
@@ -35,9 +35,9 @@ def a_row(rng):
     if kind < 0.65:
         return {"line_item": "a", "coords": {"t": t, "s": s}, "value": None, "source": {}}
     if kind < 0.68:
-        return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": f"lambda x: {rng.randint(0, 9)} + 1", "source": {}}
+        return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": f"lambda coords: {rng.randint(0, 9)} + 1", "source": {}}
     if kind < 0.76:   # a cell formula that reads another cell, so its edges are written, replaced by the next formula or a value
-        return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": 'lambda x: x["d"] + 1', "source": {}}
+        return {"line_item": "a", "coords": {"t": t, "s": s}, "formula": 'lambda d: d + 1', "source": {}}
     if kind < 0.9:
         return {"line_item": "d", "coords": {"t": t}, "value": rng.randint(0, 99), "source": {}}
     return {"line_item": "fee", "coords": {}, "value": rng.randint(0, 9), "source": {}}

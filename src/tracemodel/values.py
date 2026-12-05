@@ -20,7 +20,7 @@ class Ref:
 
     A pointer: `add_item("line_engagement", ("line",), dtype=tm.Ref("engagement"))`. Its values
     are text like any str item's, checked against the dimension's labels. A formula follows one
-    with x["milestone_date"].sel(project=x["engagement_project"]).
+    with milestone_date.sel(project=engagement_project).
     """
 
     dim: str

@@ -15,8 +15,8 @@ def repo():
     m.add_dimension("term", ["T1", "T2"])
     m.add_item("price", ("term",))
     m.add_item("qty", ("term",))
-    m.add_item("revenue", ("term",), formula=lambda x: x["price"] * x["qty"])
-    m.add_check("PRICE-UNDER-20", coords={"term": tm.ANY}, expect=lambda x: x["price"] < 20)
+    m.add_item("revenue", ("term",), formula=lambda price, qty: price * qty)
+    m.add_check("PRICE-UNDER-20", coords={"term": tm.ANY}, expect=lambda price: price < 20)
     with m.transaction():
         for t in ("T1", "T2"):
             m.set_value("price", {"term": t}, 10.0, SRC)
@@ -119,7 +119,7 @@ def test_a_branch_change_that_no_longer_applies_is_refused(repo):
     with pytest.raises(tm.Conflicted, match="qty\\[term=T1\\].*the target says nothing"):
         repo.rebase("proposal")  # main removed the value the branch changed
     repo.model.set_value("qty", {"term": "T1"}, 20.0, SRC)  # back as it was
-    repo.model.add_check("QTY", coords={"term": tm.ANY}, expect=lambda x: x["qty"] > 0)
+    repo.model.add_check("QTY", coords={"term": tm.ANY}, expect=lambda qty: qty > 0)
     repo.commit("check qty instead")
     with pytest.raises(tm.LogError, match="rebasing 'proposal' onto 'main':.*qty"):
         repo.rebase("proposal")  # no conflict, but main has no qty to check
@@ -142,7 +142,7 @@ def test_rebase_carries_definitions(repo):
     m = repo.model
     m.add_item("extra", ("term",))
     m.set_value("extra", {"term": "T1"}, 7.0, SRC)
-    m.set_formula("revenue", lambda x: x["price"] * x["qty"] + x["extra"])
+    m.set_formula("revenue", lambda price, qty, extra: price * qty + extra)
     m.set_value("extra", {"term": "T2"}, 0.0, SRC)
     repo.commit("add extra")
     repo.rebase("proposal")

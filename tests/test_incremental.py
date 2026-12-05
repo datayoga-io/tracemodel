@@ -144,17 +144,18 @@ def test_a_formula_that_lists_an_open_dimensions_labels_sees_a_new_one(m):
 
 # == fallbacks ===============================================================
 
-def test_a_reader_written_with_x_falls_back_to_clearing_and_values_stay_right(m, runs):
-    m.add_item("first", ("supplier",), formula=lambda x: x["amount"].sel(purchase_date="2026-01-05"))
+def test_a_reader_of_a_fixed_label_beside_it_leaves_the_other_readers_alone(m, runs):
+    """Formerly a lambda of x here forgot everything on a new label; every formula now has read patterns."""
+    m.add_item("first", ("supplier",), formula=lambda amount: amount.sel(purchase_date="2026-01-05"))
     assert m.get("first", supplier="supplier1") == 100
     paid(m, "supplier1"), paid(m, "supplier2")
     runs.clear()
     with m.transaction():
-        line(m, "2026-03-14", "supplier3", 25)            # a new label, with a reader of x: everything is forgotten
+        line(m, "2026-03-14", "supplier3", 25)            # a new label: only what reads it is forgotten
     assert not runs
     assert (paid(m, "supplier1"), paid(m, "supplier2"), paid(m, "supplier3")) == (100, 200, 25)
-    assert runs[("paid", ("supplier2",))] == 1
-    line(m, "2026-01-05", "supplier3", 10)               # labels it has: the reader of x is forgotten whole
+    assert runs[("paid", ("supplier2",))] == 0
+    line(m, "2026-01-05", "supplier3", 10)               # labels it has: the reader of that label sees it
     assert m.get("first", supplier="supplier3") == 10
     assert (paid(m, "supplier2"), paid(m, "supplier3")) == (200, 35)
 

@@ -1,8 +1,8 @@
 """Cells: `model["net_sales"]` is the item with no coords fixed; `["/"]` and `.sel(...)` fix more.
 
 Displayed in IPython it is evaluated against the model's current values and shown as a table.
-Formulas and checks are lambdas of `x` (see formula.py); arithmetic on a Cell raises, showing
-the lambda to write instead.
+Formulas and checks are lambdas that name their inputs (see formula.py); arithmetic on a Cell
+raises, showing the lambda to write instead.
 """
 
 from __future__ import annotations
@@ -46,22 +46,23 @@ def _fmt(value: Any) -> str:
     return _fmt(value)
 
 
-def _formula_only(text: str) -> None:
+def _formula_only(text: str, model: Model) -> None:
     from .convert import from_text
+    from .model import _label_dims
 
     try:
-        hint = f": write lambda x: {from_text(text).split(': ', 1)[1]}"
+        hint = f": write {from_text(text, label_dim=_label_dims(model))}"
     except DefinitionError:
-        hint = ", e.g. lambda x: x['revenue'] * 0.6"
-    raise DefinitionError(f"{text}: formulas and checks are lambdas of the cell, x{hint}")
+        hint = ", e.g. lambda revenue: revenue * 0.6"
+    raise DefinitionError(f"{text}: formulas and checks are lambdas that name the items they read{hint}")
 
 
 def _op(symbol: str, reflected: bool = False):
     def method(self: Cell, other: Any = None) -> Any:
         if symbol in ("-u", "abs"):
-            _formula_only(f"-{self!r}" if symbol == "-u" else f"abs({self!r})")
+            _formula_only(f"-{self!r}" if symbol == "-u" else f"abs({self!r})", self.model)
         left, right = (other, self) if reflected else (self, other)
-        _formula_only(f"{left!r} {symbol} {right!r}")
+        _formula_only(f"{left!r} {symbol} {right!r}", self.model)
 
     return method
 
@@ -84,8 +85,8 @@ class Cell(_Shows):
     Item.ref). Such a cell stands for every label of those dims when a formula's reads are
     traced; at run time the label is known and the cell is an ordinary one.
 
-    A formula reads cells through its `x`; arithmetic on a Cell raises, with the lambda to
-    write instead.
+    A formula reads cells through the inputs it names; arithmetic on a Cell raises, with the
+    lambda to write instead.
     """
 
     def __init__(self, model: Model, item: Item, coords: Mapping[str, str] | None = None,
@@ -109,7 +110,7 @@ class Cell(_Shows):
 
     def __bool__(self) -> bool:
         raise DefinitionError(f"{self!r} has no single truth value: it is a value for each coord; "
-                              "in a formula, branch on x[...] (a number)")
+                              "in a formula, branch on an input's value (a number)")
 
     def __getitem__(self, label: str) -> Cell:
         """Fix one more coord by its label; the label must belong to exactly one free dim."""
@@ -163,7 +164,7 @@ class Cell(_Shows):
         return self.shift(**{dim: -n})
 
     def is_nil(self) -> None:
-        _formula_only(f"{self!r}.is_nil()")
+        _formula_only(f"{self!r}.is_nil()", self.model)
 
     def cells(self) -> list[Cell]:
         return [self]

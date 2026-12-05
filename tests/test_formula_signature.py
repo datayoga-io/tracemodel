@@ -1,5 +1,6 @@
-"""Formulas that name their inputs: lambda revenue, cost: revenue - cost, beside lambda x."""
+"""Formulas that name their inputs: lambda revenue, cost: revenue - cost, the only form; lambda x is refused."""
 
+import itertools
 import json
 from datetime import date
 
@@ -137,8 +138,8 @@ def test_an_unknown_parameter_fails_at_definition_naming_the_items(pnl):
         pnl.add_item("margin", ("month",), formula=lambda sales, cost: sales - cost, aliases={"sales": "revenue"})
 
 
-def test_a_misspelt_single_input_is_taken_as_the_cell_and_says_so(pnl):
-    with pytest.raises(tm.DefinitionError, match="'net_sale' is not an item, so it is the cell.*items: net_sales, cost"):
+def test_a_misspelt_single_input_fails_at_definition_naming_the_items(pnl):
+    with pytest.raises(tm.DefinitionError, match="'net_sale' is not an item, an alias or coords; items: net_sales, cost"):
         pnl.add_item("total", (), formula=lambda net_sale: sum(v for _, v in net_sale.items()))
 
 
@@ -161,7 +162,7 @@ def test_a_formula_reads_its_own_item_by_name(pnl):
     assert pnl.get("cumulative", month="2026-03") == 370
 
 
-def test_signature_formulas_loop_like_x(pnl):
+def test_a_signature_formula_that_loops_is_refused(pnl):
     with pytest.raises(tm.DefinitionError, match="circular formula"):
         pnl.add_item("a", ("month",), formula=lambda cost, a: a + cost)
 
@@ -280,48 +281,53 @@ def sales():
     return m
 
 
-def _same(m, dims, new, old):
-    m.add_item("new", dims, formula=new)
-    m.add_item("old", dims, formula=old)
-    assert str(m.table("new")).replace("new", "?") == str(m.table("old")).replace("old", "?")
-    return m.table("new")
+def _values(m, dims, formula):
+    """The new item's value per cell (None when missing); the expected values below are what the same formula
+    written as a lambda of x gave, before x was removed."""
+    m.add_item("new", dims, formula=formula)
+    out = {}
+    for combo in itertools.product(*(m.dimensions[d].coords for d in dims)):
+        try:
+            out[combo if len(combo) > 1 else combo[0]] = m.get("new", **dict(zip(dims, combo)))
+        except tm.MissingValue:
+            out[combo if len(combo) > 1 else combo[0]] = None
+    return out
 
 
-def test_value_arithmetic_matches_x(sales):
-    _same(sales, ("month",), lambda revenue, cost: revenue - cost, lambda x: x["revenue"] - x["cost"])
-    assert sales.get("new", month="2026-02") == 110 - 41
+def test_value_arithmetic(sales):
+    assert _values(sales, ("month",), lambda revenue, cost: revenue - cost) == {
+        "2026-01": 60, "2026-02": 110 - 41, "2026-03": 78}
 
 
-def test_shift_matches_x(sales):
-    _same(sales, ("month",), lambda revenue: revenue.shift(month=-1) - revenue,
-          lambda x: x["revenue"].shift(month=-1) - x["revenue"])
-    assert sales.get("new", month="2026-01") == 10
+def test_shift(sales):
+    assert _values(sales, ("month",), lambda revenue: revenue.shift(month=-1) - revenue) == {
+        "2026-01": 10, "2026-02": 10, "2026-03": None}
 
 
-def test_sel_matches_x(sales):
-    _same(sales, ("month",), lambda sales: sales.sel(region="/EU") * 2, lambda x: x["sales"].sel(region="/EU") * 2)
+def test_sel(sales):
+    assert _values(sales, ("month",), lambda sales: sales.sel(region="/EU") * 2) == {
+        "2026-01": 0, "2026-02": 20, "2026-03": 40}
 
 
-def test_children_loop_matches_x(sales):
-    _same(sales, ("region", "month"), lambda sales: sum(sales.sel(region=c) for c in sales.children("region")),
-          lambda x: sum(x["sales"].sel(region=c) for c in x.children("region")))
-    assert sales.get("new", region="/EU", month="2026-02") == 10 + 1 + 10 + 2
+def test_children_loop(sales):
+    found = _values(sales, ("region", "month"), lambda sales: sum(sales.sel(region=c) for c in sales.children("region")))
+    assert found[("/EU", "2026-01")] == 3 and found[("/EU", "2026-02")] == 10 + 1 + 10 + 2
+    assert found[("/EU", "2026-03")] == 43
+    assert all(v == 0 for (region, _), v in found.items() if region != "/EU")   # a leaf has no children
 
 
-def test_labels_by_attrs_loop_matches_x(sales):
-    _same(sales, ("category",),
-          lambda product_sales, coords: sum(product_sales.sel(product=p)
-                                            for p in product_sales.labels("product", category=coords["category"])),
-          lambda x: sum(x["product_sales"].sel(product=p) for p in x.labels("product", category=x.coords["category"])))
-    assert sales.get("new", category="food") == 11
+def test_labels_by_attrs_loop(sales):
+    assert _values(sales, ("category",),
+                   lambda product_sales, coords: sum(product_sales.sel(product=p)
+                                                     for p in product_sales.labels("product", category=coords["category"]))
+                   ) == {"food": 11, "tools": 7}
 
 
-def test_lag_lead_is_nil_and_attrs_match_x(sales):
+def test_lag_lead_is_nil_and_attrs(sales):
     sales.set_value("cost", {"month": "2026-02"}, tm.NIL)
-    _same(sales, ("month",), lambda revenue, cost: (revenue.lead("month", 1) if cost.is_nil() else revenue.lag("month"))
-          + len(revenue.attrs("month")),
-          lambda x: (x["revenue"].lead("month", 1) if x["cost"].is_nil() else x["revenue"].lag("month"))
-          + len(x.attrs("month")))
+    assert _values(sales, ("month",), lambda revenue, cost: (revenue.lead("month", 1) if cost.is_nil()
+                                                             else revenue.lag("month")) + len(revenue.attrs("month"))
+                   ) == {"2026-01": None, "2026-02": 120, "2026-03": 110}
 
 
 def test_date_labels_go_into_sel():
@@ -365,3 +371,68 @@ def test_a_signature_formula_needs_an_argument():
         tm.Formula.of(lambda: 1)
     with pytest.raises(tm.DefinitionError, match=r"\*args"):
         tm.Formula.of(lambda *items: 1)
+
+
+# == lambda x is gone =======================================================
+
+@pytest.mark.parametrize("formula, shown", [
+    (lambda x: x["a"], "lambda a: a"),
+    ("lambda x: x['a'] - x['b']", "lambda a, b: a - b"),
+    ("lambda x: x['a'] if x.coords['p'] == 'P1' else 0", "lambda a, coords: a if coords['p'] == 'P1' else 0"),
+])
+def test_lambda_x_is_refused_at_definition_with_the_signature_form(formula, shown):
+    m = tm.Model()
+    m.add_dimension("p", ["P1", "P2"])
+    m.add_item("a", ("p",))
+    m.add_item("b", ("p",))
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs: lambda revenue, cost: revenue - cost") as e:
+        m.add_item("c", ("p",), formula=formula)
+    assert f"write {shown}" in str(e.value)
+    assert "c" not in m.items
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs"):
+        m.add_check("POS", coords={"p": tm.ANY}, expect=formula)
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs"):
+        m.set_value("a", {"p": "P1"}, formula)
+
+
+def test_lambda_x_that_does_more_than_name_items_still_shows_the_form():
+    with pytest.raises(tm.DefinitionError, match=r"formulas name their inputs: lambda revenue, cost: revenue - cost$"):
+        tm.formula.Formula("lambda x: x.lag('p') * 2")
+
+
+def test_an_item_named_x_is_read_by_name_beside_others_or_through_an_alias():
+    m = tm.Model()
+    m.add_dimension("p", ["P1"])
+    m.add_item("x", ("p",))
+    m.add_item("y", ("p",))
+    m.add_item("both", ("p",), formula=lambda x, y: x + y)
+    m.add_item("double", ("p",), formula=lambda x_value: x_value * 2, aliases={"x_value": "x"})
+    m.set_value("x", {"p": "P1"}, 2)
+    m.set_value("y", {"p": "P1"}, 3)
+    assert (m.get("both", p="P1"), m.get("double", p="P1")) == (5, 4)
+
+
+def test_a_saved_model_or_log_with_lambda_x_gives_the_same_error(tmp_path):
+    m = tm.Model()
+    m.add_dimension("p", ["P1"])
+    m.add_item("revenue", ("p",))
+    m.add_item("cost", ("p",), formula=lambda revenue: revenue * 0.6)
+    m.add_check("POS", coords={"p": tm.ANY}, expect=lambda cost: cost >= 0)
+    m.add_item("bonus", ("p",))
+    data = m.to_dict()
+    old_item = json.loads(json.dumps(data).replace("lambda revenue: revenue * 0.6", "lambda x: x['revenue'] * 0.6"))
+    with pytest.raises(tm.DefinitionError, match=r"item 'cost': formula .*formulas name their inputs.*"
+                                                 r"write lambda revenue: revenue \* 0.6"):
+        tm.Model.from_dict(old_item)
+    old_check = json.loads(json.dumps(data).replace("lambda cost: cost >= 0", "lambda x: x['cost'] >= 0"))
+    with pytest.raises(tm.DefinitionError, match=r"check 'POS'.*formulas name their inputs.*write lambda cost: cost >= 0"):
+        tm.Model.from_dict(old_check)
+    (tmp_path / "v.jsonl").write_text(json.dumps({"line_item": "bonus", "coords": {"p": "P1"},
+                                                  "formula": "lambda x: x['cost'] + 1", "source": {}}) + "\n")
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs.*write lambda cost: cost \\+ 1"):
+        m.load_jsonl(tmp_path / "v.jsonl")
+    with m.recording() as ops:
+        m.set_value("bonus", {"p": "P1"}, lambda cost: cost + 1)
+    op = json.loads(json.dumps(ops[0].to_data()).replace("lambda cost: cost + 1", "lambda x: x['cost'] + 1"))
+    with pytest.raises(tm.DefinitionError, match="formulas name their inputs"):
+        tm.ops.replay(m, [tm.ops.Op.from_data(op)])

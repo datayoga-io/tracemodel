@@ -18,14 +18,14 @@ def build():
     m.add_item("revenue", ("line", "period"))
     m.add_item("rate", ())
     m.add_item("use_rate", (), dtype=int)
-    m.add_item("cost", ("line", "period"), formula=lambda x: x["revenue"] * 0.6)
+    m.add_item("cost", ("line", "period"), formula=lambda revenue: revenue * 0.6)
     m.add_item("margin", ("line", "period"),                                      # which cells it reads depends on use_rate
-               formula=lambda x: x["revenue"] * x["rate"] if x["use_rate"] == 1 else x["revenue"] - x["cost"])
+               formula=lambda revenue, rate, use_rate, cost: revenue * rate if use_rate == 1 else revenue - cost)
     m.add_item("cum", ("line", "period"),                                         # a chain along period
-               formula=lambda x: x["margin"] + (x.lag("period") if x.coords["period"] != "P1" else 0))
+               formula=lambda margin, cum, coords: margin + (cum.lag("period") if coords["period"] != "P1" else 0))
     m.add_check("COST-BELOW-REVENUE", coords={"line": tm.ANY, "period": tm.ANY},
-                expect=lambda x: x["cost"] <= x["revenue"])
-    m.add_check("CUM-POSITIVE", coords={"line": tm.ANY}, expect=lambda x: x["cum"].sel(period="P4") > 0)
+                expect=lambda cost, revenue: cost <= revenue)
+    m.add_check("CUM-POSITIVE", coords={"line": tm.ANY}, expect=lambda cum: cum.sel(period="P4") > 0)
     with m.transaction():
         for i, line in enumerate(LINES):
             for j, p in enumerate(PERIODS):
@@ -88,8 +88,8 @@ def test_a_missing_input_entered_later():
     m.add_dimension("period", PERIODS)
     m.add_item("price", ("period",))
     m.add_item("units", ("period",))
-    m.add_item("sales", ("period",), formula=lambda x: x["price"] * x["units"])
-    m.add_item("double", ("period",), formula=lambda x: x["sales"] * 2)
+    m.add_item("sales", ("period",), formula=lambda price, units: price * units)
+    m.add_item("double", ("period",), formula=lambda sales: sales * 2)
     m.set_value("price", {"period": "P1"}, 3, SRC)
     with pytest.raises(tm.MissingValue):
         m.get("double", period="P1")
@@ -102,7 +102,7 @@ def test_overrides_and_cell_formulas():
     values(m)
     m.set_value("cost", {"line": "a", "period": "P1"}, 10, SRC)  # over the formula
     assert m.get("margin", line="a", period="P1") == 90
-    m.set_value("cost", {"line": "a", "period": "P1"}, lambda x: x["revenue"] * 0.9, SRC)  # this cell's own formula
+    m.set_value("cost", {"line": "a", "period": "P1"}, lambda revenue: revenue * 0.9, SRC)  # this cell's own formula
     assert m.get("margin", line="a", period="P1") == pytest.approx(10)
     m.set_value("revenue", {"line": "a", "period": "P1"}, 200, SRC)
     assert m.get("margin", line="a", period="P1") == pytest.approx(20)
@@ -123,7 +123,7 @@ def test_check_runs_follow_their_reads():
 def test_a_replaced_check_runs_again():
     m = build()
     assert m.check().ok
-    m.add_check("COST-BELOW-REVENUE", coords={"line": tm.ANY, "period": tm.ANY}, expect=lambda x: x["cost"] <= 0)
+    m.add_check("COST-BELOW-REVENUE", coords={"line": tm.ANY, "period": tm.ANY}, expect=lambda cost: cost <= 0)
     assert len(m.check().failures) == len(LINES) * len(PERIODS)
 
 
@@ -150,7 +150,7 @@ def test_random_edits_match_a_full_recalculation():
         elif roll < 0.8:
             m.set_value("rate", {}, rng.choice([0.1, 0.5, 2.0]), SRC)
         elif roll < 0.9:
-            m.set_value("cost", {"line": line, "period": p}, rng.choice([tm.NIL, 5, lambda x: x["revenue"] * 0.3]), SRC)
+            m.set_value("cost", {"line": line, "period": p}, rng.choice([tm.NIL, 5, lambda revenue: revenue * 0.3]), SRC)
         else:
             m.set_value("margin", {"line": line, "period": p}, rng.randint(0, 50), SRC)
         if rng.random() < 0.5:

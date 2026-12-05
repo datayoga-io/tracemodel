@@ -18,13 +18,13 @@ def build():
     m.add_dimension("milestone", MILESTONES)
     m.add_dimension("contract", ["C-104", "C-110"])
     m.add_item("baseline_date", ("milestone",), dtype="date")
-    m.add_item("forecast_date", ("milestone",), dtype=date, formula=lambda x: x["baseline_date"])
+    m.add_item("forecast_date", ("milestone",), dtype=date, formula=lambda baseline_date: baseline_date)
     m.add_item("slip_days", ("milestone",), dtype=int,
-               formula=lambda x: (x["forecast_date"] - x["baseline_date"]).days)
-    m.add_item("payment", ("contract", "milestone"), formula=lambda x: 0)
-    m.add_item("planned_cost", ("contract", "month"), formula=lambda x: sum(
-        x["payment"].sel(milestone=ms) for ms in MILESTONES
-        if x["forecast_date"].sel(milestone=ms).dt.to_period("M") == x.coords["month"]))
+               formula=lambda forecast_date, baseline_date: (forecast_date - baseline_date).days)
+    m.add_item("payment", ("contract", "milestone"), formula=lambda coords: 0)
+    m.add_item("planned_cost", ("contract", "month"), formula=lambda payment, forecast_date, coords: sum(
+        payment.sel(milestone=ms) for ms in MILESTONES
+        if forecast_date.sel(milestone=ms).dt.to_period("M") == coords["month"]))
     with m.transaction():
         m.set_value("baseline_date", {"milestone": "footings"}, date(2026, 3, 20), SRC)
         m.set_value("baseline_date", {"milestone": "topped_out"}, "2026-06-15", SRC)  # ISO, as pandas reads it
@@ -83,12 +83,12 @@ def test_milestone_date_places_payments(m):
 
 
 def test_expressions_with_dates(m):
-    m.add_item("deadline", ("milestone",), dtype=date, formula=lambda x: x["baseline_date"] + timedelta(days=14))
-    assert repr(m.items["deadline"].formula) == "x['baseline_date'] + timedelta(days=14)"
+    m.add_item("deadline", ("milestone",), dtype=date, formula=lambda baseline_date: baseline_date + timedelta(days=14))
+    assert repr(m.items["deadline"].formula) == "baseline_date + timedelta(days=14)"
     assert m.get("deadline", milestone="footings") == date(2026, 4, 3)
     m.add_check("ON-TIME", coords={"milestone": tm.ANY},
-                expect=lambda x: x["forecast_date"] <= x["baseline_date"] + timedelta(days=30))
-    m.add_check("AFTER-START", coords={"milestone": tm.ANY}, expect=lambda x: x["baseline_date"] >= date(2026, 1, 1))
+                expect=lambda forecast_date, baseline_date: forecast_date <= baseline_date + timedelta(days=30))
+    m.add_check("AFTER-START", coords={"milestone": tm.ANY}, expect=lambda baseline_date: baseline_date >= date(2026, 1, 1))
     assert m.check().ok
     m.set_value("forecast_date", {"milestone": "footings"}, "2026-05-01", SRC)
     (late,) = m.check().failures
@@ -99,28 +99,28 @@ def test_expressions_with_dates(m):
 
 def test_value_check_compares_with_iso_string(m):
     m.add_check("IN-2026", coords={"milestone": tm.ANY},
-                expect=lambda x: "2026-01-01" <= x["forecast_date"] and x["forecast_date"] <= "2026-12-31")
+                expect=lambda forecast_date: "2026-01-01" <= forecast_date and forecast_date <= "2026-12-31")
     assert m.check().ok
 
 
 def test_dt_fields(m):
-    m.add_item("quarter", ("milestone",), dtype=int, formula=lambda x: x["baseline_date"].dt.quarter)
+    m.add_item("quarter", ("milestone",), dtype=int, formula=lambda baseline_date: baseline_date.dt.quarter)
     m.add_item("month_end", ("milestone",), dtype=date,
-               formula=lambda x: x["baseline_date"].dt.date.replace(day=x["baseline_date"].dt.days_in_month))
+               formula=lambda baseline_date: baseline_date.dt.date.replace(day=baseline_date.dt.days_in_month))
     assert m.get("quarter", milestone="topped_out") == 2
     assert m.get("month_end", milestone="footings") == date(2026, 3, 31)
 
 
 def test_mixing_dates_and_numbers_is_an_error(m):
-    m.add_check("BAD", coords={"milestone": tm.ANY}, expect=lambda x: x["baseline_date"] > 0)
+    m.add_check("BAD", coords={"milestone": tm.ANY}, expect=lambda baseline_date: baseline_date > 0)
     run = m.check().results[0]
     assert not run.passed and "can't compare a date with a number" in run.error
     with pytest.raises(tm.DefinitionError, match="can't compute date \\+ number.*timedelta"):
-        m.evaluate(lambda x: x["baseline_date"] + 1)
+        m.evaluate(lambda baseline_date: baseline_date + 1)
 
 
 def test_formula_result_must_match_dtype(m):
-    m.add_item("duration", ("milestone",), formula=lambda x: x["forecast_date"] - x["baseline_date"])
+    m.add_item("duration", ("milestone",), formula=lambda forecast_date, baseline_date: forecast_date - baseline_date)
     with pytest.raises(tm.DefinitionError, match=r"is float, but .* gave a timedelta.*\.days"):
         m.get("duration", milestone="footings")
 
@@ -130,9 +130,9 @@ def test_nil_date(m):
     m.set_value("actual_date", {"milestone": "footings"}, tm.NIL, SRC)  # cancelled: will never happen
     assert m.get("actual_date", milestone="footings") is tm.NIL
     m.add_check("DONE-OR-NIL", coords={"milestone": ["footings"]},
-                expect=lambda x: x["actual_date"].is_nil() or x["actual_date"] >= x["baseline_date"])
+                expect=lambda actual_date, baseline_date: actual_date.is_nil() or actual_date >= baseline_date)
     assert m.check().ok
-    m.add_check("NO-GUARD", coords={"milestone": ["footings"]}, expect=lambda x: x["actual_date"] >= x["baseline_date"])
+    m.add_check("NO-GUARD", coords={"milestone": ["footings"]}, expect=lambda actual_date, baseline_date: actual_date >= baseline_date)
     run = m.check().filter("NO-GUARD").results[0]
     assert not run.passed and "is nil" in run.error
 
@@ -145,8 +145,8 @@ def test_table_shows_iso_dates(m):
 def test_save_and_load(m, tmp_path):
     cutoff = date(2026, 6, 1)
     m.add_item("before_cutoff", ("milestone",), dtype=int,
-               formula=lambda x, cutoff=cutoff: int(x["forecast_date"] < cutoff))
-    m.add_item("deadline", ("milestone",), dtype=date, formula=lambda x: x["baseline_date"] + timedelta(days=14))
+               formula=lambda forecast_date, cutoff=cutoff: int(forecast_date < cutoff))
+    m.add_item("deadline", ("milestone",), dtype=date, formula=lambda baseline_date: baseline_date + timedelta(days=14))
     m.set_value("forecast_date", {"milestone": "topped_out"}, date(2026, 5, 28), SRC)
     m.save(tmp_path / "model.json")
     m.to_jsonl(tmp_path / "values.jsonl")

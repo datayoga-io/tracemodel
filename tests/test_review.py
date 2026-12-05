@@ -15,8 +15,8 @@ def base(repo):
     m.add_dimension("term", ["T1", "T2"])
     m.add_item("price", ("term",))
     m.add_item("qty", ("term",))
-    m.add_item("revenue", ("term",), formula=lambda x: x["price"] * x["qty"])
-    m.add_check("PRICE-UNDER-20", coords={"term": tm.ANY}, expect=lambda x: x["price"] < 20)
+    m.add_item("revenue", ("term",), formula=lambda price, qty: price * qty)
+    m.add_check("PRICE-UNDER-20", coords={"term": tm.ANY}, expect=lambda price: price < 20)
     with m.transaction():
         for t in ("T1", "T2"):
             m.set_value("price", {"term": t}, 10.0, SRC)
