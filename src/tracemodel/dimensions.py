@@ -208,25 +208,70 @@ class Dimension:
         self.time: PeriodRange | None = coords if isinstance(coords, PeriodRange) else None
         if isinstance(coords, Hierarchy):
             self.hierarchy: Hierarchy | None = coords
-            self.coords: tuple[str, ...] = coords.paths
+            codes = coords.paths
             self.descriptions, self.label_attrs = coords.descriptions, coords.label_attrs
         else:
             if isinstance(coords, str):
                 raise DefinitionError(f"dimension {name!r}: coords must be a list, got the string {coords!r}")
             self.hierarchy = None
             parsed = _Labels(coords)
-            self.coords = parsed.labels
+            codes = parsed.labels
             self.descriptions, self.label_attrs = parsed.descriptions, parsed.label_attrs
-            if len(set(self.coords)) != len(self.coords):
+            if len(set(codes)) != len(codes):
                 raise DefinitionError(f"dimension {name!r} has duplicate coords")
-        if not self.coords and not open:
+        if not codes and not open:
             raise DefinitionError(f"dimension {name!r} has no coords; declare it open=True to take labels from set_value")
-        for c in self.coords:
+        for c in codes:
             if not isinstance(c, str):
                 raise DefinitionError(f"dimension {name!r}: coord {c!r} must be a string")
-        self.index: dict[str, int] = {c: i for i, c in enumerate(self.coords)}  # label -> position
-        self.labels: tuple[Label, ...] = tuple(  # the same labels as objects; `coords` stays plain text
-            Label(c, name, self._described(c), self.label_attrs.get(c)) for c in self.coords)
+        self.index: dict[str, int] = {c: i for i, c in enumerate(codes)}  # label -> position
+        # Lists an open dimension appends to in place (`_append`); `coords` and `labels` read them as tuples.
+        self._codes: list[str] = list(codes)
+        self._labels: list[Label] = [Label(c, name, self._described(c), self.label_attrs.get(c)) for c in codes]
+        self._coords_tuple: tuple[str, ...] | None = tuple(codes)
+        self._labels_tuple: tuple[Label, ...] | None = None
+
+    @property
+    def coords(self) -> tuple[str, ...]:
+        """The labels, in order, as plain text."""
+        if self._coords_tuple is None:
+            self._coords_tuple = tuple(self._codes)
+        return self._coords_tuple
+
+    @property
+    def labels(self) -> tuple[Label, ...]:
+        """The same labels as objects, with their description and attrs; `coords` stays plain text."""
+        if self._labels_tuple is None:
+            self._labels_tuple = tuple(self._labels)
+        return self._labels_tuple
+
+    def _append(self, entries: list[tuple[str, str | None, dict[str, Any]]]) -> None:
+        """Add new labels at the end, in place, in time that doesn't grow with the labels already there: how an
+        open dimension takes the labels set_value brings. `entries` are parsed (code, description, attrs). The
+        model takes them back with `_truncate`."""
+        codes = [e[0] for e in entries]
+        if len(set(codes)) != len(codes) or any(c in self.index for c in codes):
+            raise DefinitionError(f"dimension {self.name!r} has duplicate coords")
+        for code, description, attrs in entries:
+            self.index[code] = len(self._codes)
+            self._codes.append(code)
+            if description is not None:
+                self.descriptions[code] = description
+            if attrs:
+                self.label_attrs[code] = attrs
+            self._labels.append(Label(code, self.name, self._described(code), attrs))
+        self._coords_tuple = self._labels_tuple = None
+
+    def _truncate(self, size: int) -> None:
+        """Keep only the first `size` labels: undo `_append`."""
+        if len(self._codes) <= size:
+            return
+        for code in self._codes[size:]:
+            del self.index[code]
+            self.descriptions.pop(code, None)
+            self.label_attrs.pop(code, None)
+        del self._codes[size:], self._labels[size:]
+        self._coords_tuple = self._labels_tuple = None
 
     def label(self, value: Any) -> str:
         """`value` as this dimension writes a label: a date dimension's as "YYYY-MM-DD"."""
@@ -251,7 +296,7 @@ class Dimension:
     def __getitem__(self, label: str) -> Label:
         """The label as an object: `dim["PA"].description`, `dim["PA"].attrs`."""
         self.require(label)
-        return self.labels[self.index[label]]
+        return self._labels[self.index[label]]
 
     def period(self, label: str) -> Period:
         """A time dimension's label as a Period, with its dates: start_time, end_time, days."""

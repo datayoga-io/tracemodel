@@ -1,6 +1,7 @@
 """Open dimensions gain labels from set_value; date dimensions hold ISO dates as labels."""
 
 import json
+import time
 from datetime import date, datetime
 
 import pytest
@@ -181,3 +182,110 @@ def _empty_definition():
     m.add_dimension("purchase_date", open=True, dtype="date")
     m.add_item("amount", ("purchase_date", "supplier"))
     return m.to_dict()
+
+
+def _facts(n, suppliers):
+    """n facts, each on a new date, over `suppliers` suppliers."""
+    start = date(2000, 1, 1).toordinal()
+    return [({"purchase_date": date.fromordinal(start + i), "supplier": f"supplier{i % suppliers}"}, float(i))
+            for i in range(n)]
+
+
+def test_entering_facts_on_new_labels_takes_time_in_proportion_to_them(m):
+    facts, chunk = _facts(20_000, 2_000), 2_000
+    times = []
+    for start in range(0, len(facts), chunk):
+        started = time.perf_counter()
+        for coords, value in facts[start:start + chunk]:
+            m.set_value("amount", coords, value)
+        times.append(time.perf_counter() - started)
+    assert len(m.dimensions["purchase_date"].coords) == 20_000 and len(m.dimensions["supplier"].coords) == 2_000
+    assert times[-1] < 3 * times[0], f"the last {chunk} facts took {times[-1]:.3f}s, the first {times[0]:.3f}s"
+
+
+def test_a_new_label_is_recorded_as_the_label_appended_not_the_whole_dimension(m):
+    for coords, value in _facts(100, 10):
+        m.set_value("amount", coords, value)
+    with m.recording() as ops:
+        m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier99"}, 1)
+    assert [op.to_data() for op in ops[:2]] == [
+        {"kind": "coords.add", "key": "purchase_date", "old": {"name": "purchase_date"},
+         "new": {"name": "purchase_date", "append": ["2026-01-05"]}},
+        {"kind": "coords.add", "key": "supplier", "old": {"name": "supplier"},
+         "new": {"name": "supplier", "append": ["supplier99"]}},
+    ]
+
+
+def test_new_labels_undo_in_reverse(m):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    with m.recording() as ops:
+        m.set_value("amount", {"purchase_date": "2026-01-06", "supplier": "supplier2"}, 200)
+        m.add_coords("supplier", [("supplier3", "Third supplier", {"kind": "new"})])
+    for op in reversed(ops):
+        tm.ops.apply(m, tm.ops.invert(op))
+    assert m.dimensions["supplier"].coords == ("supplier1",)
+    assert m.dimensions["purchase_date"].coords == ("2026-01-05",)
+    assert "supplier3" not in m.dimensions["supplier"].descriptions
+    assert [e.value for e in m] == [100]
+    for op in ops:  # and redo
+        tm.ops.apply(m, op)
+    assert m.dimensions["supplier"].coords == ("supplier1", "supplier2", "supplier3")
+    assert m.dimensions["supplier"]["supplier3"].attrs == {"kind": "new"}
+    assert m.get("amount", purchase_date="2026-01-06", supplier="supplier2") == 200
+
+
+def test_a_refused_value_takes_back_only_its_own_new_labels(m):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    supplier = m.dimensions["supplier"]
+    with m.recording() as ops, pytest.raises(tm.InvalidValue):
+        m.set_value("amount", {"purchase_date": "2026-01-06", "supplier": "supplier2"}, "a lot")
+    assert ops == []
+    assert supplier.coords == ("supplier1",) and "supplier2" not in supplier
+    assert m.dimensions["purchase_date"].coords == ("2026-01-05",)
+    m.set_value("amount", {"purchase_date": "2026-01-07", "supplier": "supplier3"}, 300)
+    assert supplier.coords == ("supplier1", "supplier3") and supplier.index["supplier3"] == 1
+    assert m.get("amount", purchase_date="2026-01-07", supplier="supplier3") == 300
+
+
+def test_a_rolled_back_transaction_takes_back_the_labels_it_added(m):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    with pytest.raises(RuntimeError), m.transaction():
+        for coords, value in _facts(50, 5):
+            m.set_value("amount", coords, value)
+        raise RuntimeError("stop")
+    assert m.dimensions["supplier"].coords == ("supplier1",)
+    assert m.dimensions["purchase_date"].coords == ("2026-01-05",)
+    assert len(list(m)) == 1
+    m.set_value("amount", {"purchase_date": "2026-01-06", "supplier": "supplier2"}, 200)
+    assert m.dimensions["supplier"].coords == ("supplier1", "supplier2")
+
+
+def test_appended_labels_replay_into_another_model_and_through_a_repo(m, tmp_path):
+    with m.recording() as ops:
+        for coords, value in _facts(30, 4):
+            m.set_value("amount", coords, value)
+    other = tm.Model.from_dict(_empty_definition())
+    tm.ops.replay(other, ops)
+    assert other.dimensions["supplier"].coords == m.dimensions["supplier"].coords
+    assert other.dimensions["purchase_date"].coords == m.dimensions["purchase_date"].coords
+    tm.ops.replay(other, ops)  # labels it already has are not added again
+    assert other.dimensions["supplier"].coords == m.dimensions["supplier"].coords
+    repo = tm.Repo.open(tmp_path, "modeler")
+    tm.ops.replay(repo.model, [tm.Op("dimension.add", d["name"], None, d) for d in _empty_definition()["dimensions"]]
+                  + [tm.Op("item.add", "amount", None, _empty_definition()["items"][0])])
+    repo.commit("dimensions")
+    tm.ops.replay(repo.model, ops)
+    repo.commit("purchases")
+    again = tm.Repo.open(tmp_path, "modeler")
+    assert again.model.dimensions["supplier"].coords == m.dimensions["supplier"].coords
+    assert again.model.get("amount", purchase_date="2000-01-30", supplier="supplier1") == 29
+
+
+def test_a_coords_add_recorded_with_the_whole_dimension_still_applies_and_undoes(m):
+    op = tm.Op("coords.add", "supplier", {"name": "supplier", "open": True, "coords": []},
+               {"name": "supplier", "open": True, "coords": ["supplier1", ["supplier2", "Second supplier"]]})
+    tm.ops.apply(m, op)
+    assert m.dimensions["supplier"].coords == ("supplier1", "supplier2")
+    assert m.dimensions["supplier"]["supplier2"].description == "Second supplier"
+    tm.ops.apply(m, tm.ops.invert(op))
+    assert m.dimensions["supplier"].coords == ()

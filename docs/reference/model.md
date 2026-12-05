@@ -104,7 +104,9 @@ model.dimensions["supplier"].coords   # ("supplier1",)
   still needs at least one coord.
 - The label is added as `add_coords` adds it, recorded as a `coords.add` op before the
   `value.set`, so it is versioned and undone with the value. If the value is refused, the label is
-  not added.
+  not added. The label is appended in place, and the op holds only the labels appended
+  (`{"name": "supplier", "append": ["supplier9"]}`), so a new label costs the same however many the
+  dimension has.
 - `dtype="date"` makes the labels dates. A label is given as a `datetime.date`, a
   `datetime.datetime` (its date) or the text `"YYYY-MM-DD"`, and kept as that text, so
   `date(2026, 3, 14)` and `"2026-03-14"` are one label. Any other form, such as `"14/03/2026"`,

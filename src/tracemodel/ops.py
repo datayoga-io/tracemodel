@@ -6,6 +6,12 @@ theirs first: remove_item records a value.clear for each value, then item.remove
 object before (`old`) and after (`new`) as plain data, in the shapes the definition and values
 files use, so an op undoes itself (`invert`) and replays into another model (`apply`) through the
 same verb, checked the same way.
+
+One op holds less: a coords.add on an open dimension, which set_value records for each new label,
+holds only the labels it appends, so its size doesn't grow with the labels already there:
+old {"name": "supplier"}, new {"name": "supplier", "append": ["supplier9"]}. Its inverse, a
+coords.remove with the labels in `old`, takes those labels away. (Such ops recorded earlier hold
+the whole dimension before and after, as every other coords op does; they still apply.)
 """
 
 from __future__ import annotations
@@ -88,14 +94,21 @@ def apply(model: Model, op: Op) -> None:
     elif kind == "dimension.remove":
         model.remove_dimension(key)
     elif kind == "coords.add":
-        if "time" in new:  # the whole spine: add_coords takes the periods that continue it
+        if "append" in new:  # an open dimension's: only the labels appended
+            dim = model.dimensions[key]
+            model.add_coords(key, [e for e in _entries(new, "append") if _code(e) not in dim])
+        elif "time" in new:  # the whole spine: add_coords takes the periods that continue it
             model.add_coords(key, _dimension_from_data(new))
         else:
-            known = set(model.dimensions[key].coords)
-            model.add_coords(key, [e for e in _entries(new) if _code(e) not in known])
+            dim = model.dimensions[key]
+            model.add_coords(key, [e for e in _entries(new) if _code(e) not in dim])
     elif kind == "coords.remove":
-        keep = {_code(e) for e in new["coords"]}
-        model.remove_coords(key, [c for c in model.dimensions[key].coords if c not in keep])
+        dim = model.dimensions[key]
+        if "append" in (old or {}):  # undoes an open dimension's append: those labels go
+            model.remove_coords(key, [c for c in (_code(e) for e in _entries(old, "append")) if c in dim])
+        else:
+            keep = {_code(e) for e in new["coords"]}
+            model.remove_coords(key, [c for c in dim.coords if c not in keep])
     elif kind == "item.add":
         model.add_item(key, new["dims"], Ref(new["ref"]) if new.get("ref") else new["dtype"], new.get("attrs"),
                        _item_formula(new), new.get("description"), new.get("aliases"))
@@ -168,8 +181,8 @@ def _item_formula(data: dict[str, Any]) -> Any:
                                                                         f"item {data['name']!r}: formula")
 
 
-def _entries(data: dict[str, Any]) -> list[Any]:
-    return [e if isinstance(e, str) else tuple(e) for e in data["coords"]]
+def _entries(data: dict[str, Any], field: str = "coords") -> list[Any]:
+    return [e if isinstance(e, str) else tuple(e) for e in data[field]]
 
 
 def _code(entry: Any) -> str:

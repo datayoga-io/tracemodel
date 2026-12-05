@@ -530,23 +530,24 @@ class Model:
             entries = old.time.extended(entries)
             if len(entries) == len(old.coords):
                 return old
-        current = [_entry_tuple(old, c) for c in old.coords]
         new = [_parse_entry(old.entry(e)) for e in entries]
-        repeated = [e for e in new if e[0] in old.coords]
+        repeated = [e for e in new if e[0] in old]
         changed = [e[0] for e in repeated if e != _entry_tuple(old, e[0])]
         if changed:
             raise DefinitionError(f"dimension {name!r} already has {', '.join(map(repr, changed))} with a different description or attrs")
-        added = [e for e in new if e[0] not in old.coords]
+        added = [e for e in new if e[0] not in old]
         if not added:
             return old
-        all_entries = current + added
-        dim = Dimension(name, entries if old.time is not None else Hierarchy(all_entries) if old.hierarchy
-                        else all_entries, old.description, old.attrs, old.open, old.dtype)
-        checks = dict(self.checks)
-        self.dimensions[name] = dim
-        if old.open:
+        checks, size = dict(self.checks), len(old.index)
+        if old.open:  # appended in place, and recorded as the labels appended: no work for the labels already there
+            dim = old
+            dim._append(added)
             self._labels_added(name, [e[0] for e in added])
         else:
+            all_entries = [_entry_tuple(old, c) for c in old.coords] + added
+            dim = Dimension(name, entries if old.time is not None else Hierarchy(all_entries) if old.hierarchy
+                            else all_entries, old.description, old.attrs, old.open, old.dtype)
+            self.dimensions[name] = dim
             self._changed()
         try:
             with self._detail():
@@ -555,9 +556,14 @@ class Model:
                         self._reexpand(check, name)
         except BaseException:
             self.dimensions[name], self.checks = old, checks
+            old._truncate(size)
             self._changed()
             raise
-        self._emit("coords.add", name, _dimension_data(old), _dimension_data(dim))
+        if old.open:
+            appended = [_entry_data(dim, e[0]) for e in added]
+            self._emit("coords.add", name, {"name": name}, {"name": name, "append": appended})
+        else:
+            self._emit("coords.add", name, _dimension_data(old), _dimension_data(dim))
         return dim
 
     def _reexpand(self, check: Check, dim: str) -> None:
@@ -1258,13 +1264,13 @@ class Model:
 
         On an open dimension a label it doesn't have is added first (and taken back if the value is refused).
         """
-        dimensions, mark = dict(self.dimensions), None if self._journal is None else len(self._journal)
+        sizes, mark = _open_sizes(self.dimensions), None if self._journal is None else len(self._journal)
         try:
             self._add_open_labels(line_item, coords)
             self._set_value(line_item, coords, value, source)
         except BaseException:
-            if self.dimensions != dimensions:
-                self.dimensions = dimensions
+            if _open_sizes(self.dimensions) != sizes:
+                _truncate(self.dimensions, sizes)
                 if mark is not None and self._journal is not None:
                     del self._journal[mark:]
                 self._changed()
@@ -2129,6 +2135,7 @@ class Transaction:
     def __init__(self, model: Model):
         self._model = model
         self._saved = (dict(model.dimensions), dict(model.items), dict(model.checks), dict(model._entries))
+        self._sizes = _open_sizes(model.dimensions)  # an open dimension grows in place
         self._mark = None if model._journal is None else len(model._journal)  # ops recorded before it
         self._pending: list[tuple[str, list[tuple[str, ...]] | None]] = []
         self._dirty: dict[tuple[str, tuple[str, ...]], None] = {}  # calculated cells a change reached, in order
@@ -2162,6 +2169,7 @@ class Transaction:
     def _restore(self) -> None:
         m = self._model
         m.dimensions, m.items, m.checks, m._entries = (dict(x) for x in self._saved)
+        _truncate(m.dimensions, self._sizes)
         if self._mark is not None and m._journal is not None:
             del m._journal[self._mark:]  # its ops never happened
         m._tx = None
@@ -2182,6 +2190,18 @@ class Transaction:
             self.rollback()
         else:
             self.commit()
+
+
+def _open_sizes(dimensions: Mapping[str, Dimension]) -> dict[str, tuple[Dimension, int]]:
+    """Each open dimension with how many labels it has: what `_truncate` puts back, as it grows in place."""
+    return {name: (dim, len(dim.index)) for name, dim in dimensions.items() if dim.open}
+
+
+def _truncate(dimensions: dict[str, Dimension], sizes: Mapping[str, tuple[Dimension, int]]) -> None:
+    """Put the open dimensions back as `_open_sizes` found them, without the labels added since."""
+    for name, (dim, size) in sizes.items():
+        dimensions[name] = dim
+        dim._truncate(size)
 
 
 def _dumps(data: Any, indent: str = "") -> str:
