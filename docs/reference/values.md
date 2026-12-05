@@ -10,7 +10,7 @@ from datetime import date, timedelta
 model.add_dimension("milestone", ["footings", "topped_out"])
 model.add_item("baseline_date", ("milestone",), dtype=date)            # or dtype="date"
 model.add_item("forecast_date", ("milestone",), dtype=date,
-               formula=lambda x: x["baseline_date"])                   # re-forecast by entering it
+               formula=lambda baseline_date: baseline_date)                   # re-forecast by entering it
 model.set_value("baseline_date", {"milestone": "footings"}, date(2026, 3, 20), SRC)
 model.set_value("baseline_date", {"milestone": "topped_out"}, "2026-06-15", SRC)   # ISO string
 ```
@@ -25,11 +25,11 @@ is a date. Comparisons are exact; there is no tolerance for dates.
 
 ```python
 model.add_item("deadline", ("milestone",), dtype=date,
-               formula=lambda x: x["baseline_date"] + timedelta(days=14))
+               formula=lambda baseline_date: baseline_date + timedelta(days=14))
 model.add_check("ON-TIME", coords={"milestone": tm.ANY},
-                expect=lambda x: x["forecast_date"] <= x["baseline_date"] + timedelta(days=30))
+                expect=lambda forecast_date, baseline_date: forecast_date <= baseline_date + timedelta(days=30))
 model.add_item("slip_days", ("milestone",), dtype=int,
-               formula=lambda x: (x["forecast_date"] - x["baseline_date"]).days)
+               formula=lambda forecast_date, baseline_date: (forecast_date - baseline_date).days)
 ```
 
 In a formula or check, `.dt` gives a date cell's fields with pandas' names:
@@ -38,23 +38,23 @@ In a formula or check, `.dt` gives a date cell's fields with pandas' names:
 `is_year_end`, `hour`, `minute`, `second`, `date`, `strftime(fmt)`, and `to_period(freq)`: the
 period label as pandas prints it (`"M"` → `"2026-03"`, `"Q"` → `"2026Q1"`, `"Y"` → `"2026"`,
 `"D"` → `"2026-03-31"`). A date also compares with an ISO string there:
-`x["start"] >= "2026-01-01"`.
+`start >= "2026-01-01"`.
 
 A date places a number on a period dimension. Here each contract's milestone payment lands in
 the month its milestone is forecast, so re-forecasting the milestone moves every contract's
 payment:
 
 ```python
-model.add_item("payment", ("contract", "milestone"), formula=lambda x: 0)   # 0 unless the terms say so
-model.add_item("planned_cost", ("contract", "month"), formula=lambda x: sum(
-    x["payment"].sel(milestone=ms) for ms in x.labels("milestone")
-    if x["forecast_date"].sel(milestone=ms).dt.to_period("M") == x.coords["month"]))
+model.add_item("payment", ("contract", "milestone"), formula=lambda coords: 0)   # 0 unless the terms say so
+model.add_item("planned_cost", ("contract", "month"), formula=lambda payment, forecast_date, coords: sum(
+    payment.sel(milestone=ms) for ms in payment.labels("milestone")
+    if forecast_date.sel(milestone=ms).dt.to_period("M") == coords["month"]))
 ```
 
 - A formula's result must fit its item's dtype: a timedelta in a number item raises
   `DefinitionError` (take `.days`), and so does a datetime in a date item (take `.dt.date`).
 - Mixing dates and numbers (`date + 1`, `date > 0`) raises `DefinitionError`; in a check, the
-  run fails with the error. Use `timedelta(days=n)`, or `x["days"] * timedelta(days=1)`.
+  run fails with the error. Use `timedelta(days=n)`, or `days * timedelta(days=1)`.
 - `tm.NIL` on a date item means there is no date (a milestone that was dropped). It doesn't
   count as 0: test `is_nil()` before computing with it, or the calculation raises.
 - Tables show ISO dates and timedeltas in days (`18 days`). The values file writes dates as ISO
@@ -70,16 +70,16 @@ which attrs (fixed in the definition, with no source) can't be.
 model.add_item("status", ("contract",), dtype=str)        # or dtype="str" / "string"
 model.set_value("status", {"contract": "C-101"}, "signed", SRC)
 model.add_item("flag", ("contract",), dtype=str,
-               formula=lambda x: "over" if x["eac"] > x["committed"] else "within")
+               formula=lambda eac, committed: "over" if eac > committed else "within")
 model.add_check("KNOWN-STATUS", coords={"contract": tm.ANY},
-                expect=lambda x: x["status"] in ("signed", "LOI", "not bid"))
+                expect=lambda status: status in ("signed", "LOI", "not bid"))
 ```
 
 - In a formula or check, text compares with `==`, `!=`, `<` (alphabetical) and `in`, and joins
   with `+`. Comparing text with a number raises `DefinitionError`.
 - `.str` gives a text cell's methods with pandas' names: `contains(text, case=True)` (plain
   text, not a regular expression), `startswith`, `endswith`, `len()`, `lower()`, `upper()`,
-  `strip()` and `replace(old, new)`: `x["vendor"].str.contains("Ltd")`.
+  `strip()` and `replace(old, new)`: `vendor.str.contains("Ltd")`.
 - Empty text is rejected: when the source shows nothing, enter `tm.NIL`. As with dates, a nil
   text cell isn't 0: `get()` gives `tm.NIL`, and computing with it raises; test `is_nil()` first.
 - On a `str` item, text passed to `set_value` is always the value, even `"lambda ..."`; pass a
@@ -97,17 +97,17 @@ is sourced, replaced and kept in the history like any value. Before, such a flag
 ```python
 model.add_item("firm", ("term",), dtype=bool)             # or dtype="bool"
 model.set_value("firm", {"term": "T1"}, True, SRC)
-model.add_item("firm_amount", ("term",), formula=lambda x: x["firm"] * x["amount"])
+model.add_item("firm_amount", ("term",), formula=lambda firm, amount: firm * amount)
 model.add_check("FIRM-WHEN-BIG", coords={"term": tm.ANY},
-                expect=lambda x: x["firm"] or x["amount"] < 100)
+                expect=lambda firm, amount: firm or amount < 100)
 ```
 
 - `set_value` takes `True` or `False` (JSON `true` and `false`) and nothing else: `1`, `0`, `"yes"`
   and `""` raise `InvalidValue`. A bool is not a number either, so `True` in a `float` item raises.
 - In a formula or check a bool cell is a Python `bool`: use it in `if`, `and`, `or` and `not`, or
-  multiply it by a number. A check may return a bool item as its condition: `expect=lambda x: x["firm"]`.
+  multiply it by a number. A check may return a bool item as its condition: `expect=lambda firm: firm`.
 - A formula's result must fit its dtype: a number in a `bool` item raises, and so does a bool in a
-  number item. Write `x["amount"] > 100`, not `x["amount"]`.
+  number item. Write `amount > 100`, not `amount`.
 - Tables show `yes` and `no`. The definition and the values file save `"dtype": "bool"`, `true`
   and `false`.
 - When the source does not say, enter `tm.NIL`. As with text and dates, a nil bool isn't `False`:
@@ -143,16 +143,16 @@ model.add_dimension("period", tm.period_range("2024", "2025", freq="Y-SEP", labe
   `start_time` and `end_time` (dates; the period includes both), `days`, `year` (a fiscal
   year for `Q-`/`Y-` frequencies), `quarter`, `month`, `asfreq(freq)` and `overlap(start, end)`.
 
-In a formula or check, `x.period` is the cell's period (`x.periods["month"]` when
-the cell has several time dims). A date compares with it: `d in x.period` falls within it,
-`d < x.period` is before it, `d > x.period` after it. `overlap` gives the share of the period's
+In a formula or check, an input's `.period` is the cell's period (`fee.periods["month"]` when
+the cell has several time dims). A date compares with it: `d in fee.period` falls within it,
+`d < fee.period` is before it, `d > fee.period` after it. `overlap` gives the share of the period's
 days in a date range, which prorates and spreads:
 
 ```python
 # a retainer from 16 March bills 16/31 of March's fee; a milestone lands in the month of its date
-model.add_item("retainer", ("month",), formula=lambda x: x["fee"] * x.period.overlap(x["start"], x["end"]))
+model.add_item("retainer", ("month",), formula=lambda fee, start, end: fee * fee.period.overlap(start, end))
 model.add_item("milestone", ("month",),
-               formula=lambda x: x["milestone_amount"] if x["milestone_date"] in x.period else 0)
+               formula=lambda milestone_amount, milestone_date: milestone_amount if milestone_date in milestone_amount.period else 0)
 ```
 
 The definition file saves the spine as `"time": {"freq": "M", "first": "2026-01"}` beside the
@@ -175,7 +175,7 @@ model.set_value("cost", coords={"segment": "/corporate", "period": "FY2025"}, va
 | In tables and `explain()` | blank / `MISSING` | `—` |
 | `get()` | raises `MissingValue` | 0 (the entry's `value` is `tm.NIL`) |
 | Values file | no row | `"value": null` |
-| In a formula or check | `x["cost"].is_nil()` is missing | `x["cost"].is_nil()` holds |
+| In a formula or check | `cost.is_nil()` is missing | `cost.is_nil()` holds |
 
 Don't enter 0 for a "—": a real 0 and a nil cell are different facts.
 

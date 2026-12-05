@@ -8,8 +8,8 @@
 | **Coords** | The labels along a dimension. A value is addressed by one label per dimension: `{"region": "/north", "period": "Q1"}`. |
 | **Hierarchy** | A dimension whose labels are paths: `/`, `/north`, `/north/boston`. A path's parent is the path minus its last segment. |
 | **Item** | A named measure (e.g. `revenue`) declared over some dimensions, with a data type and attributes such as units. Holds no numbers until values are set. |
-| **Formula** | A Python lambda of `x`, the cell being calculated: `lambda x: x["revenue"] * 0.6`. The same lambda is checked, saved and loaded. |
-| **Check** | A data quality rule: a lambda of `x` that returns `True` or `False`, run once for each label of the dimensions you choose. |
+| **Formula** | A Python lambda that names the items it reads, each seen at the cell being calculated: `lambda revenue: revenue * 0.6`. The same lambda is checked, saved and loaded. |
+| **Check** | A data quality rule: a lambda that names the items it reads and returns `True` or `False`, run once for each label of the dimensions you choose. |
 | **Value** | One number for one item at full coords, with a `source` saying where it came from. |
 
 ## Workflow

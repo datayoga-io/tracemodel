@@ -2,19 +2,19 @@
 
 ## Formulas
 
-An item with `formula=` is calculated, not entered. A formula is a lambda of `x`, the cell
-being calculated, run once per cell with numbers, so any Python expression works: `max`, `min`,
-`if`/`else`, `math`. Use it for numbers the source doesn't report, such as ratios, growth or
-recomputed figures:
+An item with `formula=` is calculated, not entered. A formula is a lambda that names the items
+it reads: each parameter is that item, seen from the cell being calculated. It runs once per cell
+with numbers, so any Python expression works: `max`, `min`, `if`/`else`, `math`. Use it for
+numbers the source doesn't report, such as ratios, growth or recomputed figures:
 
 ```python
 model.add_item("avg_revenue_per_store", dims=("period",), attrs=USD_K,
-               formula=lambda x: x["revenue"]["/"] / x["stores"])
+               formula=lambda revenue, stores: revenue.sel(region="/") / stores)
 
 FLOOR = 25_000                                   # minimum cash
 model.add_item("cash", dims=("period",), attrs=USD_K)
 model.add_item("revolver_draw", dims=("period",), attrs=USD_K,
-               formula=lambda x: max(0, FLOOR - x["cash"]))
+               formula=lambda cash: max(0, FLOOR - cash))
 # cash 40,000 → draw 0;  cash 18,000 → draw 7,000
 ```
 
@@ -24,16 +24,18 @@ Anaplan; the entry has `overrides_formula=True`.
 
 | In the lambda | Reads |
 | --- | --- |
-| `x["cash"]` | item `cash` at this cell's coords (a label of the item itself if no item has that name) |
-| `x["cash"]["/north"]`, `x["cash"].sel(region="/north")` | `cash` with a coord fixed (on a cell reached from `x`, `[...]` is always a label) |
-| `x.lag("period")`, `x["cash"].lag("period")` | this item / `cash` one period earlier |
-| `x.coords` | this cell's labels, e.g. `{"period": "Q2"}` |
-| `x.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
-| `x.children("region")`, `x.parent("region")`, `x.labels("line")` | labels from the dimensions (see Totals across a dimension, and Rollups in [Data quality](checks.md)) |
-| `x.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
-| `x.period`, `x.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
-| `x["cash"].is_nil()` | whether the cell read was entered as `tm.NIL` |
-| `x["start"].dt.month`, `.dt.to_period("M")` | fields of a date cell (see Dates) |
+| `cash` | item `cash` at this cell's labels |
+| `cash.sel(region="/north")` | `cash` with a label fixed |
+| `cash.lag("period")`, `cash.shift(period=-1)` | `cash` one period earlier (name the item itself to read its own earlier cells) |
+| `coords` | this cell's labels, e.g. `{"period": "Q2"}` |
+| `cash.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
+| `cash.children("region")`, `cash.parent("region")`, `cash.labels("line")` | labels from the dimensions (see Totals across a dimension, and Rollups in [Data quality](checks.md)) |
+| `cash.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
+| `cash.period`, `cash.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
+| `cash.is_nil()` | whether the cell read was entered as `tm.NIL` |
+| `start.dt.month`, `.dt.to_period("M")` | fields of a date cell (see Dates) |
+
+A formula that reads no item names only `coords`: `lambda coords: 1 if coords["period"] == "Q1" else 0`.
 
 **One formula for many lines.** When an item spans lines that each need their own formula (a
 balance sheet over a `bs_line` hierarchy), give the item one lambda that picks by label.
@@ -41,40 +43,44 @@ Entered actuals still win; returning `None` leaves a cell missing:
 
 ```python
 model.add_item("balance_sheet", dims=("bs_line", "period"),
-    formula=lambda x: None if x.attrs("period").get("kind") != "forecast"
-    else x["sales"] * x["dso"] / 365 if x.coords["bs_line"] == "/current/receivables"
-    else x["cogs"] * x["dio"] / 365 if x.coords["bs_line"] == "/current/inventory"
-    else x["/current/receivables"] + x["/current/inventory"] if x.coords["bs_line"] == "/current"
+    formula=lambda balance_sheet, sales, dso, cogs, dio, coords:
+    None if balance_sheet.attrs("period").get("kind") != "forecast"
+    else sales * dso / 365 if coords["bs_line"] == "/current/receivables"
+    else cogs * dio / 365 if coords["bs_line"] == "/current/inventory"
+    else sum(balance_sheet.sel(bs_line=c) for c in balance_sheet.children("bs_line"))
+    if coords["bs_line"] == "/current"
     else None)
 ```
 
-Forecast periods added later with `add_coords` are calculated too. (`x["/current/receivables"]`
-reads a line of the item itself, since no item has that name.)
+Forecast periods added later with `add_coords` are calculated too. The `/current` line totals
+its children rather than naming `balance_sheet.sel(bs_line="/current/receivables")`: what a
+formula reads is worked out from its text without weighing a branch on `coords`, so a fixed
+line of the item itself would count as read by that line too, and be refused as circular.
 
-- `x` and what it reads behave as their values: numbers, or dates for date items. A cell that
+- Inputs behave as their values: numbers, or dates for date items. A cell that
   isn't entered makes the whole cell missing; a division by zero too.
 - A formula is checked when it is added: an unknown item or label, a dim left open, or a cell
   that would depend on itself raises `DefinitionError`. Both arms of an `if`/`else` on a value
   count, since either may run. Inside a transaction these are checked at commit, so a formula
   may read an item added later in it.
 - A formula is its source text: the lambda's source is read when it is added, and that text is
-  what runs, is shown (`print(model)` shows `max(0, FLOOR - x['cash'])`) and is saved. The
+  what runs, is shown (`print(model)` shows `max(0, FLOOR - cash)`) and is saved. The
   lambda itself is never called. Pass the text instead when there is no source file to read
-  (a lambda typed at a plain `python` prompt): `formula="lambda x: max(0, 25_000 - x['cash'])"`.
+  (a lambda typed at a plain `python` prompt): `formula="lambda cash: max(0, 25_000 - cash)"`.
 - The names it uses from where it is written (`FLOOR`) are copied as data: numbers, strings,
   lists and dicts of them, and dates. A closure over the model or its cells raises, saying to
-  read cells through `x`. See What a formula may use.
+  name the item as an input instead. See What a formula may use.
 
-**Totals across a dimension.** A cell has no `.sum()`, `.values()` or `x.sum("item")`. To total across a
+**Totals across a dimension.** A cell has no `.sum()`, `.values()` or `.mean()`. To total across a
 dimension, sum over its labels with a comprehension:
 
 ```python
 model.add_item("total_spend", dims=("month",), dtype=float,
-    formula=lambda x: sum(x["spend"].sel(line=c) for c in x.labels("line")))
+    formula=lambda spend: sum(spend.sel(line=c) for c in spend.labels("line")))
 ```
 
-For a hierarchy, sum a label's children instead: `sum(x["spend"].sel(line=c) for c in x.children("line"))`.
-To total only some labels, filter them by their attrs: `x.labels("line", type="fixed")`.
+For a hierarchy, sum a label's children instead: `sum(spend.sel(line=c) for c in spend.children("line"))`.
+To total only some labels, filter them by their attrs: `spend.labels("line", type="fixed")`.
 Either reads one cell per label, so a total over a large dimension reads that many cells each time it is calculated.
 
 **Projections: reading the item's own earlier cells.** Pass the formula as a function of the
@@ -102,9 +108,9 @@ period's beginning; entered cells win over the formula:
 ```python
 model.add_dimension("period", ["FY2024", "FY2025", "FY2026"])
 model.add_item("cash_end", dims=("period",), attrs=USD_K,
-               formula=lambda x: x["cash_begin"] + x["cash_flow"])
+               formula=lambda cash_begin, cash_flow: cash_begin + cash_flow)
 model.add_item("cash_begin", dims=("period",), attrs=USD_K,
-               formula=lambda x: x["cash_end"].lag("period"))
+               formula=lambda cash_end: cash_end.lag("period"))
 model.add_item("cash_flow", dims=("period",), attrs=USD_K)
 model.set_value("cash_begin", coords={"period": "FY2024"}, value=29_943, source=SRC)  # the opening balance
 # cash_begin  FY2024 29,943 entered;  FY2025, FY2026 = cash_end one period earlier
@@ -139,12 +145,12 @@ model.table("fee")
 When only the terms differ (rate, start year), prefer entering the terms as items of their
 own under one item formula; a cell formula is for a cell whose formula really is different.
 
-- A formula may leave open only dims the item has; fix the rest with `["label"]` / `.sel()`.
+- A formula may leave open only dims the item has; fix the rest with `.sel()`.
 - On an `int` item, a formula's result must be a whole number (float noise such as
   `9.999999999999998` is rounded); otherwise reading the cell raises `DefinitionError`. Round in
-  the formula: `formula=lambda x: round(x["buyback"] / x["price"])`.
+  the formula: `formula=lambda buyback, price: round(buyback / price)`.
 - A formula that would make a cell depend on itself is rejected when it is added, e.g.
-  `lambda x: x.lag("year") + x.lead("year")` (`DefinitionError: circular formula: ...`).
+  `lambda sales: sales.lag("year") + sales.lead("year")` (`DefinitionError: circular formula: ...`).
 - A cell is missing when any cell its formula reads is missing; the first period of a lag
   has nothing before it, so enter it.
 - Checks read calculated cells like any other; `explain()` lists the cells each formula read,
@@ -156,12 +162,11 @@ A number the source reports is an input, even when it equals other numbers' arit
 subtotal, gross margin on the income statement): enter it with its source and add a check
 for the arithmetic. A formula on it would hide the reported number.
 
-## Formulas that name their inputs
+## Inputs and `coords`
 
-A formula may name the items it reads as its parameters instead of taking `x`. Each parameter is
-an item, an alias, or `coords`, and is resolved when the formula is added: a name that is none of
-them raises `DefinitionError`, listing the items. Items, checks and cell formulas all take this
-form, beside `lambda x`.
+Each parameter of a formula is an item, an alias, or `coords`, and is resolved when the formula
+is added: a name that is none of them raises `DefinitionError`, listing the items. Items, checks
+and cell formulas all take this form.
 
 ```python
 model.add_item("margin", dims=("month",), formula=lambda revenue, cost: revenue - cost)
@@ -169,10 +174,10 @@ model.add_item("growth", dims=("month",), formula=lambda revenue: revenue - reve
 ```
 
 **An input is the item, seen from the cell being calculated.** Used as a value, `revenue` is the
-`revenue` cell at this cell's labels, as `x["revenue"]` is. It has the helpers `x["revenue"]`
-has, with the same meaning: `.shift(month=-1)`, `.lag(dim, n)`, `.lead(dim, n)`,
-`.sel(region="EU")`, `.labels(dim, **attrs)`, `.children(dim)`, `.parent(dim)`, `.attrs(dim)`,
-`.is_nil()`, `.dt` and `.str`. Labels from `.labels()` on a date dimension are dates.
+`revenue` cell at this cell's labels. It has the helpers `.shift(month=-1)`, `.lag(dim, n)`,
+`.lead(dim, n)`, `.sel(region="EU")`, `.labels(dim, **attrs)`, `.children(dim)`, `.parent(dim)`,
+`.attrs(dim)`, `.period`, `.periods`, `.is_nil()`, `.dt` and `.str`. Labels from `.labels()` on a
+date dimension are dates.
 
 **It reads other cells as a `dict` does:**
 
@@ -184,7 +189,7 @@ has, with the same meaning: `.shift(month=-1)`, `.lag(dim, n)`, `.lead(dim, n)`,
 | `amount.items()` | `((label, ...), value)` for each cell: every combination of labels along closed dims, and only the entered cells along open ones |
 
 `amount[...]` on a cell of an open item that has not been entered raises `KeyError`, naming the
-cell; on a closed item the cell is missing, as with `x`. A value from `items()` is read only when
+cell; on a closed item the cell is missing, as when the input is used as a value. A value from `items()` is read only when
 the formula uses it, so a row an `if` leaves out on its labels is not read. An item with a
 formula of its own goes through every combination, open dims included.
 
@@ -210,10 +215,11 @@ model.add_check("PAID", lambda paid: all(v >= 0 for _, v in paid.items()))
 cell formulas, name `net_sales` as `sales`, as SQL's `AS` does: `lambda sales, cost: sales - cost`.
 Aliases are saved with the item; precedents and dependents name the item, not the alias.
 
-- A formula takes `x` when its one parameter is `x`, the item it calculates
-  (`lambda sales: sales.lag("year") * 1.03` means the same either way), or a name that is not an
-  item. Two or more parameters always name inputs, and then none may be `x`.
-- The same allow-list, size limits and step budget apply as for `x`.
+- A formula whose one parameter is `x`, reading items as `x["revenue"]` (the form of earlier
+  versions), is refused with the form to write: `formulas name their inputs: lambda revenue, cost:
+  revenue - cost`. A saved model, values file or log with one gives the same error when loaded; it
+  adds the rewritten formula when it can tell (`; write lambda revenue, cost: revenue - cost`).
+  An item named `x` is still read by name beside other inputs, or through an alias.
 
 ## What a formula may use
 
@@ -227,7 +233,7 @@ RestrictedPython, which routes every attribute, `[]` and loop through tracemodel
   and `abs`, `all`, `any`, `bool`, `dict`, `enumerate`, `float`, `int`, `len`, `list`, `max`, `min`,
   `range`, `reversed`, `round`, `sorted`, `sum`, `tuple`, `zip`, `date`, `datetime`, `timedelta`
   and `math` (its arithmetic functions and constants).
-- **Attributes**: only those listed for each kind of object (`x`, inputs, `coords`, periods, dates,
+- **Attributes**: only those listed for each kind of object (inputs, `coords`, periods, dates,
   `.dt`, text, lists and dicts); never a name starting with `_`.
 - **Size**: text, lists and `range` up to 100,000 items, whole numbers up to about 3,000 digits,
   a million loop steps per run; `9**9**9` or `[0] * 10**9` raise instead of hanging. A pass over
