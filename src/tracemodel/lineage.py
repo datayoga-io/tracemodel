@@ -22,6 +22,12 @@ uses anything else guards nothing, and both arms count. `holds` weighs a guard a
 `readers` goes the other way: from a new or changed cell of the read item to the reader cells that read it, by
 evaluating each function on the new cell's labels, without scanning the reader's cells.
 
+`analyse` also refuses, with `DefinitionError`, what no value can make work, as a run would refuse it at every cell:
+`.period` with no time dim or with two, `.periods[...]` with a dim the cell doesn't have, a name that a list of labels,
+a dict of attrs, a period or a `.dt`/`.str` accessor doesn't have, `%` on a period's label, and loops over constants
+that surely run in full past the step budget (not when the formula also goes through an item's cells, which adds to
+the budget).
+
 With `CHECK_SUBSET` on (the test suite turns it on in tests/conftest.py), every calculation of a formula
 checks that each cell it read matches one of its patterns.
 """
@@ -37,10 +43,23 @@ from datetime import date, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from .cellfn import COORDS, inputs, label_value, rows
+from . import dates
+from .cellfn import COORDS, StringAccessor, inputs, label_value, rows
 from .errors import DefinitionError, UnknownCoord
 from .expr import Cell, OutOfRange
-from .formula import _ACTIVE, BINARY, BUILTINS, OP_TEXT, WALK_STEPS, Formula, _Budget, _getattr, _getitem, compare
+from .formula import (
+    _ACTIVE,
+    BINARY,
+    BUILTINS,
+    MAX_STEPS,
+    OP_TEXT,
+    WALK_STEPS,
+    Formula,
+    _Budget,
+    _getattr,
+    _getitem,
+    compare,
+)
 
 if TYPE_CHECKING:
     from .model import Item, Model
@@ -402,6 +421,16 @@ class _Coords(_Value):
 
 
 @dataclass(eq=False)
+class _Typed(_Value):
+    """A value whose type is known from a sample of it (a list of labels, a dict of attrs, a period, `.dt` of a date
+    cell): a name it doesn't have is refused here, as a run would refuse it. `keys` when the sample also has the
+    keys a run's has (`periods`: the cell's time dims)."""
+
+    sample: Any
+    keys: bool = False
+
+
+@dataclass(eq=False)
 class _Method(_Value):
     target: Any
     name: str
@@ -413,6 +442,7 @@ _HELPERS = frozenset({"sel", "lag", "lead", "shift", "is_nil", "children", "pare
 _LABEL_ATTRS = frozenset({"coords", "period", "periods"})
 _TOTALLING = frozenset({"sum", "values", "mean", "total"})
 _RETURNS_ARGS = frozenset({"max", "min", "sorted", "list", "tuple", "reversed", "zip", "enumerate", "dict"})
+_CONSUMES = frozenset({"sum", "max", "min", "sorted", "list", "tuple", "set", "frozenset", "dict"})  # go through it all
 _PYTHON_ERRORS = (TypeError, ValueError, KeyError, IndexError, ArithmeticError, AttributeError)
 _BUILTIN_NAMES = {id(v): k for k, v in BUILTINS.items()}
 
@@ -443,6 +473,11 @@ class _Analysis:
         self.used: set[str] = set()
         self.listed: set[str] = set()
         self.guard: Guard | None = None  # the branches on coords the node being read is inside
+        self.sure = True  # the node being read runs whenever the formula does: not in a branch, an `if`, ...
+        self.loops = 1  # how many times it runs, in the loops over constants around it (when sure)
+        self.consumed: set[int] = set()  # generator expressions a builtin goes through to the end
+        self.spent = 0  # steps the loops over constants surely take, a step per value
+        self.passes = False  # it goes through an item's cells (item.items()), which adds to the budget
         self.budget = _Budget(WALK_STEPS, f"formula {formula.body!r} takes more than {WALK_STEPS:,} steps to check")
 
     def run(self, names: tuple[str, ...]) -> Lineage:
@@ -463,6 +498,9 @@ class _Analysis:
             raise DefinitionError(f"formula {self.formula.body!r} is nested too deeply to check") from None
         finally:
             _ACTIVE.pop()
+        if self.spent > MAX_STEPS and not self.passes:  # a pass over an item's cells would add to the budget
+            raise DefinitionError(f"formula {self.formula.body!r}: its loops take at least {self.spent:,} steps; a "
+                                  f"formula may do at most {MAX_STEPS:,} steps of work (loops, sums, sorts)")
         reads: list[Read] = []
         for r in self.points:
             if r not in reads:
@@ -588,12 +626,17 @@ class _Analysis:
             case ast.Attribute(value=value, attr=attr):
                 return self.attribute(node, self.walk(value, scope), attr)
             case ast.Call(func=func, args=args, keywords=keywords):
-                return self.call(node, self.walk(func, scope), [self.walk(a, scope) for a in args],
+                fn = self.walk(func, scope)
+                if _BUILTIN_NAMES.get(id(fn), "") in _CONSUMES:
+                    self.consumed.update(id(a) for a in args if isinstance(a, ast.GeneratorExp))
+                return self.call(node, fn, [self.walk(a, scope) for a in args],
                                  {k.arg: self.walk(k.value, scope) for k in keywords})
             case ast.BinOp(left=left, op=op, right=right):
                 a = self.walk(left, scope)
                 self.use(a)  # read before what the right side reads, as a run does (a label is used by nothing)
                 b = self.walk(right, scope)
+                if isinstance(op, ast.Mod) and isinstance(a, _Typed) and isinstance(a.sample, str):
+                    raise self.fail(node, "% formatting of text isn't allowed in a formula")  # as a run says
                 if not _abstract(a) and not _abstract(b):
                     return BINARY[type(op)](a, b)
                 for side, other, on_left in ((a, b, True), (b, a, False)):
@@ -627,8 +670,8 @@ class _Analysis:
                 self.branched = True
                 found = []
                 passed: Guard | None = None  # what the operands before this one say, when they are on coords only
-                for n in values:
-                    with self.within(passed):
+                for i, n in enumerate(values):
+                    with self.within(passed, sure=i == 0):
                         v = self.walk(n, scope)
                         self.use(v)
                     found.append(_guarded(v, passed))
@@ -645,7 +688,7 @@ class _Analysis:
                 g = self.condition(test, scope)  # a branch on coords: each arm is read only where it is taken
                 arms = []
                 for arm, when in ((body, g), (orelse, negate(g) if g is not None else None)):
-                    with self.within(when):
+                    with self.within(when, sure=False):
                         arms.append(_guarded(self.walk(arm, scope), when))
                 return _Unknown(tuple(v for v in arms if _abstract(v)), bare=True)
             case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
@@ -669,32 +712,34 @@ class _Analysis:
             case ast.ListComp(elt=elt, generators=gens) | ast.SetComp(elt=elt, generators=gens) | \
                     ast.GeneratorExp(elt=elt, generators=gens):
                 self.branched = True
-                outer = self.guard
+                outer = self.guard, self.sure, self.loops
                 try:
-                    inner, passed = self.comprehend(gens, scope)
+                    inner, passed = self.comprehend(node, gens, scope)
                     return _Unknown((_guarded(self.walk(elt, inner), passed),))
                 finally:
-                    self.guard = outer
+                    self.guard, self.sure, self.loops = outer
             case ast.DictComp(key=key, value=value, generators=gens):
                 self.branched = True
-                outer = self.guard
+                outer = self.guard, self.sure, self.loops
                 try:
-                    inner, passed = self.comprehend(gens, scope)
+                    inner, passed = self.comprehend(node, gens, scope)
                     pair = (self.walk(key, inner), self.walk(value, inner))
                     return _Unknown(tuple(_guarded(v, passed) for v in pair))
                 finally:
-                    self.guard = outer
+                    self.guard, self.sure, self.loops = outer
         raise self.fail(node, f"{type(node).__name__} isn't allowed in a formula")
 
     @contextlib.contextmanager
-    def within(self, guard: Guard | None) -> Iterator[None]:
-        """Read what comes inside a branch taken only where `guard` holds."""
-        outer = self.guard
-        self.guard = both(outer, guard)
+    def within(self, guard: Guard | None, sure: bool = True) -> Iterator[None]:
+        """Read what comes inside a branch taken only where `guard` holds (not `sure`: a branch that may not be
+        taken at all)."""
+        outer = self.guard, self.sure
+        self.guard = both(outer[0], guard)
+        self.sure = self.sure and sure
         try:
             yield
         finally:
-            self.guard = outer
+            self.guard, self.sure = outer
 
     def condition(self, node: ast.AST, scope: dict[str, Any]) -> Guard | None:
         """A condition as a guard, when it uses only coords, constants and pure functions of them; else None."""
@@ -777,18 +822,31 @@ class _Analysis:
                 return _Test(side.source, EqualsConst(fn, other))
         return None
 
-    def comprehend(self, gens: list[ast.comprehension], scope: dict[str, Any]) -> tuple[dict[str, Any], Guard | None]:
+    def comprehend(self, node: ast.AST, gens: list[ast.comprehension],
+                   scope: dict[str, Any]) -> tuple[dict[str, Any], Guard | None]:
         """Bind the loops' names, and read their conditions. An `if` on coords only guards what comes after it: the
         later conditions and loops, the element, and the values of a loop's rows not read before it. Leaves
-        self.guard with those guards on (the caller puts it back), and gives them."""
+        self.guard with those guards on, and self.sure and self.loops as they are for the element (the caller puts
+        them back), and gives the guards.
+
+        Loops over constants (`range(100_000)`) that surely run all the way, one inside the other, take a step per
+        value each: past the step budget, the formula can't run, which is known here."""
         scope = dict(scope)
         start = len(self.slices)
         passed: Guard | None = None
+        counting = self.sure and (not isinstance(node, ast.GeneratorExp) or id(node) in self.consumed)
         for gen in gens:
             it = self.walk(gen.iter, scope)
             if isinstance(it, _Ref):  # a run can't loop over a cell either
                 raise self.fail(gen.iter, f"a formula can't loop over a cell; go through its cells with "
                                           f"{it.item.name}.items()")
+            if counting and not _abstract(it) and isinstance(it, range | str | list | tuple | dict | set | frozenset):
+                self.loops *= len(it)
+                self.spent += self.loops  # a step per value, each time the loops around it come round
+                counting = len(it) > 0 and not gen.ifs  # an if lets some through: the loops inside run fewer times
+            else:
+                counting = False
+            self.sure = counting
             self.bind_loop(gen.target, it, scope)
             for cond in gen.ifs:
                 for part in _conjuncts(cond):
@@ -861,6 +919,12 @@ class _Analysis:
         if isinstance(target, _Tuple) and isinstance(key, int) and not isinstance(key, bool) \
                 and -len(target.parts) <= key < len(target.parts):
             return target.parts[key]
+        if isinstance(target, _Typed):
+            if not target.keys or _abstract(key):
+                return _UNKNOWN
+            if not _hashable(key) or key not in target.sample:
+                raise self.fail(node, f"no {key!r}: this cell's time dims are {', '.join(target.sample) or 'none'}")
+            return target.sample[key]
         if isinstance(target, _Unknown) and not target.bare:
             return _Unknown(target.refs, bare=True)  # an element of a list: one of what it holds
         if _abstract(target):
@@ -928,10 +992,10 @@ class _Analysis:
                 return _Method(target, attr)
             if attr in _LABEL_ATTRS:
                 self.labels = True
-                return _UNKNOWN
+                return self.periods(node, target.item.name, attr) if attr != "coords" else _UNKNOWN
             if attr in ("dt", "str"):
                 self.use(target)
-                return _UNKNOWN
+                return self.accessor(target.item, attr)
             name, dim = target.item.name, (target.item.dims or ("dim",))[0]
             hint = (f'; to total across a dimension, sum over its labels: sum({name}.sel({dim}=c) for c in '
                     f'{name}.labels("{dim}"))' if attr in _TOTALLING else "")
@@ -947,11 +1011,15 @@ class _Analysis:
                 return _Method(target, attr)
             if isinstance(target, _RowValue) and attr in ("dt", "str"):
                 self.use(target)
-                return _UNKNOWN
+                return self.accessor(target.sb.ref.item, attr)
             self.lose(target)
             return _UNKNOWN
-        if isinstance(target, _LoopLabels):
-            return _UNKNOWN
+        if isinstance(target, _LoopLabels | _Typed):  # labels(...) and children(...) give a list
+            try:
+                found = _getattr(target.sample if isinstance(target, _Typed) else [], attr)
+            except DefinitionError as e:
+                raise self.fail(node, str(e)) from None
+            return _Typed(found) if isinstance(found, str) else _UNKNOWN  # a period's label is text whatever it is
         if isinstance(target, _Unknown) and not target.bare:
             return _Unknown(target.refs, bare=True)  # a list's or dict's method: what it gives is one of its parts
         if _abstract(target):
@@ -959,6 +1027,33 @@ class _Analysis:
                 self.lose(target)
             return _UNKNOWN
         return _getattr(target, attr)
+
+    def periods(self, node: ast.AST, name: str, attr: str) -> Any:
+        """`.period` or `.periods` on an input: the reader's period on its time dim, or on each. A `.period` with no
+        time dim, or with two, is refused, as a run refuses it at every cell."""
+        time = [d for d in self.dims if self.model.dimensions[d].time is not None]
+        if attr == "periods":
+            return _Typed({d: self.sample_period(d) for d in time}, keys=True)
+        if not time:
+            raise self.fail(node, f"{name}.period: none of this cell's dims ({', '.join(self.dims) or 'none'}) is a "
+                                  "time dimension; make one with tm.period_range(...)")
+        if len(time) > 1:
+            raise self.fail(node, f"{name}.period: this cell has several time dims ({', '.join(time)}); "
+                                  f"use {name}.periods[{time[0]!r}]")
+        return self.sample_period(time[0])
+
+    def sample_period(self, dim: str) -> Any:
+        coords = self.model.dimensions[dim].coords
+        return _Typed(self.model.dimensions[dim].period(coords[0])) if coords else _UNKNOWN
+
+    def accessor(self, item: Item, attr: str) -> Any:
+        """`.dt` on a cell of a date item, `.str` on one of a str item: what they have is known. On another item a
+        run refuses it when the cell has a value (a missing one stays missing), so that is left to the run."""
+        if attr == "dt" and item.dtype in (date, datetime):
+            return _Typed(dates.DatetimeAccessor(date(2000, 1, 1)))
+        if attr == "str" and item.dtype is str:
+            return _Typed(StringAccessor(""))
+        return _UNKNOWN
 
     def call(self, node: ast.Call, fn: Any, args: list[Any], kwargs: dict[str, Any]) -> Any:
         if isinstance(fn, _Method):
@@ -1006,6 +1101,7 @@ class _Analysis:
         if name == "items":
             if args or kwargs:
                 raise self.fail(node, ".items() takes no arguments")
+            self.passes = True
             return _Rows(ref)
         if name == "get":
             if not args or len(args) > 2 or kwargs:
@@ -1086,7 +1182,7 @@ class _Analysis:
             raise self.fail(node, f"{dim!r} is not a hierarchy; .labels({dim!r}) gives all its labels")
         if name == "children":
             return _LoopLabels(dim, EqualsCoord(dim, Parent(dim)))
-        return _UNKNOWN
+        return _Typed({}) if name == "attrs" else _UNKNOWN
 
 
 _ORDER_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)

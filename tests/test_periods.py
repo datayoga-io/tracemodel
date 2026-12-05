@@ -191,12 +191,10 @@ def test_x_period_needs_one_time_dim():
     m.add_dimension("month", tm.period_range("2026-01", periods=2))
     m.add_dimension("year", tm.period_range("2026", periods=1, freq="Y"))
     m.add_dimension("line", ["a"])
-    m.add_item("by_line", ("line",), formula=lambda by_line: by_line.period.days)
-    with pytest.raises(tm.DefinitionError, match="none of this cell's dims"):   # caught when the cell runs
-        m.get("by_line", line="a")
-    m.add_item("both", ("month", "year"), formula=lambda both: both.period.days)
+    with pytest.raises(tm.DefinitionError, match="none of this cell's dims"):   # caught when added
+        m.add_item("by_line", ("line",), formula=lambda by_line: by_line.period.days)
     with pytest.raises(tm.DefinitionError, match=r"both.periods\['month'\]"):
-        m.get("both", month="2026-02", year="2026")
+        m.add_item("both", ("month", "year"), formula=lambda both: both.period.days)
     m.add_item("days", ("month", "year"), formula=lambda days: days.periods["month"].days)
     assert m.get("days", month="2026-02", year="2026") == 28
 

@@ -61,8 +61,13 @@ labels in [Tracing](tracing.md)).
   isn't entered makes the whole cell missing; a division by zero too.
 - A formula is checked when it is added: an unknown item or label, a dim left open, or a cell
   that would depend on itself raises `DefinitionError`. Both arms of an `if`/`else` on a value
-  count, since either may run; a branch on `coords` alone counts only the arm each cell takes. Inside a transaction these are checked at commit, so a formula
-  may read an item added later in it.
+  count, since either may run; a branch on `coords` alone counts only the arm each cell takes.
+  So does what no value could make work: `.period` on a cell with no time dim or with two,
+  `.periods["quarter"]` on a cell without that time dim, a name that what it is used on doesn't
+  have (`.labels("line").sum()`, `.period.frobnicate`, `.attrs("month").frobnicate()`), `%` on a
+  period's label, and loops over constants that surely run in full and take more than the step
+  budget (`sum(1 for a in range(1_000) for b in range(1_000))`). Inside a transaction these are
+  checked at commit, so a formula may read an item added later in it.
 - A formula is its source text: the lambda's source is read when it is added, and that text is
   what runs, is shown (`print(model)` shows `max(0, FLOOR - cash)`) and is saved. The
   lambda itself is never called. Pass the text instead when there is no source file to read
@@ -239,4 +244,7 @@ RestrictedPython, which routes every attribute, `[]` and loop through tracemodel
   a million loop steps per run; `9**9**9` or `[0] * 10**9` raise instead of hanging. A pass over
   an input's cells (`amount.items()`) is as long as the data the model holds, so the first four
   passes over each input in a run don't count against the million: `paid` over a million entered
-  lines runs. A loop over the cells inside a loop over them, or other work, still counts.
+  lines runs. A loop over the cells inside a loop over them, or other work, still counts. Loops
+  over constants that are sure to run in full past the million are refused when the formula is
+  added; one in a branch, under `any(...)`, or beside a pass over an input's cells fails when it
+  runs.

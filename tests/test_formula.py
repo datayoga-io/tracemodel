@@ -149,21 +149,13 @@ def test_a_lambda_without_source_says_to_pass_its_text():
     "lambda coords: 'a' * 10**10",
     "lambda coords: 2 ** 10**6",
     "lambda coords: sum(range(10**12))",
+    "lambda coords: sum(1 for a in range(100_000) for b in range(100_000))",
 ])
 def test_huge_values_raise_quickly_when_the_formula_is_added(m, source):
     m.add_item("big", ())
     with pytest.raises(tm.DefinitionError, match="at most|too large|takes more than"):
         m.set_value("big", {}, source, SRC)
     assert not any(e.item == "big" for e in m)
-
-
-def test_a_huge_loop_raises_quickly_when_the_formula_runs(m):
-    """A lambda of x was walked with its constants when added, so this failed there; read patterns don't run a loop,
-    so it fails, as quickly, when the cell is calculated."""
-    m.add_item("big", ())
-    m.set_value("big", {}, "lambda coords: sum(1 for a in range(100_000) for b in range(100_000))", SRC)
-    with pytest.raises(tm.DefinitionError, match="at most"):
-        m.get("big")
 
 
 @pytest.mark.parametrize("source", [

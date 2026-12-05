@@ -144,7 +144,8 @@ model.add_dimension("period", tm.period_range("2024", "2025", freq="Y-SEP", labe
   year for `Q-`/`Y-` frequencies), `quarter`, `month`, `asfreq(freq)` and `overlap(start, end)`.
 
 In a formula or check, an input's `.period` is the cell's period (`fee.periods["month"]` when
-the cell has several time dims). A date compares with it: `d in fee.period` falls within it,
+the cell has several time dims; `.period` on a cell with no time dim, or with several, is refused
+when the formula is added). A date compares with it: `d in fee.period` falls within it,
 `d < fee.period` is before it, `d > fee.period` after it. `overlap` gives the share of the period's
 days in a date range, which prorates and spreads:
 

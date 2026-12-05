@@ -25,9 +25,17 @@
   `s` is not an item. Old expression text and `{"python": ...}` formulas still convert on load, now
   to the new form, and a label read such as `cost['/a']` becomes `cost.sel(seg='/a')`. Every cell's
   reads now come from read patterns, so recalculation follows the lineage for every formula, and
-  `.items()`, refused on `x["item"]`, works on an input. Some refusals move from when a formula is added to when the
-  cell runs, since a formula's text is no longer run on sample cells: a `.period` on a cell with no
-  time dim, and a loop too long for the step budget. A branch on `coords` is weighed at each
+  `.items()`, refused on `x["item"]`, works on an input. A formula's text is no longer run on sample
+  cells, but what no value could make work is still refused when it is added: `.period` on a cell
+  with no time dim (`none of this cell's dims ... is a time dimension`) or with two (`use
+  revenue.periods['month']`), `.periods[...]` with a dim the cell doesn't have, a name that what it
+  is used on doesn't have (`spend.labels("line").sum()`: `a formula can't use .sum on a list`;
+  `.period.frobnicate`, `.attrs(...).frobnicate()`, `.dt.frobnicate` on a date item), `%` on a
+  period's label, and loops over constants sure to run in full past the step budget
+  (`sum(1 for a in range(100_000) for b in range(100_000))`), which a values file holding one
+  refuses too. Such a loop in a branch, under `any(...)`, or beside a pass over an input's cells
+  (which adds to the budget) still fails when the cell runs, as does `.dt` or `.str` on an item
+  of another type, which leaves a missing cell missing. A branch on `coords` is weighed at each
   cell, as the old per-cell run did (see Static lineage), so a line that reads other lines of
   its own item in such a branch is not refused as circular.
 
