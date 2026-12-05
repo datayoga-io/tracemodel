@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping
+from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Self
 
-from .errors import DefinitionError, UnknownCoord
+from .errors import DefinitionError, InvalidValue, UnknownCoord
 from .periods import Period, PeriodRange
 
 ROOT = "/"
+DTYPES = ("date",)  # what a dimension's labels can be typed as; None is plain text
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 # A coord entry: "code", ("code", "description") or ("code", "description", {attrs}).
 Entry = str | tuple[str, str] | tuple[str, str | None, Mapping[str, Any]]
@@ -152,20 +156,51 @@ def _validate_path(path: str) -> None:
         raise DefinitionError(f"path {path!r} has an empty segment")
 
 
+def date_label(value: Any, where: str) -> str:
+    """A date dimension's label for `value`: "YYYY-MM-DD", from a date, a datetime (its date) or that text."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, str) and _ISO_DATE.fullmatch(value):
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            pass
+    raise InvalidValue(f"{where}: {value!r} is not a date; enter a datetime.date or 'YYYY-MM-DD', e.g. '2026-03-14'")
+
+
 class Dimension:
     """A named dimension with ordered coord labels and an optional hierarchy.
 
     `coords` is a Hierarchy, a time spine (tm.period_range: its labels know their dates), or a
     list of entries: "code", ("code", "description") or ("code", "description", {attrs}).
+
+    An `open` dimension is a list that may start empty: `set_value` adds a label it has not seen.
+    `dtype="date"` makes the labels dates, kept as "YYYY-MM-DD" text.
     """
 
-    def __init__(self, name: str, coords: Iterable[Entry] | Hierarchy | PeriodRange, description: str | None = None,
-                 attrs: Mapping[str, Any] | None = None):
+    def __init__(self, name: str, coords: Iterable[Entry] | Hierarchy | PeriodRange = (), description: str | None = None,
+                 attrs: Mapping[str, Any] | None = None, open: bool = False, dtype: str | None = None):
+        if dtype is date:
+            dtype = "date"
+        if dtype is not None and dtype not in DTYPES:
+            raise DefinitionError(f"dimension {name!r}: dtype must be one of {', '.join(map(repr, DTYPES))} or None, got {dtype!r}")
+        if not isinstance(open, bool):
+            raise DefinitionError(f"dimension {name!r}: open must be True or False")
+        if (open or dtype) and isinstance(coords, (Hierarchy, PeriodRange)):
+            kind = "a hierarchy" if isinstance(coords, Hierarchy) else "a time spine"
+            raise DefinitionError(f"dimension {name!r}: {kind} can't be open or typed as date; "
+                                  "only a list of labels can")
         if description is not None and not isinstance(description, str):
             raise DefinitionError(f"dimension {name!r}: description must be a string")
         if attrs is not None and not isinstance(attrs, Mapping):
             raise DefinitionError(f"dimension {name!r}: attrs must be a dict")
         self.name = name
+        self.open = open  # set_value adds a label it has not seen
+        self.dtype = dtype  # "date": labels are dates, written "YYYY-MM-DD"; None: plain text
+        if dtype == "date" and not isinstance(coords, str):
+            coords = [self.entry(e) for e in coords]
         self.description = description  # what people call it ("Unit type" for unit_type); the name stays what formulas use
         # free-form facts about the dimension itself: "note" for prose, anything else for values a reader or
         # an agent can use. (A label's own are `dim[label].attrs`.)
@@ -184,14 +219,29 @@ class Dimension:
             self.descriptions, self.label_attrs = parsed.descriptions, parsed.label_attrs
             if len(set(self.coords)) != len(self.coords):
                 raise DefinitionError(f"dimension {name!r} has duplicate coords")
-        if not self.coords:
-            raise DefinitionError(f"dimension {name!r} has no coords")
+        if not self.coords and not open:
+            raise DefinitionError(f"dimension {name!r} has no coords; declare it open=True to take labels from set_value")
         for c in self.coords:
             if not isinstance(c, str):
                 raise DefinitionError(f"dimension {name!r}: coord {c!r} must be a string")
         self.index: dict[str, int] = {c: i for i, c in enumerate(self.coords)}  # label -> position
         self.labels: tuple[Label, ...] = tuple(  # the same labels as objects; `coords` stays plain text
             Label(c, name, self._described(c), self.label_attrs.get(c)) for c in self.coords)
+
+    def label(self, value: Any) -> str:
+        """`value` as this dimension writes a label: a date dimension's as "YYYY-MM-DD"."""
+        if self.dtype == "date":
+            return date_label(value, f"dimension {self.name!r}")
+        return value
+
+    def entry(self, entry: Any) -> Any:
+        """A coord entry with its code written as `label` writes it."""
+        try:
+            if isinstance(entry, tuple) and entry:
+                return (self.label(entry[0]), *entry[1:])
+            return self.label(entry)
+        except InvalidValue as e:
+            raise DefinitionError(str(e)) from None
 
     def _described(self, label: str) -> str:
         if self.hierarchy:
@@ -222,4 +272,6 @@ class Dimension:
 
     def __repr__(self) -> str:
         kind = "hierarchy" if self.hierarchy else f"time, {self.time.freq}" if self.time else "flat"
+        kind += ", date" if self.dtype else ""
+        kind += ", open" if self.open else ""
         return f"<Dimension {self.name} ({kind}): {', '.join(self.coords)}>"

@@ -1,0 +1,183 @@
+"""Open dimensions gain labels from set_value; date dimensions hold ISO dates as labels."""
+
+import json
+from datetime import date, datetime
+
+import pytest
+
+import tracemodel as tm
+from tracemodel.store import open_store
+
+
+@pytest.fixture
+def m():
+    m = tm.Model()
+    m.add_dimension("supplier", open=True)
+    m.add_dimension("purchase_date", open=True, dtype="date")
+    m.add_item("amount", ("purchase_date", "supplier"))
+    return m
+
+
+def test_a_new_label_on_an_open_dimension_is_added_and_the_value_reads_back(m):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    assert m.dimensions["supplier"].coords == ("supplier1",)
+    assert m.dimensions["purchase_date"].coords == ("2026-01-05",)
+    assert m.get("amount", purchase_date="2026-01-05", supplier="supplier1") == 100
+
+
+def test_labels_arrive_in_the_order_they_are_entered(m):
+    m.set_value("amount", {"purchase_date": "2026-02-10", "supplier": "supplier2"}, 200)
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier2"}, 50)
+    assert m.dimensions["supplier"].coords == ("supplier2", "supplier1")
+    assert m.dimensions["purchase_date"].coords == ("2026-02-10", "2026-01-05")
+
+
+def test_an_open_dimension_starts_empty_and_saves_and_loads_open(m, tmp_path):
+    assert m.dimensions["supplier"].coords == ()
+    assert m.dimensions["supplier"].open
+    m.save(tmp_path / "m.json")
+    again = tm.load(tmp_path / "m.json")
+    assert again.dimensions["supplier"].open and again.dimensions["supplier"].coords == ()
+    assert again.dimensions["purchase_date"].dtype == "date"
+    again.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    assert again.dimensions["supplier"].coords == ("supplier1",)
+
+
+def test_a_closed_dimension_still_needs_coords_and_is_not_open():
+    m = tm.Model()
+    with pytest.raises(tm.DefinitionError, match="has no coords"):
+        m.add_dimension("supplier")
+    dim = m.add_dimension("region", ["north"])
+    assert not dim.open and dim.dtype is None
+    assert "open" not in m.to_dict()["dimensions"][0] and "dtype" not in m.to_dict()["dimensions"][0]
+
+
+def test_a_closed_dimension_rejects_an_unknown_label_as_before():
+    m = tm.Model()
+    m.add_dimension("supplier", ["supplier1"])
+    m.add_item("amount", ("supplier",))
+    with pytest.raises(tm.UnknownCoord, match="'supplier2' is not a coord of 'supplier'"):
+        m.set_value("amount", {"supplier": "supplier2"}, 100)
+    assert m.dimensions["supplier"].coords == ("supplier1",)
+
+
+def test_a_date_dimension_takes_a_date_a_datetime_and_an_iso_string_as_one_label(m):
+    for when, value in (("2026-03-14", 100), (date(2026, 3, 14), 200), (datetime(2026, 3, 14, 9, 30), 300)):
+        m.set_value("amount", {"purchase_date": when, "supplier": "supplier1"}, value)
+    assert m.dimensions["purchase_date"].coords == ("2026-03-14",)
+    assert m.get("amount", purchase_date=date(2026, 3, 14), supplier="supplier1") == 300
+    assert m.entry("amount", purchase_date="2026-03-14", supplier="supplier1").coords["purchase_date"] == "2026-03-14"
+
+
+@pytest.mark.parametrize("bad", ["14/03/2026", "20260314", "2026-02-30", "2026-03-14T09:30", 20260314])
+def test_a_date_dimension_rejects_other_formats(m, bad):
+    with pytest.raises(tm.InvalidValue, match="YYYY-MM-DD"):
+        m.set_value("amount", {"purchase_date": bad, "supplier": "supplier1"}, 100)
+    assert m.dimensions["purchase_date"].coords == ()
+    assert m.dimensions["supplier"].coords == ()   # nothing was added
+
+
+def test_a_closed_date_dimension_normalizes_its_coords():
+    m = tm.Model()
+    dim = m.add_dimension("day", [date(2026, 3, 14), "2026-03-15", datetime(2026, 3, 16)], dtype="date")
+    assert dim.coords == ("2026-03-14", "2026-03-15", "2026-03-16")
+    m.add_item("amount", ("day",))
+    m.set_value("amount", {"day": date(2026, 3, 15)}, 100)
+    with pytest.raises(tm.UnknownCoord):
+        m.set_value("amount", {"day": "2026-03-17"}, 100)
+    with pytest.raises(tm.DefinitionError, match="YYYY-MM-DD"):
+        tm.Model().add_dimension("day", ["14/03/2026"], dtype="date")
+    m.add_coords("day", [date(2026, 3, 17)])
+    assert m.dimensions["day"].coords[-1] == "2026-03-17"
+
+
+def test_dtype_and_open_are_checked():
+    with pytest.raises(tm.DefinitionError, match="dtype"):
+        tm.Model().add_dimension("day", ["a"], dtype="number")
+    with pytest.raises(tm.DefinitionError, match="open"):
+        tm.Model().add_dimension("region", tm.Hierarchy(["/eu"]), open=True)
+    with pytest.raises(tm.DefinitionError, match="date"):
+        tm.Model().add_dimension("month", tm.period_range("2026-01", periods=2), dtype="date")
+
+
+def test_re_adding_with_a_different_open_flag_is_refused():
+    m = tm.Model()
+    m.add_dimension("supplier", ["supplier1"], open=True)
+    m.add_dimension("supplier", ["supplier1"], open=True)   # the same: a no-op
+    with pytest.raises(tm.DefinitionError, match="different"):
+        m.add_dimension("supplier", ["supplier1"])
+
+
+def test_a_failed_set_value_adds_no_label(m):
+    with pytest.raises(tm.InvalidValue):
+        m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, "a lot")
+    assert m.dimensions["supplier"].coords == () and m.dimensions["purchase_date"].coords == ()
+
+
+def test_a_total_over_an_open_item_follows_a_new_label():
+    m = tm.Model()
+    m.add_dimension("supplier", open=True)
+    m.add_item("paid", ("supplier",))
+    m.add_item("total", (), formula=lambda x: sum(x["paid"].sel(supplier=s) for s in x.labels("supplier")))
+    m.set_value("paid", {"supplier": "supplier1"}, 100)
+    m.set_value("paid", {"supplier": "supplier2"}, 200)
+    assert m.get("total") == 300
+    m.set_value("paid", {"supplier": "supplier3"}, 50)
+    assert m.get("total") == 350
+
+
+def test_a_new_label_is_recorded_and_replays(m):
+    with m.recording() as ops:
+        m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    assert [op.kind for op in ops] == ["coords.add", "coords.add", "value.set"]
+    other = tm.Model.from_dict(json.loads(json.dumps(_empty_definition())))
+    tm.ops.replay(other, ops)
+    assert other.get("amount", purchase_date="2026-01-05", supplier="supplier1") == 100
+
+
+def test_a_repo_keeps_open_and_date_dimensions(tmp_path):
+    repo = tm.Repo.open(tmp_path, "modeler")
+    repo.model.add_dimension("supplier", open=True)
+    repo.model.add_dimension("purchase_date", open=True, dtype="date")
+    repo.model.add_item("amount", ("purchase_date", "supplier"))
+    repo.commit("dimensions")
+    repo.model.set_value("amount", {"purchase_date": date(2026, 1, 5), "supplier": "supplier1"}, 100)
+    repo.commit("a purchase")
+    again = tm.Repo.open(tmp_path, "modeler")
+    assert again.model.dimensions["purchase_date"].dtype == "date"
+    assert again.model.dimensions["supplier"].open
+    assert again.model.get("amount", purchase_date="2026-01-05", supplier="supplier1") == 100
+    repo.model.set_value("amount", {"purchase_date": "2026-02-10", "supplier": "supplier2"}, 200)
+    repo.discard()
+    assert repo.model.dimensions["supplier"].coords == ("supplier1",)
+
+
+def test_values_save_and_load_with_their_new_labels(m, tmp_path):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    m.save(tmp_path / "m.json")
+    m.to_jsonl(tmp_path / "v.jsonl")
+    again = tm.load(tmp_path / "m.json")
+    again.load_jsonl(tmp_path / "v.jsonl")
+    assert again.get("amount", purchase_date="2026-01-05", supplier="supplier1") == 100
+
+
+def test_a_store_keeps_open_and_date_dimensions(m, tmp_path):
+    m.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+    m.to_jsonl(tmp_path / "v.jsonl")
+    rows = [json.loads(x) for x in (tmp_path / "v.jsonl").read_text().splitlines()]
+    with open_store(tmp_path / "s.store", write=True) as store:
+        store.import_model("purchases", m.to_dict(), rows)
+        dims = {d["name"]: d for d in store.definition("purchases")["dimensions"]}
+        assert dims["supplier"]["open"] is True and dims["purchase_date"]["dtype"] == "date"
+        again = store.repo("purchases").model
+    assert again.dimensions["purchase_date"].open and again.dimensions["purchase_date"].dtype == "date"
+    assert again.get("amount", purchase_date="2026-01-05", supplier="supplier1") == 100
+
+
+def _empty_definition():
+    m = tm.Model()
+    m.add_dimension("supplier", open=True)
+    m.add_dimension("purchase_date", open=True, dtype="date")
+    m.add_item("amount", ("purchase_date", "supplier"))
+    return m.to_dict()

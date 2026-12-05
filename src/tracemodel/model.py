@@ -351,17 +351,22 @@ class Model:
 
     # == 1. dimensions ======================================================
     @_writes
-    def add_dimension(self, name: str, coords: Iterable[str] | Hierarchy, description: str | None = None,
-                      attrs: Mapping[str, Any] | None = None) -> Dimension:
+    def add_dimension(self, name: str, coords: Iterable[Any] | Hierarchy | PeriodRange = (), description: str | None = None,
+                      attrs: Mapping[str, Any] | None = None, *, open: bool = False, dtype: str | None = None) -> Dimension:
         """Add a dimension. Re-adding the same definition (e.g. a re-run cell) is a no-op. `description` is
         what people call it; the name stays what formulas use. `attrs` holds free-form facts about the
-        dimension: {"note": "Unit types follow the sales brief"}."""
-        dim = Dimension(name, coords, description, attrs)
+        dimension: {"note": "Unit types follow the sales brief"}.
+
+        `open=True` lets it start empty and take labels from set_value: a value entered at a label it
+        doesn't have adds the label. `dtype="date"` makes its labels dates: a datetime.date, a datetime
+        (its date) or "YYYY-MM-DD", kept as "YYYY-MM-DD"."""
+        dim = Dimension(name, coords, description, attrs, open, dtype)
         if name in self.dimensions:
             old = self.dimensions[name]
             if _definition(old) == _definition(dim):
                 return old
-            raise DefinitionError(f"dimension {name!r} already exists with different coords, descriptions or attrs")
+            raise DefinitionError(f"dimension {name!r} already exists with different coords, descriptions, attrs, "
+                                  "open or dtype")
         self.dimensions[name] = dim
         self._emit("dimension.add", name, None, _dimension_data(dim))
         return dim
@@ -407,7 +412,7 @@ class Model:
             if len(entries) == len(old.coords):
                 return old
         current = [_entry_tuple(old, c) for c in old.coords]
-        new = [_parse_entry(e) for e in entries]
+        new = [_parse_entry(old.entry(e)) for e in entries]
         repeated = [e for e in new if e[0] in old.coords]
         changed = [e[0] for e in repeated if e != _entry_tuple(old, e[0])]
         if changed:
@@ -417,7 +422,7 @@ class Model:
             return old
         all_entries = current + added
         dim = Dimension(name, entries if old.time is not None else Hierarchy(all_entries) if old.hierarchy
-                        else all_entries, old.description, old.attrs)
+                        else all_entries, old.description, old.attrs, old.open, old.dtype)
         checks = dict(self.checks)
         self.dimensions[name] = dim
         self._changed()
@@ -469,7 +474,7 @@ class Model:
         if not gone:
             return old
         keep = [c for c in old.coords if c not in gone]
-        if not keep:
+        if not keep and not old.open:
             raise DefinitionError(f"can't remove every label of {name!r}; remove the dimension instead")
         if old.time is not None and list(old.coords[:len(keep)]) != keep:
             raise DefinitionError(f"{name!r} is a time dimension: remove periods from its end, "
@@ -494,7 +499,8 @@ class Model:
             dim = Dimension(name, PeriodRange(old.time.periods[0], len(keep)), old.description, old.attrs)
         else:
             entries = [_entry_tuple(old, c) for c in keep]
-            dim = Dimension(name, Hierarchy(entries) if old.hierarchy is not None else entries, old.description, old.attrs)
+            dim = Dimension(name, Hierarchy(entries) if old.hierarchy is not None else entries, old.description, old.attrs,
+                            old.open, old.dtype)
         with self._atomic():
             for key in [k for k, e in self._entries.items()
                         if name in self.items[k[0]].dims and e.coords[name] in gone]:
@@ -1008,7 +1014,31 @@ class Model:
 
         `value` may be a lambda of x, or its source text ("lambda x: ..."): a formula for this
         one cell, e.g. a contract's escalator, sourced like any value.
+
+        On an open dimension a label it doesn't have is added first (and taken back if the value is refused).
         """
+        dimensions, mark = dict(self.dimensions), None if self._journal is None else len(self._journal)
+        try:
+            self._add_open_labels(line_item, coords)
+            self._set_value(line_item, coords, value, source)
+        except BaseException:
+            if self.dimensions != dimensions:
+                self.dimensions = dimensions
+                if mark is not None and self._journal is not None:
+                    del self._journal[mark:]
+                self._changed()
+            raise
+
+    def _add_open_labels(self, line_item: str, coords: Mapping[str, Any]) -> None:
+        """Add the labels `coords` gives that the item's open dimensions don't have."""
+        for d in self.item(line_item).dims:
+            dim = self.dimensions[d]
+            if dim.open and d in coords:
+                label = dim.label(coords[d])
+                if label not in dim:
+                    self.add_coords(d, [label])
+
+    def _set_value(self, line_item: str, coords: Mapping[str, Any], value: Any, source: Mapping[str, Any] | None) -> None:
         key, full = self._key(line_item, coords)
         item = self.items[line_item]
         if (callable(value) or isinstance(value, (FormulaBase, Cell))
@@ -1284,7 +1314,7 @@ class Model:
             raise DefinitionError(f"not a tracemodel definition (format {data.get('format')!r}, expected {FORMAT!r})")
         model = cls()
         for d in data["dimensions"]:
-            model.add_dimension(d["name"], _dimension_from_data(d), d.get("description"), d.get("attrs"))
+            model.add_dimension(d["name"], _dimension_from_data(d), d.get("description"), d.get("attrs"), **_dimension_kind(d))
         with model.transaction():  # a formula may read an item saved after it
             for i in data["items"]:
                 formula = None
@@ -1409,9 +1439,12 @@ class Model:
             if given - expected:
                 parts.append(f"extra {', '.join(sorted(given - expected))}")
             raise DimMismatch(f"{line_item} takes coords for ({', '.join(item.dims)}): {'; '.join(parts)}")
+        full = {}
         for d in item.dims:
-            self.dimensions[d].require(coords[d])
-        full = {d: str(coords[d]) for d in item.dims}  # a Label is stored as its plain text
+            dim = self.dimensions[d]
+            label = coords[d] if dim.dtype is None else dim.label(coords[d])
+            dim.require(label)
+            full[d] = str(label)  # a Label is stored as its plain text
         return (line_item, tuple(full.values())), full
 
     def _entry(self, line_item: str, coords: Mapping[str, str]) -> Entry:
@@ -1563,7 +1596,8 @@ class Model:
 
 def _definition(dim: Dimension) -> tuple:
     time = dim.time.to_data() if dim.time is not None else None
-    return dim.coords, dim.hierarchy is not None, dim.descriptions, dim.label_attrs, time, dim.description, dim.attrs
+    return (dim.coords, dim.hierarchy is not None, dim.descriptions, dim.label_attrs, time, dim.description, dim.attrs,
+            dim.open, dim.dtype)
 
 
 FORMAT = "tracemodel/2"  # formulas saved as lambdas; "tracemodel/1" (0.1, expression text) still loads
@@ -1732,6 +1766,11 @@ def _dimension_from_data(d: Mapping[str, Any]) -> Any:
     return Hierarchy(entries) if d.get("hierarchy") else entries
 
 
+def _dimension_kind(d: Mapping[str, Any]) -> dict[str, Any]:
+    """A saved dimension's `open` and `dtype`, as add_dimension takes them."""
+    return {"open": d.get("open", False), "dtype": d.get("dtype")}
+
+
 def _value_data(e: Entry) -> dict[str, Any]:
     """An entered value as plain data: the value (or a cell formula's lambda), and source."""
     data: dict[str, Any] = (e.value.to_data() if _is_formula(e.value)
@@ -1756,6 +1795,10 @@ def _dimension_data(dim: Dimension) -> dict[str, Any]:
         data["hierarchy"] = True
     if dim.time is not None:
         data["time"] = dim.time.to_data()
+    if dim.open:
+        data["open"] = True
+    if dim.dtype is not None:
+        data["dtype"] = dim.dtype
     data["coords"] = [_entry_data(dim, c) for c in dim.coords]
     return data
 
