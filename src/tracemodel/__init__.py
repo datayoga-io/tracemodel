@@ -26,6 +26,7 @@ from .errors import (
     UnknownItem,
 )
 from .formula import Formula
+from .lineage import LineageWarning
 from .log import LogError, StaleRef, TornLog
 from .model import ANY, Check, Item, Model, filter_by_attrs
 from .ops import Op
@@ -68,6 +69,7 @@ __all__ = [
     "InvalidValue",
     "Item",
     "Label",
+    "LineageWarning",
     "LogError",
     "MissingValue",
     "Model",

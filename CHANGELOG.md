@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Static lineage:** a formula that names its inputs is read once, when it is added, into read
+  patterns: which items it reads and which of their cells, as a point read (`cost`,
+  `revenue.shift(month=1)`, `price[coords["product"]]`) or a slice (a loop over `amount.items()`,
+  `sales.children("region")` or `sales.labels("product", category=coords["category"])`, narrowed
+  by its `if`). No label or cell is needed, so `paid` over a million entered `amount` lines is added
+  without going through them. `model.precedents` shows a slice as one trace of kind `"slice"`
+  (`amount[supplier=supplier1, purchase_date: any]`; with `deep=True` its cells), and
+  `model.dependents` finds the cells a cell reaches by evaluating the patterns on its labels. A
+  formula that uses an item in a way the analysis can't follow warns once with
+  `tm.LineageWarning`, naming the item it can't follow; any change to that item then reaches every
+  cell of the formula's item. Formulas of `x` are traced as before.
+
 - **Formulas name their inputs:** a formula may list the items it reads as its parameters,
   `lambda revenue, cost: revenue - cost`, instead of taking `x`. An input is the item at the cell
   being calculated, with the helpers `x["item"]` has (`.shift()`, `.lag()`, `.sel()`, `.labels()`,

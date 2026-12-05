@@ -18,7 +18,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NoReturn, Self
 
-from . import dates
+from . import dates, lineage
 from .cellfn import Bound, Missing, inputs, run, run_check, sparse
 from .convert import from_by_label, from_expr, from_text
 from .deps import NeedsLabels, precedents
@@ -199,6 +199,8 @@ class Model:
         self._readonly: str | None = None  # why it can't change, e.g. "it is the model at commit 3fa2c1d0"
         self._checking: list[tuple[str, tuple[tuple[str, str], ...]]] = []  # the check run in progress, innermost last
         self._entered_keys: dict[str, list[tuple[str, tuple[str, ...]]]] = {}  # per item, its entered cells (item.items())
+        # per formula that names its inputs, and its reader (an item, or a check's dims): its read patterns
+        self._lineages: dict[tuple, tuple[Formula, lineage.Lineage | None]] = {}
 
     # == transactions =======================================================
     @_writes
@@ -265,6 +267,7 @@ class Model:
         self._runs.clear()
         self._run_dependents.clear()
         self._entered_keys.clear()
+        self._lineages.clear()
 
     def _value_changed(self, key: tuple[str, tuple[str, ...]]) -> None:
         """A cell's entry changed: forget the cells and check runs that read it, and theirs."""
@@ -303,6 +306,15 @@ class Model:
                 return (f"item {name!r}: formula" if formula is item.formula
                         else f"{name}{_fmt(dict(zip(item.dims, labels)))}: formula")
 
+            if id(formula) in seen:
+                continue
+            if self._named(formula, item):  # its read patterns: every read is checked, for any cell, without labels
+                seen.add(id(formula))
+                try:
+                    self._lineage(formula, item)
+                except DefinitionError as e:
+                    _reraise_with(e, where())
+                continue
             cells = self._precedent_cells(formula, item, dict(zip(item.dims, labels)), where)
             if id(cells) in seen:  # the same reads as a cell already checked
                 continue
@@ -319,6 +331,8 @@ class Model:
         """The formula's reads for any cell (Precedents), or None when it uses the cell's labels."""
         key = (id(formula), item.name if item is not None else None)
         hit = self._templates.get(key)
+        if hit is None and self._named(formula, item):
+            return None  # its reads come from its read patterns (see _precedent_cells)
         if hit is None or hit[0] is not formula:
             try:
                 found = precedents(formula, self, item, None)
@@ -333,6 +347,13 @@ class Model:
         that uses the cell's labels is walked once per distinct value of the labels it uses."""
         if not isinstance(formula, Formula):
             return []
+        if self._named(formula, item):
+            try:
+                found = self._lineage(formula, item, None if item is not None else tuple(at))
+            except DefinitionError as e:
+                _reraise_with(e, where() if callable(where) else where)
+            keys = dict.fromkeys(k for r in found.reads for k in lineage.cells(r, self, at))  # type: ignore[union-attr]
+            return [Cell(self, self.items[k[0]], dict(zip(self.items[k[0]].dims, k[1]))) for k in keys]
         try:
             template = self._template(formula, item)
             if template is not None:
@@ -352,6 +373,81 @@ class Model:
             return walked.cells
         except DefinitionError as e:
             _reraise_with(e, where() if callable(where) else where)
+
+    def _named(self, formula: FormulaBase | None, item: Item | None) -> bool:
+        """The formula names its inputs (lambda amount, coords: ...): its reads come from its read patterns."""
+        if not isinstance(formula, Formula):
+            return False
+        try:
+            return inputs(formula, self, item) is not None
+        except DefinitionError:
+            return False
+
+    def _lineage(self, formula: FormulaBase | None, item: Item | None, dims: Iterable[str] | None = None,
+                 check: str | None = None) -> lineage.Lineage | None:
+        """The read patterns of a formula that names its inputs (None for a lambda of x), read from its source once,
+        for a cell of `item` or a check run over `dims`."""
+        if not isinstance(formula, Formula):
+            return None
+        dims = tuple(dims) if dims is not None else (item.dims if item is not None else ())
+        key = (id(formula), item.name if item is not None else None, dims)
+        hit = self._lineages.get(key)
+        if hit is None or hit[0] is not formula:
+            hit = self._lineages[key] = (formula, lineage.analyse(formula, self, item, dims, check))
+        return hit[1]
+
+    def _warn_opaque(self, formula: FormulaBase | None, item: Item | None, where: str, reader: str,
+                     dims: Iterable[str] | None = None, stacklevel: int = 4) -> None:
+        """Warn once, at definition, when the lineage can't follow how the formula uses an item."""
+        try:
+            found = self._lineage(formula, item, dims)
+        except DefinitionError:  # in a transaction, an item it reads may come later: checked at commit
+            return
+        if found is not None and found.opaque:
+            warnings.warn(lineage.LineageWarning(lineage.opaque_warning(where, reader, found.opaque)),
+                          stacklevel=stacklevel)
+
+    def _item_reads(self, name: str, own: Mapping[str, list]) -> set[str] | None:
+        """The items the formulas of `name` (its own, and its cells' in `own`) can read, from their read patterns;
+        None when one is a lambda of x."""
+        item = self.items[name]
+        formulas = [item.formula, *(f for _, f in own.get(name, ()))]
+        out: set[str] = set()
+        for f in formulas:
+            if not isinstance(f, Formula):
+                continue
+            if not self._named(f, item):
+                return None
+            out |= {r.item for r in self._lineage(f, item).reads}  # type: ignore[union-attr]
+        return out
+
+    def _cell_formulas(self) -> dict[str, list[tuple[tuple[str, tuple[str, ...]], FormulaBase]]]:
+        """Per item, its cells with a formula of their own (set_value with a lambda)."""
+        out: dict[str, list] = {}
+        for k, e in self._entries.items():
+            if _is_formula(e.value):
+                out.setdefault(k[0], []).append((k, e.value))
+        return out
+
+    def _no_loop_through(self, name: str) -> bool:
+        """No chain of reads, item by item, leads from `name` back to it: none of its cells can depend on itself.
+        False when it can't be told from read patterns alone."""
+        own = self._cell_formulas()
+        first = self._item_reads(name, own)
+        if first is None:
+            return False
+        stack, seen = list(first), set(first)
+        while stack:
+            n = stack.pop()
+            if n == name:
+                return False
+            reads = self._item_reads(n, own)
+            if reads is None:
+                return False
+            for r in reads - seen:
+                seen.add(r)
+                stack.append(r)
+        return True
 
     # == 1. dimensions ======================================================
     @_writes
@@ -595,6 +691,7 @@ class Model:
                 del self.items[name]
             self._changed()
             raise
+        self._warn_opaque(formula, item, f"item {name!r}", f"{name} cell")
         self._emit("item.add", name, None, _item_data(item, self))
         return item
 
@@ -620,6 +717,7 @@ class Model:
                 self.items[name] = old
                 self._changed()
                 raise
+            self._warn_opaque(formula, item, f"item {name!r}", f"{name} cell")
         self._emit("item.update", name, _item_data(old, self), _item_data(item, self))
         return item
 
@@ -701,6 +799,8 @@ class Model:
 
     def _check_cycles(self, name: str, starts: Iterable[tuple[str, ...]]) -> None:
         """Raise if a formula cell depends on itself, e.g. revenue = revenue.lag + revenue.lead."""
+        if self._no_loop_through(name):  # read patterns say no item it reads leads back to it: no cell to visit
+            return
         done = self._acyclic  # kept between checks until a cell's reads change
         for labels in starts:
             root = (name, tuple(labels))
@@ -799,6 +899,7 @@ class Model:
         old = self.checks.get(id)
         before = _check_data(old, self) if old is not None else None
         check = self._install_check(Check(id, run_over, formula, description, severity, dynamic))
+        self._warn_opaque(formula, None, f"check {id!r}", f"run of {id}", tuple(run_over))
         self._emit("check.set", id, before, _check_data(check, self))
         return check
 
@@ -806,7 +907,9 @@ class Model:
         """Validate a check against the model's dims and labels, then add it."""
         id, run_over = check.id, check.coords
         where = f"check {id!r}: expect"
-        if isinstance(check.expect, Formula):
+        if self._named(check.expect, None):
+            self._check_named_check(check, where)
+        elif isinstance(check.expect, Formula):
             template = self._template_or_raise(check.expect, where)
             used: set[str] = set()
             for at in check.runs():
@@ -838,6 +941,40 @@ class Model:
         self._forget_runs(id)
         self._dependents_index = None
         return check
+
+    def _check_named_check(self, check: Check, where: str) -> None:
+        """A check that names its inputs, checked from its read patterns: a lag or lead lands on a label in every
+        run, and every dim in coords is one a read takes its label from."""
+        id, run_over = check.id, check.coords
+        try:
+            found = self._lineage(check.expect, None, tuple(run_over), check=id)
+        except DefinitionError as e:
+            _reraise_with(e, where)
+        moved = []
+        for r in found.reads:  # type: ignore[union-attr]
+            if isinstance(r, lineage.Point) and any(isinstance(p, lineage.Coord | lineage.Const) and p.steps
+                                                    for p in r.positions.values()):
+                moved.append(r)
+        for r in moved:
+            item = self.items[r.item]
+            for at in check.runs():
+                fixed = {d: (p.label if isinstance(p, lineage.Const) else at[p.dim])
+                         for d, p in r.positions.items() if isinstance(p, lineage.Const)
+                         or isinstance(p, lineage.Coord) and p.dim != d}
+                shifts = {d: p.steps for d, p in r.positions.items() if isinstance(p, lineage.Coord | lineage.Const)}
+                try:
+                    Cell(self, item, fixed, shifts).resolve(at)
+                except OutOfRange as e:
+                    keep = f"[{e.steps}:]" if e.steps > 0 else f"[:{e.steps}]"
+                    run = ", ".join(f"{d}={v}" for d, v in at.items())
+                    raise DefinitionError(
+                        f"check {id!r}: {e} (run {run}); leave that label out of coords, e.g. "
+                        f"coords={{{e.dim!r}: model.dimensions[{e.dim!r}].coords{keep}}}"
+                    ) from None
+        unused = [d for d in run_over if d not in found.dims]  # type: ignore[union-attr]
+        if unused and not found.labels:  # type: ignore[union-attr]
+            raise DefinitionError(f"check {id!r}: coords give {', '.join(unused)}, but every cell already fixes it; "
+                                  "remove it from coords")
 
     @_writes
     def remove_check(self, id: str) -> None:
@@ -878,6 +1015,8 @@ class Model:
         for k in step(key):
             if k[0] == "check":
                 t = Trace(k[1], dict(k[2]), "check")
+            elif k[0] == "slice":
+                t = Trace(k[1], dict(k[2]), "slice", where=dict(k[3]))
             else:
                 t = Trace(k[0], dict(zip(self.items[k[0]].dims, k[1])))
             if k in seen:
@@ -891,17 +1030,45 @@ class Model:
     def _precedent_keys(self, key: tuple) -> list[tuple]:
         if key[0] == "check":
             return []
+        if key[0] == "slice":  # the cells of a slice that exist
+            _, _, _, _, (name, labels), i = key
+            item = self.items[name]
+            at = dict(zip(item.dims, labels))
+            read = self._lineage(self._formula_of(item, labels), item).reads[i]  # type: ignore[union-attr]
+            return lineage.cells(read, self, at)
+        item = self.items[key[0]]
+        formula = self._formula_of(item, key[1])
+        if self._named(formula, item):  # point reads as cells, a slice as a whole
+            at = dict(zip(item.dims, key[1]))
+            out: list[tuple] = []
+            for i, read in enumerate(self._lineage(formula, item).reads):  # type: ignore[union-attr]
+                if isinstance(read, lineage.Point):
+                    out += lineage.cells(read, self, at)
+                    continue
+                pinned, where = (lineage.pinned(read, self, at) if isinstance(read, lineage.Slice)
+                                 else ({}, {d: "any" for d in self.items[read.item].dims}))
+                out.append(("slice", read.item, tuple(pinned.items()), tuple(where.items()), key, i))
+            return list(dict.fromkeys(out))
         return list(dict.fromkeys(self._cell_reads(key)))
 
     def _dependent_keys(self, key: tuple) -> list[tuple]:
-        if self._dependents_index is None:
+        if key[0] in ("check", "slice"):
+            return []
+        if self._dependents_index is None:  # formulas of x; those that name their inputs answer from read patterns
             index: dict[tuple, list[tuple]] = {}
+            own = self._cell_formulas()
             for name, item in self.items.items():
+                if self._named(item.formula, item) and name not in own:
+                    continue
                 cells = itertools.product(*(self.dimensions[d].coords for d in item.dims))
                 for labels in cells:
+                    if self._named(self._formula_of(item, labels), item):
+                        continue
                     for read in dict.fromkeys(self._cell_reads((name, labels))):
                         index.setdefault(read, []).append((name, labels))
             for check in self.checks.values():
+                if self._named(check.expect, None):
+                    continue
                 for at in check.runs():
                     run = ("check", check.id, tuple(at.items()))
                     for c in self._precedent_cells(check.expect, None, at):
@@ -909,7 +1076,37 @@ class Model:
                             if run not in index.get(k, ()):
                                 index.setdefault(k, []).append(run)
             self._dependents_index = index
-        return self._dependents_index.get(key, [])
+        return list(dict.fromkeys([*self._dependents_index.get(key, []), *self._named_dependents(key)]))
+
+    def _named_dependents(self, key: tuple) -> list[tuple]:
+        """The cells and check runs whose formula names its inputs and whose read patterns reach `key`: an item's
+        formula through the inverse (readers), without going through its cells."""
+        name = key[0]
+        out: list[tuple] = []
+        own = self._cell_formulas()
+        for r_name, r_item in self.items.items():
+            if self._named(r_item.formula, r_item):
+                for read in self._lineage(r_item.formula, r_item).reads:  # type: ignore[union-attr]
+                    if read.item != name:
+                        continue
+                    for coords in lineage.readers(read, r_item, key, self):
+                        labels = tuple(coords[d] for d in r_item.dims)
+                        if self._formula_of(r_item, labels) is r_item.formula:
+                            out.append((r_name, labels))
+            for k, f in own.get(r_name, ()):  # a cell's own formula
+                if self._named(f, r_item):
+                    at = dict(zip(r_item.dims, k[1]))
+                    reads = self._lineage(f, r_item).reads  # type: ignore[union-attr]
+                    if any(lineage.matches(read, self, at, key) for read in reads):
+                        out.append(k)
+        for check in self.checks.values():
+            if self._named(check.expect, None):
+                found = self._lineage(check.expect, None, tuple(check.coords))
+                reads = [r for r in found.reads if r.item == name]  # type: ignore[union-attr]
+                for at in check.runs() if reads else ():
+                    if any(lineage.matches(r, self, at, key) for r in reads):
+                        out.append(("check", check.id, tuple(at.items())))
+        return out
 
     def check(self) -> Report:
         """Run every check against the current values."""
@@ -952,9 +1149,15 @@ class Model:
                         result = result._get()  # a yes/no item is a condition: lambda x: x["firm"]
             except Missing:  # missing never counts as 0
                 pass
+            except lineage.LineageMismatch:
+                raise
             except Exception as e:  # noqa: BLE001 - an error in the check, or a cell it reads can't be calculated
                 error = f"{type(e).__name__}: {e}"
                 lhs = rhs = None
+            if lineage.CHECK_SUBSET:  # test-only: every cell read is one the read patterns predict
+                found = self._lineage(formula, None, tuple(check.coords))
+                if found is not None:
+                    lineage.check_reads(found, self, at, raw, f"check {check.id!r}")
         if isinstance(check.expect, Formula):
             raw = self._in_source_order(check.expect, at, raw, missing=result is None and error is None)
         reads: list[CellRead] = []
@@ -1090,6 +1293,7 @@ class Model:
                     self._entries[key] = previous
                 self._value_changed(key)
                 raise
+            self._warn_opaque(value, item, f"{line_item}{_fmt(full)}", "recalculation of it", stacklevel=5)
         self._emit("value.set", {"item": line_item, "coords": full},
                    None if previous is None else _value_data(previous), _value_data(self._entries[key]))
 
@@ -1249,13 +1453,28 @@ class Model:
         if not isinstance(formula, Formula):
             raise DefinitionError("can't evaluate a formula loaded with formulas='off'")
         title = title or formula.body
-        template = self._template_or_raise(formula, "evaluate")
-        if template is None:
-            raise DefinitionError(f"evaluate {formula.body!r}: it uses x's labels (x.coords, x.period, ...), "
-                                  "so it has no dims of its own to run over; add it as an item or a check")
         free: list[str] = []
-        for c in template.cells:
-            free += [d for d in c.free_dims() if d not in free]
+        if self._named(formula, None):  # the dims its reads take from the cell, from its read patterns
+            try:
+                found = self._lineage(formula, None, tuple(self.dimensions))
+            except DefinitionError as e:
+                _reraise_with(e, "evaluate")
+            if found.labels:  # type: ignore[union-attr]
+                raise DefinitionError(f"evaluate {formula.body!r}: it uses its cell's labels (coords, ...), so it has "
+                                      "no dims of its own to run over; add it as an item or a check")
+            for r in found.reads:  # type: ignore[union-attr]
+                for p in (r.positions if isinstance(r, lineage.Point) else
+                          r.constraints if isinstance(r, lineage.Slice) else {}).values():
+                    d = getattr(p, "dim", None) or getattr(p, "reader_dim", None)
+                    if d is not None and d not in free:
+                        free.append(d)
+        else:
+            template = self._template_or_raise(formula, "evaluate")
+            if template is None:
+                raise DefinitionError(f"evaluate {formula.body!r}: it uses x's labels (x.coords, x.period, ...), "
+                                      "so it has no dims of its own to run over; add it as an item or a check")
+            for c in template.cells:
+                free += [d for d in c.free_dims() if d not in free]
         combos = [dict(zip(free, c)) for c in itertools.product(*(self.dimensions[d].coords for d in free))] or [{}]
 
         def result(f: Formula, at: dict[str, str]) -> bool | str:
@@ -1527,6 +1746,11 @@ class Model:
                 value = run(formula, self, self.items[key[0]], full, reads) if isinstance(formula, Formula) else None
             except (Missing, ZeroDivisionError):
                 value = None
+            finally:
+                if lineage.CHECK_SUBSET:  # test-only: every cell read is one the read patterns predict
+                    found = self._lineage(formula, self.items[key[0]])
+                    if found is not None:
+                        lineage.check_reads(found, self, full, reads, f"{key[0]}: formula {formula!r}")
             self._deps[key] = reads
         finally:
             self._evaluating.discard(key)

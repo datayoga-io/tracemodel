@@ -104,13 +104,18 @@ class CellRead:
 class Trace:
     """A cell or a check run in a precedents or dependents trace, as Excel's Trace Precedents
     and Trace Dependents draw them. `children` is filled with deep=True; a cell already shown
-    higher up the trace is listed again with `repeated` set and no children."""
+    higher up the trace is listed again with `repeated` set and no children.
+
+    A formula that names its inputs and loops over an item's rows reads a "slice": `coords` holds the dims it
+    pins to one label, `where` describes the others ("any", or the condition), and with deep=True its children
+    are the cells of the slice that exist."""
 
     name: str  # the item, or the check id
     coords: dict[str, str]
-    kind: str = "cell"  # "cell" or "check"
+    kind: str = "cell"  # "cell", "check" or "slice"
     children: list[Trace] = field(default_factory=list)
     repeated: bool = False
+    where: dict[str, str] = field(default_factory=dict)  # a slice's dims it doesn't pin to one label
 
     def flatten(self) -> list[Trace]:
         """Every cell and check below this one, each once, nearest first."""
@@ -127,10 +132,11 @@ class Trace:
 
     @property
     def key(self) -> tuple:
-        return self.kind, self.name, tuple(self.coords.items())
+        return self.kind, self.name, tuple(self.coords.items()), tuple(self.where.items())
 
     def __str__(self) -> str:
-        where = ", ".join(f"{d}={v}" for d, v in self.coords.items())
+        where = ", ".join([*(f"{d}={v}" for d, v in self.coords.items()),
+                           *(f"{d}: {w}" for d, w in self.where.items())])
         head = f"check {self.name}[{where}]" if self.kind == "check" else f"{self.name}[{where}]"
         lines = [head + (" (see above)" if self.repeated else "")]
         for c in self.children:
