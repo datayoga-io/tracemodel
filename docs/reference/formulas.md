@@ -47,21 +47,21 @@ model.add_item("balance_sheet", dims=("bs_line", "period"),
     None if balance_sheet.attrs("period").get("kind") != "forecast"
     else sales * dso / 365 if coords["bs_line"] == "/current/receivables"
     else cogs * dio / 365 if coords["bs_line"] == "/current/inventory"
-    else sum(balance_sheet.sel(bs_line=c) for c in balance_sheet.children("bs_line"))
+    else balance_sheet.sel(bs_line="/current/receivables") + balance_sheet.sel(bs_line="/current/inventory")
     if coords["bs_line"] == "/current"
     else None)
 ```
 
-Forecast periods added later with `add_coords` are calculated too. The `/current` line totals
-its children rather than naming `balance_sheet.sel(bs_line="/current/receivables")`: what a
-formula reads is worked out from its text without weighing a branch on `coords`, so a fixed
-line of the item itself would count as read by that line too, and be refused as circular.
+Forecast periods added later with `add_coords` are calculated too. The `/current` line reads
+two lines of the item itself, and that is not circular: a branch on `coords` is weighed at each
+cell, so `/current/receivables` doesn't count as reading itself (see Branches on the cell's
+labels in [Tracing](tracing.md)).
 
 - Inputs behave as their values: numbers, or dates for date items. A cell that
   isn't entered makes the whole cell missing; a division by zero too.
 - A formula is checked when it is added: an unknown item or label, a dim left open, or a cell
   that would depend on itself raises `DefinitionError`. Both arms of an `if`/`else` on a value
-  count, since either may run. Inside a transaction these are checked at commit, so a formula
+  count, since either may run; a branch on `coords` alone counts only the arm each cell takes. Inside a transaction these are checked at commit, so a formula
   may read an item added later in it.
 - A formula is its source text: the lambda's source is read when it is added, and that text is
   what runs, is shown (`print(model)` shows `max(0, FLOOR - cash)`) and is saved. The

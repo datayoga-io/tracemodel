@@ -15,7 +15,9 @@ model.precedents("net_income", deep=True, period="FY2025")  # each with its own,
   `"check"` or `"slice"`), `where` (a slice's other dims), `children` (with `deep=True`),
   `flatten()`; `print()` shows the tree indented.
 - Both arms of an `if`/`else` on a value count, so precedents can list a cell a run doesn't read;
-  `report.explain()` lists the cells each run did read.
+  `report.explain()` lists the cells each run did read. A branch on the cell's own labels
+  (`a if coords["region"] == "east" else b`) is weighed at the cell: only the arm it takes
+  counts (see Branches on the cell's labels below).
 - An entered cell has no precedents, even when its item has a formula.
 
 ## Lineage of formulas that name their inputs
@@ -59,6 +61,17 @@ A read is one of:
   labels to find the reader cells, without going through the reader's cells. A new line for
   `supplier1` dated 2026-03-14 reaches `paid[supplier1]`, and `paid_by_month[2026-03-01]` for the
   `d.replace(day=1)` loop above.
+- **Branches on the cell's labels.** A read inside `a if cond else b`, after `cond and ...` or
+  `cond or ...`, or past a comprehension's `if cond`, carries `cond` as a guard when `cond` uses
+  only `coords`, constants and the pure functions above: comparisons, arithmetic, a date's
+  `.year`, `.month`, `.day` and `.replace(...)`, `in` a literal tuple, list or set, `not`, `and`
+  and `or`. A read in the true arm happens where `cond` holds, one in the false arm where it
+  doesn't, and nested branches combine. Precedents, dependents, the loop check, recalculation
+  and the test suite's subset check weigh the guard at each reader cell, so
+  `bs.sel(bs_line="/current/receivables") if coords["bs_line"] == "/current" else ...` is read
+  by the `/current` line only, and isn't circular. A condition that also reads a value
+  (`coords["region"] == "east" and revenue > 0`) or uses anything else (`coords["region"].startswith("e")`,
+  an input's `.attrs(...)`) is not a guard: both arms count.
 - An opaque read warns once, when the formula is added, with `tm.LineageWarning` naming the
   formula's item and the item it can't follow. Every cell of the formula's item counts as reading
   every cell of that item.

@@ -40,8 +40,8 @@ AT = {"region": "east", "period": "2026-03"}
     ("lambda revenue: revenue * 0.6", ["revenue[east,2026-03]"]),
     ("lambda revenue: revenue.lag('period')", ["revenue[east,2026-02]"]),
     ("lambda a, flag, b: a if flag else b", ["flag[east,2026-03]", "a[east,2026-03]", "b[east,2026-03]"]),
-    # read patterns don't evaluate a branch on the cell's labels: both arms count (a superset of the run)
-    ("lambda a, b, coords: a if coords['region'] == 'east' else b", ["a[east,2026-03]", "b[east,2026-03]"]),
+    # a branch on the cell's labels is weighed at the cell: only the arm it takes counts
+    ("lambda a, b, coords: a if coords['region'] == 'east' else b", ["a[east,2026-03]"]),
     ("lambda fee, start, end: fee * fee.period.overlap(start, end)", ["fee[]", "start[]", "end[]"]),
     ("lambda revenue: revenue.sel(region='west') - revenue", ["revenue[west,2026-03]", "revenue[east,2026-03]"]),
     ("lambda a, b, revenue: max(0, a - b) or revenue", ["a[east,2026-03]", "b[east,2026-03]", "revenue[east,2026-03]"]),

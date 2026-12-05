@@ -12,6 +12,13 @@ any other conjunct is dropped, which leaves the dimension wider, and an `or` is 
 (`if v > 100`) never narrows: the lineage is always a superset of what a run reads. Pure functions are comparisons,
 arithmetic, and a date's `year`, `month`, `day` and `replace`.
 
+A read inside a branch on the reader's labels carries a `Guard`: the arm of `a if cond else b` (`cond` for the true
+arm, `not cond` for the other), what follows `cond and` (`cond`) or `cond or` (`not cond`), and what follows a
+comprehension's `if cond`, nested branches joined with `and`. `cond` must use only `coords`, constants and pure
+functions of them (the ones above, `in` a literal tuple, list or set, `not`, `and`, `or`); one that reads a value or
+uses anything else guards nothing, and both arms count. `holds` weighs a guard at a reader cell, and `cells`,
+`matches` and `readers` leave out the reader cells where it is false.
+
 `readers` goes the other way: from a new or changed cell of the read item to the reader cells that read it, by
 evaluating each function on the new cell's labels, without scanning the reader's cells.
 
@@ -22,17 +29,18 @@ checks that each cell it read matches one of its patterns.
 from __future__ import annotations
 
 import ast
+import contextlib
 import itertools
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from .cellfn import COORDS, inputs, label_value, rows
 from .errors import DefinitionError, UnknownCoord
 from .expr import Cell, OutOfRange
-from .formula import _ACTIVE, BINARY, BUILTINS, WALK_STEPS, Formula, _Budget, _getattr, _getitem, compare
+from .formula import _ACTIVE, BINARY, BUILTINS, OP_TEXT, WALK_STEPS, Formula, _Budget, _getattr, _getitem, compare
 
 if TYPE_CHECKING:
     from .model import Item, Model
@@ -236,12 +244,27 @@ class CoordFn:
 Position = Coord | Const | CoordFn
 
 
+@dataclass(frozen=True)
+class Guard:
+    """A condition on the reader's labels that must hold at a reader cell for a read to happen: the read is in the
+    arm of `a if cond else b`, after an `and` or `or`, or past a comprehension's `if`, whose condition uses only
+    `coords`, constants and pure functions of them. `cond` is the condition as nested tuples (see `holds`); `text`
+    shows it."""
+
+    cond: tuple
+    text: str = field(compare=False, default="")
+
+    def __repr__(self) -> str:
+        return f"Guard({self.text})"
+
+
 @dataclass
 class Point:
     """One cell of `item`: a position per dimension."""
 
     item: str
     positions: dict[str, Position]
+    guard: Guard | None = None
 
 
 @dataclass
@@ -250,6 +273,7 @@ class Slice:
 
     item: str
     constraints: dict[str, Constraint]
+    guard: Guard | None = None
 
 
 @dataclass
@@ -257,6 +281,7 @@ class Opaque:
     """Any cell of `item`: the analysis can't follow how the formula uses it."""
 
     item: str
+    guard: Guard | None = None
 
 
 Read = Point | Slice | Opaque
@@ -288,6 +313,7 @@ class _Ref(_Value):
     item: Item
     fixed: dict[str, Any] = field(default_factory=dict)  # dim -> Position or Constraint
     shifts: dict[str, int | None] = field(default_factory=dict)
+    guard: Guard | None = None  # it comes out of an arm of a branch on coords: read only where the arm is taken
 
 
 @dataclass(eq=False)
@@ -316,6 +342,7 @@ class _SliceBuilder:
     free: list[str]
     vars: dict[str, _LabelVar]
     frozen: dict[str, Constraint] | None = None
+    guard: Guard | None = None
 
     def freeze(self) -> None:
         """A value of the loop is read: the conditions seen so far are the ones that narrow it."""
@@ -410,11 +437,12 @@ class _Analysis:
         self.formula, self.model, self.item, self.dims, self.check = formula, model, item, dims, check
         self.points: list[Read] = []
         self.slices: list[_SliceBuilder] = []
-        self.opaque: list[str] = []
+        self.opaque: list[tuple[str, Guard | None]] = []
         self.branched = False
         self.labels = False
         self.used: set[str] = set()
         self.listed: set[str] = set()
+        self.guard: Guard | None = None  # the branches on coords the node being read is inside
         self.budget = _Budget(WALK_STEPS, f"formula {formula.body!r} takes more than {WALK_STEPS:,} steps to check")
 
     def run(self, names: tuple[str, ...]) -> Lineage:
@@ -444,8 +472,8 @@ class _Analysis:
             r = self.slice_of(sb)
             if r not in reads:
                 reads.append(r)
-        for name in dict.fromkeys(self.opaque):
-            reads.append(Opaque(name))
+        for name, guard in dict.fromkeys(self.opaque):
+            reads.append(Opaque(name, guard))
         return Lineage(reads, self.branched, self.labels, frozenset(self.used), frozenset(self.listed))
 
     def fail(self, node: ast.AST, why: str) -> DefinitionError:
@@ -477,7 +505,7 @@ class _Analysis:
 
     def new_slice(self, ref: _Ref) -> _SliceBuilder:
         free = [d for d in ref.item.dims if d not in ref.fixed]
-        sb = _SliceBuilder(ref, free, {d: _LabelVar() for d in free})
+        sb = _SliceBuilder(ref, free, {d: _LabelVar() for d in free}, guard=both(self.guard, ref.guard))
         self.slices.append(sb)
         return sb
 
@@ -485,11 +513,11 @@ class _Analysis:
         """`v` may hold inputs whose helpers are called in a way not followed: they are read opaquely."""
         for r in v.refs if isinstance(v, _Unknown) else (v,):
             if isinstance(r, _Ref):
-                self.opaque.append(r.item.name)
+                self.opaque.append((r.item.name, both(self.guard, r.guard)))
             elif isinstance(r, (_RowValue, _RowKey, _RowPair)):
-                self.opaque.append(r.sb.ref.item.name)
+                self.opaque.append((r.sb.ref.item.name, both(self.guard, r.sb.guard)))
             elif isinstance(r, _Rows):
-                self.opaque.append(r.ref.item.name)
+                self.opaque.append((r.ref.item.name, both(self.guard, r.ref.guard)))
             elif isinstance(r, _Unknown):
                 self.lose(r)
 
@@ -526,9 +554,10 @@ class _Analysis:
 
     def read_of(self, ref: _Ref) -> Read:
         found = {d: self.position(ref, d) for d in ref.item.dims}
+        guard = both(self.guard, ref.guard)
         if all(isinstance(p, Coord | Const | CoordFn) for p in found.values()):
-            return Point(ref.item.name, found)
-        return Slice(ref.item.name, {d: _constraint(self.model, d, p) for d, p in found.items()})
+            return Point(ref.item.name, found, guard)
+        return Slice(ref.item.name, {d: _constraint(self.model, d, p) for d, p in found.items()}, guard)
 
     def slice_of(self, sb: _SliceBuilder) -> Slice:
         out: dict[str, Constraint] = {}
@@ -540,7 +569,7 @@ class _Analysis:
             else:
                 c = _constraint(self.model, d, self.position(sb.ref, d))
             out[d] = c
-        return Slice(sb.ref.item.name, out)
+        return Slice(sb.ref.item.name, out, sb.guard)
 
     # == nodes ==
     def walk(self, node: ast.AST, scope: dict[str, Any]) -> Any:
@@ -594,12 +623,18 @@ class _Analysis:
                     if test is not None:
                         return test
                 return _UNKNOWN
-            case ast.BoolOp(values=values):
+            case ast.BoolOp(op=op, values=values):
                 self.branched = True
                 found = []
+                passed: Guard | None = None  # what the operands before this one say, when they are on coords only
                 for n in values:
-                    found.append(self.walk(n, scope))
-                    self.use(found[-1])
+                    with self.within(passed):
+                        v = self.walk(n, scope)
+                        self.use(v)
+                    found.append(_guarded(v, passed))
+                    g = self.condition(n, scope)
+                    if g is not None:
+                        passed = both(passed, g if isinstance(op, ast.And) else negate(g))
                 return _Unknown(tuple(v for v in found if _abstract(v)), bare=True)
             case ast.IfExp(test=test, body=body, orelse=orelse):
                 t = self.walk(test, scope)
@@ -607,8 +642,12 @@ class _Analysis:
                 if not _abstract(t):
                     return self.walk(body if t else orelse, scope)
                 self.branched = True
-                a, b = self.walk(body, scope), self.walk(orelse, scope)
-                return _Unknown(tuple(v for v in (a, b) if _abstract(v)), bare=True)
+                g = self.condition(test, scope)  # a branch on coords: each arm is read only where it is taken
+                arms = []
+                for arm, when in ((body, g), (orelse, negate(g) if g is not None else None)):
+                    with self.within(when):
+                        arms.append(_guarded(self.walk(arm, scope), when))
+                return _Unknown(tuple(v for v in arms if _abstract(v)), bare=True)
             case ast.List(elts=elts) | ast.Tuple(elts=elts) | ast.Set(elts=elts):
                 found = [self.walk(e, scope) for e in elts]
                 if not any(_abstract(v) for v in found):
@@ -630,13 +669,100 @@ class _Analysis:
             case ast.ListComp(elt=elt, generators=gens) | ast.SetComp(elt=elt, generators=gens) | \
                     ast.GeneratorExp(elt=elt, generators=gens):
                 self.branched = True
-                inner = self.comprehend(gens, scope)
-                return _Unknown((self.walk(elt, inner),))
+                outer = self.guard
+                try:
+                    inner, passed = self.comprehend(gens, scope)
+                    return _Unknown((_guarded(self.walk(elt, inner), passed),))
+                finally:
+                    self.guard = outer
             case ast.DictComp(key=key, value=value, generators=gens):
                 self.branched = True
-                inner = self.comprehend(gens, scope)
-                return _Unknown((self.walk(key, inner), self.walk(value, inner)))
+                outer = self.guard
+                try:
+                    inner, passed = self.comprehend(gens, scope)
+                    pair = (self.walk(key, inner), self.walk(value, inner))
+                    return _Unknown(tuple(_guarded(v, passed) for v in pair))
+                finally:
+                    self.guard = outer
         raise self.fail(node, f"{type(node).__name__} isn't allowed in a formula")
+
+    @contextlib.contextmanager
+    def within(self, guard: Guard | None) -> Iterator[None]:
+        """Read what comes inside a branch taken only where `guard` holds."""
+        outer = self.guard
+        self.guard = both(outer, guard)
+        try:
+            yield
+        finally:
+            self.guard = outer
+
+    def condition(self, node: ast.AST, scope: dict[str, Any]) -> Guard | None:
+        """A condition as a guard, when it uses only coords, constants and pure functions of them; else None."""
+        cond = self.cond(node, scope)
+        return None if cond is None else Guard(cond, ast.unparse(node))
+
+    def cond(self, node: ast.AST, scope: dict[str, Any]) -> tuple | None:
+        match node:
+            case ast.BoolOp(op=op, values=values):
+                parts = [self.cond(v, scope) for v in values]
+                if any(p is None for p in parts):
+                    return None
+                return ("and" if isinstance(op, ast.And) else "or", tuple(parts))
+            case ast.UnaryOp(op=ast.Not(), operand=operand):
+                part = self.cond(operand, scope)
+                return None if part is None else ("not", part)
+            case ast.Compare(left=left, ops=ops, comparators=comparators):
+                terms = [self.term(n, scope) for n in [left, *comparators]]
+                if any(t is None for t in terms):
+                    return None
+                for op, right in zip(ops, terms[1:]):
+                    if isinstance(op, ast.In | ast.NotIn):
+                        if right[0] != "const" or not isinstance(right[1], tuple | frozenset):
+                            return None  # in a literal tuple, list or set only
+                    elif not isinstance(op, _ORDER_OPS):
+                        return None
+                return ("cmp", tuple(OP_TEXT[type(op)] for op in ops), tuple(terms))
+        term = self.term(node, scope)
+        return None if term is None else ("truth", term)
+
+    def term(self, node: ast.AST, scope: dict[str, Any]) -> tuple | None:
+        """A value of a guard: ("coord", dim), ("const", value) or a pure function of them; None for anything else."""
+        match node:
+            case ast.Constant(value=v):
+                return ("const", v) if _hashable(v) else None
+            case ast.Name(id=name):
+                v = scope[name] if name in scope else self.formula.env.get(name, _UNKNOWN)
+                return _const(v)
+            case ast.Tuple(elts=elts) | ast.List(elts=elts) | ast.Set(elts=elts):
+                parts = [self.term(e, scope) for e in elts]
+                if any(p is None or p[0] != "const" for p in parts):
+                    return None
+                values = [p[1] for p in parts]  # type: ignore[index]
+                return ("const", frozenset(values) if isinstance(node, ast.Set) else tuple(values))
+            case ast.Subscript(value=value, slice=ast.Constant(value=str() as dim)) if self.is_coords(value, scope):
+                return ("coord", dim) if dim in self.dims else None
+            case ast.Call(func=ast.Attribute(value=value, attr="get"), args=[ast.Constant(value=str() as dim)],
+                          keywords=[]) if self.is_coords(value, scope):
+                return ("coord", dim) if dim in self.dims else None
+            case ast.Call(func=ast.Attribute(value=value, attr="replace"), args=[], keywords=keywords):
+                target = self.term(value, scope)
+                kw = [(k.arg, self.term(k.value, scope)) for k in keywords]
+                if target is None or any(k is None or t is None or t[0] != "const" for k, t in kw):
+                    return None
+                return ("replace", target, tuple(sorted((k, t[1]) for k, t in kw)))  # type: ignore[index]
+            case ast.Attribute(value=value, attr=attr) if attr in _DATE_FIELDS:
+                target = self.term(value, scope)
+                return None if target is None else ("attr", target, attr)
+            case ast.BinOp(left=left, op=op, right=right) if isinstance(op, _PURE_OPS):
+                a, b = self.term(left, scope), self.term(right, scope)
+                return None if a is None or b is None else ("op", type(op), a, b)
+            case ast.UnaryOp(op=ast.USub(), operand=operand):
+                target = self.term(operand, scope)
+                return None if target is None else ("neg", target)
+        return None
+
+    def is_coords(self, node: ast.AST, scope: dict[str, Any]) -> bool:
+        return isinstance(node, ast.Name) and scope.get(node.id) is _COORDS
 
     def test(self, a: Any, b: Any) -> _Test | None:
         """a == b, when it narrows a loop's label: fn(label) == coords[dim], or == a constant."""
@@ -651,8 +777,13 @@ class _Analysis:
                 return _Test(side.source, EqualsConst(fn, other))
         return None
 
-    def comprehend(self, gens: list[ast.comprehension], scope: dict[str, Any]) -> dict[str, Any]:
+    def comprehend(self, gens: list[ast.comprehension], scope: dict[str, Any]) -> tuple[dict[str, Any], Guard | None]:
+        """Bind the loops' names, and read their conditions. An `if` on coords only guards what comes after it: the
+        later conditions and loops, the element, and the values of a loop's rows not read before it. Leaves
+        self.guard with those guards on (the caller puts it back), and gives them."""
         scope = dict(scope)
+        start = len(self.slices)
+        passed: Guard | None = None
         for gen in gens:
             it = self.walk(gen.iter, scope)
             if isinstance(it, _Ref):  # a run can't loop over a cell either
@@ -665,7 +796,16 @@ class _Analysis:
                     self.use(v)
                     if isinstance(v, _Test) and v.var.constraint == ANY:
                         v.var.constraint = v.constraint
-        return scope
+                        continue
+                    g = self.condition(part, scope)
+                    if g is None:
+                        continue
+                    passed = both(passed, g)
+                    self.guard = both(self.guard, g)
+                    for sb in self.slices[start:]:
+                        if sb.frozen is None:  # no value of its rows read yet: the ones read come after this if
+                            sb.guard = both(sb.guard, g)
+        return scope, passed
 
     def bind_loop(self, target: ast.AST, it: Any, scope: dict[str, Any]) -> None:
         if isinstance(it, _Rows):
@@ -745,14 +885,14 @@ class _Analysis:
         free = [d for d in ref.item.dims if d not in ref.fixed]
         name = ref.item.name
         if keys is None:  # a key not known: any label of each
-            return _Ref(ref.item, ref.fixed | {d: ANY for d in free}, ref.shifts)
+            return _Ref(ref.item, ref.fixed | {d: ANY for d in free}, ref.shifts, ref.guard)
         if len(keys) != len(free):
             raise self.fail(node, f"an item is read with one label per dim ({', '.join(free) or 'none'}), in that "
                                   f"order, e.g. {name}[{', '.join(repr(d) for d in free) or '()'}]")
         fixed = dict(ref.fixed)
         for d, k in zip(free, keys):
             fixed[d] = self.label_position(node, ref.item, d, k)
-        return _Ref(ref.item, fixed, ref.shifts)
+        return _Ref(ref.item, fixed, ref.shifts, ref.guard)
 
     def label_position(self, node: ast.AST, item: Item, d: str, k: Any) -> Any:
         """Where a label given for dim `d` (in [...] or .sel()) puts the read: a Position, or a Constraint."""
@@ -882,7 +1022,7 @@ class _Analysis:
                 if d not in item.dims:
                     raise UnknownCoord(f"{item.name!r} has no dim {d!r}")
                 fixed[d] = self.label_position(node, item, d, v)
-            return _Ref(item, fixed, ref.shifts)
+            return _Ref(item, fixed, ref.shifts, ref.guard)
         if name in ("shift", "lag", "lead"):
             if name == "shift":
                 steps = dict(kwargs)
@@ -912,7 +1052,7 @@ class _Analysis:
                 if isinstance(n, bool) or not isinstance(n, int):
                     raise self.fail(node, f"shift({d}=...) takes a whole number of steps, got {n!r}")
                 shifts[d] = None if shifts.get(d, 0) is None else shifts.get(d, 0) + n
-            return _Ref(item, ref.fixed, shifts)
+            return _Ref(item, ref.fixed, shifts, ref.guard)
         # the reader's labels: children, labels, parent, attrs
         if any(_abstract(a) for a in args):
             raise self.fail(node, f"the dim of .{name}() depends on a value")
@@ -947,6 +1087,48 @@ class _Analysis:
         if name == "children":
             return _LoopLabels(dim, EqualsCoord(dim, Parent(dim)))
         return _UNKNOWN
+
+
+_ORDER_OPS = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+
+def _const(v: Any) -> tuple | None:
+    """A name's value as a guard's constant: plain data only (a list as a tuple, a set as a frozenset)."""
+    if _abstract(v):
+        return None
+    if isinstance(v, list | tuple):
+        parts = [_const(p) for p in v]
+        return None if any(p is None for p in parts) else ("const", tuple(p[1] for p in parts))  # type: ignore[index]
+    if isinstance(v, set | frozenset):
+        return ("const", frozenset(v)) if all(_const(p) is not None for p in v) else None
+    if v is None or isinstance(v, bool | int | float | str | date | timedelta):
+        return ("const", v)
+    return None
+
+
+def both(a: Guard | None, b: Guard | None) -> Guard | None:
+    """Both guards: a read inside two branches on coords happens where both are taken."""
+    if a is None or b is None or a == b:
+        return a if b is None else b
+    parts = tuple(dict.fromkeys(p for g in (a, b) for p in (g.cond[1] if g.cond[0] == "and" else (g.cond,))))
+    return Guard(("and", parts), f"{a.text} and {b.text}")
+
+
+def negate(g: Guard) -> Guard:
+    return Guard(("not", g.cond), f"not ({g.text})")
+
+
+def _guarded(v: Any, guard: Guard | None) -> Any:
+    """`v`, out of a branch taken only where `guard` holds: the inputs it holds are read only there."""
+    if guard is None:
+        return v
+    if isinstance(v, _Ref):
+        return _Ref(v.item, v.fixed, v.shifts, both(v.guard, guard))
+    if isinstance(v, _Tuple):
+        return _Tuple(tuple(_guarded(r, guard) for r in v.refs), v.bare, tuple(_guarded(p, guard) for p in v.parts))
+    if isinstance(v, _Unknown) and v.refs:
+        return _Unknown(tuple(_guarded(r, guard) for r in v.refs), v.bare)
+    return v
 
 
 def _conjuncts(node: ast.AST) -> list[ast.AST]:
@@ -1019,6 +1201,49 @@ class _Maybe:
 _MAYBE = _Maybe()
 
 
+def holds(read: Read, model: Model, at: Mapping[str, str]) -> bool:
+    """Whether `read` happens for the reader at `at`: it has no guard, or its guard holds there (or can't be told:
+    a function a run would fail on, or a label `at` doesn't give)."""
+    return read.guard is None or _truth(read.guard.cond, model, at) is not False
+
+
+def _truth(cond: tuple, model: Model, at: Mapping[str, str]) -> Any:
+    """A guard's condition at `at`, as a run would find it: True, False or _MAYBE."""
+    kind = cond[0]
+    if kind == "not":
+        found = _truth(cond[1], model, at)
+        return found if found is _MAYBE else not found
+    if kind in ("and", "or"):
+        found = [_truth(p, model, at) for p in cond[1]]
+        decides = kind == "or"  # the value that settles it: one True settles an or, one False an and
+        if any(f is decides for f in found):
+            return decides
+        return _MAYBE if any(f is _MAYBE for f in found) else not decides
+    try:
+        if kind == "cmp":
+            values = [_term(t, model, at) for t in cond[2]]
+            return all(lhs in rhs if op == "in" else lhs not in rhs if op == "not in" else compare(op, lhs, rhs)
+                       for op, lhs, rhs in zip(cond[1], values, values[1:]))
+        return bool(_term(cond[1], model, at))
+    except Exception:  # noqa: BLE001 - a run fails on it too, or a label not given: nothing known
+        return _MAYBE
+
+
+def _term(term: tuple, model: Model, at: Mapping[str, str]) -> Any:
+    kind = term[0]
+    if kind == "const":
+        return term[1]
+    if kind == "coord":
+        return label_value(model, term[1], at[term[1]])  # KeyError when `at` doesn't give it: not known
+    if kind == "attr":
+        return _getattr(_term(term[1], model, at), term[2])
+    if kind == "replace":
+        return _getattr(_term(term[1], model, at), "replace")(**dict(term[2]))
+    if kind == "op":
+        return BINARY[term[1]](_term(term[2], model, at), _term(term[3], model, at))
+    return -_term(term[1], model, at)  # "neg"
+
+
 def position_label(model: Model, pos: Position, d: str, at: Mapping[str, str]) -> str | None:
     """The label a position gives along the read dim `d` at the reader's labels `at`; None when there is none."""
     if isinstance(pos, Coord):
@@ -1042,7 +1267,7 @@ def _position_label_or_maybe(model: Model, pos: Position, d: str, at: Mapping[st
 def matches(read: Read, model: Model, at: Mapping[str, str], key: tuple[str, tuple[str, ...]]) -> bool:
     """Whether the cell `key` is among what `read` reads for the reader at `at`."""
     name, labels = key
-    if read.item != name:
+    if read.item != name or not holds(read, model, at):
         return False
     if isinstance(read, Opaque):
         return True
@@ -1078,6 +1303,8 @@ def cells(read: Read, model: Model, at: Mapping[str, str]) -> list[tuple[str, tu
     """The cells `read` reads for the reader at `at`, as keys: a point's one cell, or the slice's cells that exist
     (along an open dim of an entered item, the entered ones)."""
     item = model.items[read.item]
+    if not holds(read, model, at):
+        return []
     if isinstance(read, Point):
         out = []
         for d in item.dims:
@@ -1116,7 +1343,8 @@ def readers(read: Read, reader: Item | Mapping[str, Iterable[str]], new_key: tup
             model: Model) -> list[dict[str, str]]:
     """The reader cells (as coords) whose `read` reaches the cell `new_key` of the read item, found by evaluating
     the read's label functions on that cell's labels. Reader dims the read doesn't constrain take every label.
-    `reader` is the reading item, or a check's runs: {dim: labels}."""
+    `reader` is the reading item, or a check's runs: {dim: labels}. A reader cell where the read's guard doesn't hold
+    is left out."""
     if isinstance(reader, Mapping):
         dims = list(reader)
         all_labels = {d: list(reader[d]) for d in dims}
@@ -1158,7 +1386,8 @@ def readers(read: Read, reader: Item | Mapping[str, Iterable[str]], new_key: tup
                 continue
             narrow(c.reader_dim, _labels_equal(model, c.reader_dim, value, all_labels.get(c.reader_dim, ())))
     choices = [sorted(allowed[d], key=all_labels[d].index) if d in allowed else all_labels[d] for d in dims]
-    return [dict(zip(dims, combo)) for combo in itertools.product(*choices)]
+    found = (dict(zip(dims, combo)) for combo in itertools.product(*choices))
+    return [at for at in found if holds(read, model, at)]
 
 
 def _lands(model: Model, pos: CoordFn, d: str, reader_label: str, label: str) -> bool:
@@ -1208,5 +1437,6 @@ def opaque_warning(where: str, reader: str, opaque: list[str]) -> str:
 
 
 __all__ = ["ANY", "CHECK_SUBSET", "IDENTITY", "AnyLabel", "Attr", "Const", "Coord", "CoordFn", "EqualsConst",
-           "EqualsCoord", "Expr", "Identity", "LabelFn", "Lineage", "LineageMismatch", "LineageWarning", "Opaque",
-           "Parent", "Point", "Shift", "Slice", "analyse", "cells", "matches", "meets", "read_patterns", "readers"]
+           "EqualsCoord", "Expr", "Guard", "Identity", "LabelFn", "Lineage", "LineageMismatch", "LineageWarning",
+           "Opaque", "Parent", "Point", "Shift", "Slice", "analyse", "cells", "holds", "matches", "meets",
+           "read_patterns", "readers"]

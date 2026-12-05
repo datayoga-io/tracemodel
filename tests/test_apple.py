@@ -1014,10 +1014,13 @@ def test_attrs_lets_one_item_formula_cover_forecast_lines():
                formula=lambda bs, sales, cogs, coords: None if bs.attrs("period")["kind"] != "forecast"
                else sales * 30 / 365 if coords["bs_line"] == "/current/receivables"
                else cogs * 73 / 365 if coords["bs_line"] == "/current/inventory"
-               # its children: bs.sel(bs_line="/current/receivables") would read, by read pattern, that cell's own
-               # cell too (the patterns don't weigh the branch on coords), which the loop check refuses
-               else sum(bs.sel(bs_line=c) for c in bs.children("bs_line")) if coords["bs_line"] == "/current"
+               else bs.sel(bs_line="/current/receivables") + bs.sel(bs_line="/current/inventory")
+               if coords["bs_line"] == "/current"
                else None)
+    # the /current arm reads its own lines only where coords["bs_line"] == "/current": no line reads itself
+    assert m.cell_reads("bs", bs_line="/current/receivables", period="FY2026") == [("sales", ("FY2026",))]
+    assert m.cell_reads("bs", bs_line="/current", period="FY2026") == [
+        ("bs", ("/current/receivables", "FY2026")), ("bs", ("/current/inventory", "FY2026"))]
     m.set_value("bs", {"bs_line": "/current/receivables", "period": "FY2025"}, 31, SO)
     t = {row[0]: row[1:] for row in m.table("bs").rows}
     assert t["/current/receivables"] == [31, 60]                 # entered actual; forecast calculated
