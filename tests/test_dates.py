@@ -99,7 +99,7 @@ def test_expressions_with_dates(m):
 
 def test_value_check_compares_with_iso_string(m):
     m.add_check("IN-2026", coords={"milestone": tm.ANY},
-                expect=lambda forecast_date: "2026-01-01" <= forecast_date and forecast_date <= "2026-12-31")
+                expect=lambda forecast_date: "2026-01-01" <= forecast_date <= "2026-12-31")
     assert m.check().ok
 
 

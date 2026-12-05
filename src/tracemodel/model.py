@@ -853,7 +853,7 @@ class Model:
 
     def _install_check(self, check: Check) -> Check:
         """Validate a check against the model's dims and labels, then add it."""
-        id, run_over = check.id, check.coords
+        id = check.id
         if isinstance(check.expect, Formula):
             self._validate_check(check, f"check {id!r}: expect")
         self.checks[id] = check
