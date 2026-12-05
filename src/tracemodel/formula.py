@@ -42,6 +42,7 @@ from .periods import Period
 MAX_ITEMS = 100_000  # longest string, list or range a formula may build
 MAX_BITS = 10_000  # largest whole number, about 3,000 digits
 MAX_STEPS = 1_000_000  # loop iterations in one call
+DATA_PASSES = 4  # passes over one item's cells (item.items()) in a call that don't spend the budget
 MAX_SOURCE = 20_000  # characters
 MAX_DEPTH = 100  # nesting of the expression tree
 WALK_STEPS = 200_000  # steps to find a formula's reads when it is added
@@ -85,6 +86,7 @@ OP_TEXT = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">=", ast.Eq: "==",
             ast.In: "in", ast.NotIn: "not in", ast.Is: "is", ast.IsNot: "is not"}
 _KINDS = {"number", "date", "datetime", "timedelta", "str"}
 _NUMBERS = (int, float)
+_PLAIN = (str, date)  # compared exactly, without converting
 
 
 def _kind(v: Any) -> str:
@@ -97,6 +99,8 @@ def compare(op: str, lhs: Any, rhs: Any) -> bool:
     lhs, rhs = _value(lhs), _value(rhs)
     if type(lhs) in _NUMBERS and type(rhs) in _NUMBERS and op in _SLACK:
         return _SLACK[op](lhs, rhs, 1e-9 * max(1.0, abs(lhs), abs(rhs)))
+    if type(lhs) is type(rhs) and type(lhs) in _PLAIN and op in _SLACK:  # two labels, as a loop over rows compares
+        return _EXACT[op](lhs, rhs)
     if op in ("in", "not in", "is", "is not"):
         _charge(rhs)
         return _EXACT[op](lhs, rhs)
@@ -127,11 +131,24 @@ def _sized(v: Any) -> int | None:
 class _Budget:
     """Steps of work left in the current call: loop iterations and items walked by builtins."""
 
-    __slots__ = ("left", "limit", "message")
+    __slots__ = ("left", "limit", "message", "passes")
 
     def __init__(self, limit: int = MAX_STEPS, message: str = "") -> None:
         self.left = self.limit = limit
         self.message = message or f"a formula may do at most {limit:,} steps of work (loops, sums, sorts)"
+        self.passes: dict[str, int] | None = None  # item -> passes over its cells this call
+
+    def data_pass(self, item: str, n: int, width: int) -> None:
+        """A pass over `n` cells of `item` the model holds, keyed by `width` labels: as long as the data, not as the
+        formula makes it. The first DATA_PASSES passes over each item in a call add the steps a pass takes (the
+        loop, unpacking each (key, value) pair and its key, and the builtin it feeds) to the budget; later ones, a
+        loop over the cells inside a loop over them, spend it."""
+        if self.passes is None:
+            self.passes = {}
+        done = self.passes.get(item, 0)
+        if done < DATA_PASSES:
+            self.passes[item] = done + 1
+            self.left += n * (4 + width)
 
     def charge(self, n: int) -> None:
         self.left -= n
@@ -313,6 +330,11 @@ _ITER_TYPES = frozenset({list, tuple, dict, types.MappingProxyType, str, range, 
 
 def _iterate(obj: Any):
     return _ACTIVE[-1].iterate(obj)
+
+
+def data_pass(item: str, n: int, width: int) -> None:
+    """item.items() gave `n` cells of the model's data, keyed by `width` labels (see _Budget.data_pass)."""
+    _ACTIVE[-1].data_pass(item, n, width)
 
 
 # == checking the source ======================================================
@@ -659,13 +681,13 @@ class Formula(FormulaBase):
     def __call__(self, *args: Any) -> Any:
         # each call has a full budget; a cell it reads calculates with its own formula's
         budget = self._budget
-        saved, budget.left = budget.left, MAX_STEPS
+        saved, budget.left, passes, budget.passes = budget.left, MAX_STEPS, budget.passes, None
         _ACTIVE.append(budget)
         try:
             return self._fn(*args)
         finally:
             _ACTIVE.pop()
-            budget.left = saved
+            budget.left, budget.passes = saved, passes
 
     @classmethod
     def of(cls, value: Any, what: str = "formula") -> Formula:

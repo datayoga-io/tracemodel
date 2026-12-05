@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Recalculation follows the lineage:** a new line, a cleared one, or a new label of an open
+  dimension no longer forgets every calculated cell. The model finds the cells it reaches from
+  their formulas' read patterns: adding `supplier1`'s line dated 2026-03-14 recalculates only
+  `paid[supplier1]` (and what reads it), and only `paid_by_month[2026-03-01]` for a
+  `d.replace(day=1) == coords["month"]` loop. At commit, a transaction recalculates the cells it
+  reached that had been calculated, each once; cells nobody read stay uncalculated until read.
+  Formulas of `x`, whose reads aren't known from patterns, are recalculated whole, and while one
+  is in the model a new label recalculates everything, as before. A loop over `amount.items()`
+  goes only through the lines its patterns reach, and a pass over an input's cells no longer
+  counts against the million-step budget, so `paid` over a million lines runs, for every supplier
+  in one pass over them. `repr(model)` no longer fails on an open dimension with no labels.
+
 - **Static lineage:** a formula that names its inputs is read once, when it is added, into read
   patterns: which items it reads and which of their cells, as a point read (`cost`,
   `revenue.shift(month=1)`, `price[coords["product"]]`) or a slice (a loop over `amount.items()`,

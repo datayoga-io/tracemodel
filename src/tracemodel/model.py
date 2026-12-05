@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn, Self
 
 from . import dates, lineage
-from .cellfn import Bound, Missing, inputs, run, run_check, sparse
+from .cellfn import Bound, Missing, inputs, rows, run, run_check, sparse
 from .convert import from_by_label, from_expr, from_text
 from .deps import NeedsLabels, precedents
 from .dimensions import Dimension, Hierarchy, _parse_entry
@@ -167,6 +167,17 @@ class _Defer(BaseException):  # BaseException: a formula's own `except Exception
 
 
 _MAX_DEPTH = 40  # calculated cells nested in one calculation before it defers
+_GONE = object()  # not in the cache
+
+
+@dataclass
+class _Readers:
+    """The formulas that read each item, from their read patterns: a reader is ("item", name), ("cell", key) for
+    a cell's own formula, or ("check", id)."""
+
+    reads: dict[str, list[tuple[tuple, lineage.Read]]]  # read item -> (reader, read pattern)
+    unknown: list[tuple]  # readers whose reads aren't known from patterns: any new cell may reach them
+    listed: dict[str, list[tuple]]  # dim -> readers that go through its labels
 
 
 class Model:
@@ -201,6 +212,9 @@ class Model:
         self._entered_keys: dict[str, list[tuple[str, tuple[str, ...]]]] = {}  # per item, its entered cells (item.items())
         # per formula that names its inputs, and its reader (an item, or a check's dims): its read patterns
         self._lineages: dict[tuple, tuple[Formula, lineage.Lineage | None]] = {}
+        # read item -> the formulas whose read patterns read it, so a new cell reaches only its readers (None: build)
+        self._readers_index: _Readers | None = None
+        self._by_label: dict[str, dict[str, dict[str, list[tuple[str, tuple[str, ...]]]]]] = {}  # item, dim, label: entered cells
 
     # == transactions =======================================================
     @_writes
@@ -268,13 +282,18 @@ class Model:
         self._run_dependents.clear()
         self._entered_keys.clear()
         self._lineages.clear()
+        self._readers_index = None
+        self._by_label.clear()
+        if self._tx is not None:  # nothing calculated is left to recalculate at commit
+            self._tx._dirty.clear()
 
     def _value_changed(self, key: tuple[str, tuple[str, ...]]) -> None:
         """A cell's entry changed: forget the cells and check runs that read it, and theirs."""
         stack, seen = [key], {key}
         while stack:
             k = stack.pop()
-            self._cache.pop(k, None)
+            if self._cache.pop(k, _GONE) is not _GONE and self._tx is not None:
+                self._tx._dirty[k] = None  # calculated before: the transaction recalculates it at commit
             self._deps.pop(k, None)
             for run_key in self._run_dependents.pop(k, ()):
                 self._runs.pop(run_key, None)
@@ -525,7 +544,10 @@ class Model:
                         else all_entries, old.description, old.attrs, old.open, old.dtype)
         checks = dict(self.checks)
         self.dimensions[name] = dim
-        self._changed()
+        if old.open:
+            self._labels_added(name, [e[0] for e in added])
+        else:
+            self._changed()
         try:
             with self._detail():
                 for check in checks.values():
@@ -939,7 +961,7 @@ class Model:
                 )
         self.checks[id] = check
         self._forget_runs(id)
-        self._dependents_index = None
+        self._dependents_index = self._readers_index = None
         return check
 
     def _check_named_check(self, check: Check, where: str) -> None:
@@ -983,7 +1005,7 @@ class Model:
             raise DefinitionError(f"no check {id!r}; checks: {', '.join(self.checks) or 'none'}")
         old = self.checks.pop(id)
         self._forget_runs(id)
-        self._dependents_index = None
+        self._dependents_index = self._readers_index = None
         self._emit("check.remove", id, _check_data(old, self), None)
 
     def _template_or_raise(self, formula: Formula, where: str) -> Any:
@@ -1276,10 +1298,10 @@ class Model:
             self._entries[key] = Entry(line_item, full, value, source,
                                        overrides_formula=item.formula is not None)
         self._value_changed(key)
-        if previous is None:
-            self._cell_added(item)
         if item.formula is not None or _is_formula(value) or (previous is not None and _is_formula(previous.value)):
-            self._dependents_index = None  # which cells have formulas changed
+            self._dependents_index = self._readers_index = None  # which cells have formulas changed
+        if previous is None:
+            self._cell_added(key, True)
         if _is_formula(value):
             self._acyclic.clear()  # this cell reads something new
         if _is_formula(value):
@@ -1288,7 +1310,7 @@ class Model:
             except BaseException:
                 if previous is None:
                     del self._entries[key]
-                    self._cell_added(item)
+                    self._cell_added(key, False)
                 else:
                     self._entries[key] = previous
                 self._value_changed(key)
@@ -1307,17 +1329,17 @@ class Model:
             raise MissingValue(f"{line_item}{_fmt(full)} has no value to clear")
         del self._entries[key]
         self._value_changed(key)
-        self._cell_added(self.items[line_item])
         if _is_formula(previous.value) or self.items[line_item].formula is not None:
-            self._dependents_index = None
+            self._dependents_index = self._readers_index = None
             self._acyclic.clear()  # this cell now reads what the item's formula reads
+        self._cell_added(key, False)
         if self.items[line_item].formula is not None:
             try:
                 self._check_cycles_now_or_at_commit(line_item, [key[1]])
             except BaseException:
                 self._entries[key] = previous
                 self._value_changed(key)
-                self._cell_added(self.items[line_item])
+                self._cell_added(key, True)
                 raise
         self._emit("value.clear", {"item": line_item, "coords": full}, _value_data(previous), None)
 
@@ -1343,6 +1365,7 @@ class Model:
             self._runs.clear()
             self._run_dependents.clear()
         self._entered_keys.clear()
+        self._by_label.clear()
         for item, coords, value in entered:
             key, full = self._key(item, coords)
             self._entries[key] = Entry(item, full, value, {})
@@ -1644,7 +1667,7 @@ class Model:
         for d in self.dimensions.values():
             shown = f"  {d.description}" if d.description else ""
             lines.append(f"  {d.name}{' (hierarchy)' if d.hierarchy else ''}{shown}  {_kv(d.attrs)}".rstrip())
-            width = max(len(c) for c in d.coords)
+            width = max((len(c) for c in d.coords), default=0)
             for c in d.coords:
                 extra = "   ".join(x for x in (d.descriptions.get(c, ""), _kv(d[c].attrs)) if x)
                 lines.append(f"    {c:<{width}}   {extra}".rstrip())
@@ -1789,17 +1812,170 @@ class Model:
                     if dep_key not in self._cache and dep_key not in seen:
                         stack.append((dep_key, False))
 
-    def _cell_added(self, item: Item) -> None:
-        """A cell of `item` was entered or cleared. Along an open dim item.items() goes through the entered cells
-        only, so a formula that went through them may now see one more or one fewer: forget what was calculated."""
-        if sparse(self, item):
-            self._changed(reads_changed=False)
+    def _cell_added(self, key: tuple[str, tuple[str, ...]], added: bool) -> None:
+        """The cell `key` was entered (`added`) or cleared. Along an open dim item.items() goes through the entered
+        cells only, so a formula that went through them may now see one more or one fewer: forget the cells and
+        check runs whose read patterns reach it (a value that changed reaches the rest through what they read)."""
+        name = key[0]
+        keys = self._entered_keys.get(name)
+        if keys is not None:
+            if added:
+                keys.append(key)
+            else:
+                keys.remove(key)
+        dims = self.items[name].dims
+        for d, by in self._by_label.get(name, {}).items():
+            label = key[1][dims.index(d)]
+            if added:
+                by.setdefault(label, []).append(key)
+            else:
+                by[label].remove(key)
+        if sparse(self, self.items[name]):
+            self._reach([key])
+
+    def _readers(self) -> _Readers:
+        """Who reads what, from read patterns: built once per definition, kept while values come and go."""
+        if self._readers_index is None:
+            index = _Readers({}, [], {})
+            own = self._cell_formulas()
+
+            def add(reader: tuple, found: lineage.Lineage | None) -> None:
+                if found is None:  # a lambda of x, or patterns not known yet (an item a transaction adds later)
+                    index.unknown.append(reader)
+                    return
+                for read in found.reads:
+                    index.reads.setdefault(read.item, []).append((reader, read))
+                for d in found.listed:
+                    index.listed.setdefault(d, []).append(reader)
+
+            for name, item in self.items.items():
+                formulas = [(("item", name), item.formula), *((("cell", k), f) for k, f in own.get(name, ()))]
+                for reader, f in formulas:
+                    if isinstance(f, Formula):
+                        add(reader, self._patterns(f, item, item.dims))
+            for check in self.checks.values():
+                if isinstance(check.expect, Formula):
+                    add(("check", check.id), self._patterns(check.expect, None, tuple(check.coords)))
+            self._readers_index = index
+        return self._readers_index
+
+    def _patterns(self, formula: Formula, item: Item | None, dims: tuple[str, ...]) -> lineage.Lineage | None:
+        try:
+            return self._lineage(formula, item, dims)
+        except DefinitionError:
+            return None
+
+    def _reach(self, keys: Iterable[tuple[str, tuple[str, ...]]]) -> None:
+        """New cells (or cells gone) of items that items() goes through: forget what can read them, by read
+        pattern; a reader whose reads aren't known from patterns is forgotten whole."""
+        index = self._readers()
+        self._templates.clear()  # what formulas of x read, worked out from the cells there were
+        self._precedents.clear()
+        self._orders.clear()
+        self._dependents_index = None
+        for reader in index.unknown:
+            self._forget_reader(reader)
+        for key in keys:
+            for reader, read in index.reads.get(key[0], ()):
+                kind, what = reader
+                if kind == "item":
+                    item = self.items[what]
+                    for at in lineage.readers(read, item, key, self):
+                        self._value_changed((what, tuple(at[d] for d in item.dims)))
+                elif kind == "cell":
+                    if lineage.matches(read, self, dict(zip(self.items[what[0]].dims, what[1])), key):
+                        self._value_changed(what)
+                else:
+                    check = self.checks[what]
+                    for at in lineage.readers(read, check.coords, key, self):
+                        self._runs.pop((what, tuple(at.items())), None)
+
+    def _forget_reader(self, reader: tuple) -> None:
+        """Forget every calculation of a formula: an item's cells, a cell's own, or a check's runs."""
+        kind, what = reader
+        if kind == "item":
+            for k in [k for k in self._cache if k[0] == what]:
+                self._value_changed(k)
+        elif kind == "cell":
+            self._value_changed(what)
+        else:
+            self._forget_runs(what)
+
+    def _labels_added(self, name: str, labels: list[str]) -> None:
+        """New labels on the open dimension `name`. The formula items over it have new cells: forget what their
+        read patterns say reads them, and the formulas that go through the dimension's labels. When a formula's
+        reads aren't known from patterns (a lambda of x), forget everything calculated, as for any other change."""
+        index = self._readers()
+        if index.unknown:
+            self._changed()
+            return
+        self._acyclic.clear()  # new cells: a loop may now run through one
+        for reader in index.listed.get(name, ()):
+            self._forget_reader(reader)
+        for item in self.items.values():
+            if name not in item.dims or sparse(self, item):  # an item that is entered gets its cells as they are
+                continue
+            spots = [labels if d == name else self.dimensions[d].coords for d in item.dims]
+            self._reach((item.name, combo) for combo in itertools.product(*spots))
+
+    def _recalculate(self, key: tuple[str, tuple[str, ...]]) -> None:
+        """Calculate a cell again, if it still has a formula and isn't calculated yet. A formula that fails is left
+        to fail when the cell is read, as it would have without the transaction."""
+        item = self.items.get(key[0])
+        if item is None or key in self._cache or len(key[1]) != len(item.dims):
+            return
+        if any(label not in self.dimensions[d] for d, label in zip(item.dims, key[1])):
+            return
+        if self._formula_of(item, key[1]) is None:
+            return
+        with contextlib.suppress(Exception):  # reading the cell raises it again
+            self._value(self[key[0]], dict(zip(item.dims, key[1])))
 
     def _entered(self, name: str) -> list[tuple[str, tuple[str, ...]]]:
         """The keys of the item's entered cells (a value, nil or a formula of its own)."""
         found = self._entered_keys.get(name)
         if found is None:
             found = self._entered_keys[name] = [k for k in self._entries if k[0] == name]
+        return found
+
+    def _by_labels(self, name: str, dim: str) -> dict[str, list[tuple[str, tuple[str, ...]]]]:
+        """The item's entered cells by their label along `dim`."""
+        by_dim = self._by_label.setdefault(name, {})
+        found = by_dim.get(dim)
+        if found is None:
+            i = self.items[name].dims.index(dim)
+            found = by_dim[dim] = {}
+            for k in self._entered(name):
+                found.setdefault(k[1][i], []).append(k)
+        return found
+
+    def _rows_reached(self, cell: Cell, slices: Sequence[lineage.Slice], at: Mapping[str, str]) -> list[dict[str, str]] | None:
+        """The rows item.items() goes through that one of the formula's slices can reach from `at`: the entered
+        cells found by the label each slice pins along an open dim, rather than all of them. A row no slice reaches
+        can't change what the formula gives (its lineage would be wrong otherwise), so leaving it out changes
+        nothing but the work. None when some slice pins no open dim: every row."""
+        item, out = cell.item, {}
+        for read in slices:
+            best = None
+            for d in cell.free_dims():
+                c = read.constraints.get(d, lineage.ANY)
+                if isinstance(c, lineage.AnyLabel) or not self.dimensions[d].open:
+                    continue
+                by = self._by_labels(item.name, d)
+                keys = [k for label in by if lineage.meets(self, d, label, c, at) for k in by[label]]
+                if best is None or len(keys) < len(best[1]):
+                    best = (d, keys)
+            if best is None:
+                return None
+            rest = [(d, c) for d, c in read.constraints.items()
+                    if d != best[0] and d in cell.free_dims() and not isinstance(c, lineage.AnyLabel)]
+            for r in rows(self, cell, best[1]):
+                if all(lineage.meets(self, d, r[d], c, at) for d, c in rest):
+                    out[tuple(r.values())] = r
+        found = list(out.values())
+        if len(slices) > 1:
+            index = [self.dimensions[d].index for d in cell.free_dims()]
+            found.sort(key=lambda r: tuple(i[label] for i, label in zip(index, r.values())))
         return found
 
     def _read_optional(self, cell: Cell, at: Mapping[str, str]) -> Any:
@@ -1955,10 +2131,12 @@ class Transaction:
         self._saved = (dict(model.dimensions), dict(model.items), dict(model.checks), dict(model._entries))
         self._mark = None if model._journal is None else len(model._journal)  # ops recorded before it
         self._pending: list[tuple[str, list[tuple[str, ...]] | None]] = []
+        self._dirty: dict[tuple[str, tuple[str, ...]], None] = {}  # calculated cells a change reached, in order
         self.open = True
 
     def commit(self) -> None:
-        """Run the deferred checks; on a failure, roll back and raise."""
+        """Run the deferred checks; on a failure, roll back and raise. Then recalculate the cells the changes
+        reached that had been calculated, each once (what they read first); the others wait to be read."""
         self._require_open()
         model, pending, self._pending = self._model, self._pending, []
         model._tx = None  # checks below run as they would outside a transaction
@@ -1972,6 +2150,9 @@ class Transaction:
             self._restore()
             raise
         self.open = False
+        dirty, self._dirty = list(self._dirty), {}
+        for key in dirty:
+            model._recalculate(key)
 
     def rollback(self) -> None:
         """Undo every change made since the transaction began."""

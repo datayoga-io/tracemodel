@@ -14,7 +14,7 @@ import inspect
 import itertools
 import linecache
 import types
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from . import dates
 from .errors import DefinitionError, UnknownItem
 from .expr import Cell
-from .formula import CellValue, Formula, allow_attrs
+from .formula import CellValue, Formula, allow_attrs, data_pass
 from .periods import Period
 
 if TYPE_CHECKING:
@@ -419,15 +419,16 @@ def point(model: Model, cell: Cell, key: Any) -> Cell | None:
     return Cell(model, cell.item, cell.coords | labels, cell.shifts)
 
 
-def rows(model: Model, cell: Cell) -> list[dict[str, str]]:
+def rows(model: Model, cell: Cell, entered: Iterable[tuple[str, tuple[str, ...]]] | None = None) -> list[dict[str, str]]:
     """The cells item.items() goes through, as labels of the dims the cell leaves free, in the dims' order: every
-    combination along closed dims, and along open ones only those entered (or every one, for a formula item)."""
+    combination along closed dims, and along open ones only those entered (or every one, for a formula item).
+    `entered` narrows the entered cells to look at (by default all of them)."""
     free = cell.free_dims()
     labels = [model.dimensions[d].coords for d in free]
     if not sparse(model, cell.item):
         return [dict(zip(free, combo)) for combo in itertools.product(*labels)]
     dims = cell.item.dims
-    entered = [k[1] for k in model._entered(cell.item.name)]
+    entered = [k[1] for k in (model._entered(cell.item.name) if entered is None else entered)]
     entered = [k for k in entered if all(k[dims.index(d)] == v for d, v in cell.coords.items())]
     opened = [d for d in free if model.dimensions[d].open]
     closed = [d for d in free if d not in opened]
@@ -444,10 +445,15 @@ class ItemArg(Bound):
     reader's labels (as x["item"] is), with the same helpers, and it reads other cells as a dict does:
     item[label, ...], item.get(key, default) and item.items(). Every cell whose value is used is traced."""
 
-    __slots__ = ()
+    __slots__ = ("_slices",)
+
+    def __init__(self, model: Model, cell: Cell | None, at: Mapping[str, str], reads: list, root: bool = True,
+                 slices: tuple | None = None):
+        super().__init__(model, cell, at, reads, root)
+        self._slices = slices  # the formula's slices of this item, when they say which rows it can use
 
     def _wrap(self, cell: Cell) -> ItemArg:
-        return ItemArg(self._model, cell, self._at, self._reads, False)
+        return ItemArg(self._model, cell, self._at, self._reads, False, self._slices)
 
     def _cell_at(self, key: Any) -> Cell | None:
         return point(self._model, self._own("[...]"), key)
@@ -481,10 +487,14 @@ class ItemArg(Bound):
         A label of a date dim is a datetime.date. A value is read (and traced) only when the formula uses it."""
         cell = self._own("items")
         model = self._model
+        found = None
+        if self._slices is not None and not cell.shifts and sparse(model, cell.item) and not _checked(model, cell):
+            found = model._rows_reached(cell, self._slices, self._at)
         out = []
-        for r in rows(model, cell):
+        for r in rows(model, cell) if found is None else found:
             key = tuple(label_value(model, d, label) for d, label in r.items())
             out.append((key, self._wrap(Cell(model, cell.item, cell.coords | r, cell.shifts))))
+        data_pass(cell.item.name, len(out), len(cell.free_dims()))
         return out
 
     def sel(self, **coords: Any) -> ItemArg:  # type: ignore[override]
@@ -499,6 +509,17 @@ class ItemArg(Bound):
         return [label_value(self._model, dim, label) for label in super().labels(dim, **attrs)]
 
 
+CHECKED_ROWS = 2_000  # with lineage.CHECK_SUBSET on, items() over this many entered cells or fewer goes through all
+
+
+def _checked(model: Model, cell: Cell) -> bool:
+    """The test-only subset check is on and the item is small: items() goes through every row rather than the rows
+    the formula's slices reach, so a slice too narrow shows as a read outside it rather than as a wrong value."""
+    from . import lineage
+
+    return lineage.CHECK_SUBSET and len(model._entered(cell.item.name)) <= CHECKED_ROWS
+
+
 def _fmt_labels(coords: Mapping[str, Any]) -> str:
     return "[" + ", ".join(f"{d}={v}" for d, v in coords.items()) + "]"
 
@@ -506,8 +527,22 @@ def _fmt_labels(coords: Mapping[str, Any]) -> str:
 allow_attrs(ItemArg, _BOUND_ATTRS | {"get", "items"})
 
 
-def _arguments(names: tuple[str, ...], model: Model, at: Mapping[str, str], reads: list) -> list[Any]:
-    return [coords_of(model, at) if n == COORDS else ItemArg(model, model[n], at, reads, False) for n in names]
+def _arguments(names: tuple[str, ...], model: Model, at: Mapping[str, str], reads: list, found: Any) -> list[Any]:
+    """The formula's arguments at `at`; `found` its lineage, whose slices say which rows of an item it can use."""
+    return [coords_of(model, at) if n == COORDS else ItemArg(model, model[n], at, reads, False, _slices(found, n))
+            for n in names]
+
+
+def _slices(found: Any, name: str) -> tuple | None:
+    """The slices of `name` a formula reads, when every use of it is a slice or a point read; else None."""
+    from .lineage import Opaque, Slice  # lineage reads cells through this module
+
+    if found is None:
+        return None
+    mine = [r for r in found.reads if r.item == name]
+    if any(isinstance(r, Opaque) for r in mine):
+        return None
+    return tuple(r for r in mine if isinstance(r, Slice)) or None
 
 
 def run(formula: Formula, model: Model, item: Item, full: Mapping[str, str], reads: list) -> Any:
@@ -516,7 +551,7 @@ def run(formula: Formula, model: Model, item: Item, full: Mapping[str, str], rea
     if names is None:
         result = formula.call(Bound(model, model[item.name], full, reads))
     else:
-        result = formula.call(*_arguments(names, model, full, reads))
+        result = formula.call(*_arguments(names, model, full, reads, model._patterns(formula, item, item.dims)))
     if isinstance(result, Bound):
         return result._get()
     if result is None or isinstance(result, (int, float, str, bool, date, timedelta)):
@@ -534,7 +569,7 @@ def run_check(formula: Formula, model: Model, at: Mapping[str, str], reads: list
     names = inputs(formula, model, None)
     if names is None:
         return formula.call(Bound(model, None, dict(at), reads))
-    return formula.call(*_arguments(names, model, dict(at), reads))
+    return formula.call(*_arguments(names, model, dict(at), reads, model._patterns(formula, None, tuple(at))))
 
 
 __all__ = ["COORDS", "Bound", "ItemArg", "Missing", "inputs", "run", "run_check"]
