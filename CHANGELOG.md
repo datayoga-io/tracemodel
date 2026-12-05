@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Formulas name their inputs:** a formula may list the items it reads as its parameters,
+  `lambda revenue, cost: revenue - cost`, instead of taking `x`. An input is the item at the cell
+  being calculated, with the helpers `x["item"]` has (`.shift()`, `.lag()`, `.sel()`, `.labels()`,
+  `.children()`, ...), and reads other cells as a `dict` does: `amount[d, s]`,
+  `amount.get((d, s), 0)` and `amount.items()`, which goes through the entered cells of an open
+  dimension. The reserved `coords` gives the cell's labels, with a date dimension's as
+  `datetime.date`: `lambda amount, coords: sum(v for (d, s), v in amount.items() if s == coords["supplier"])`.
+  `add_item(..., aliases={"sales": "net_sales"})` names an item differently in that item's
+  formulas, and is saved with it. A name that is not an item, an alias or `coords` is refused when
+  the formula is added. Items, checks and cell formulas all take the new form; `lambda x` works as
+  before.
+
 - **Open and date dimensions:** `add_dimension(name, open=True)` declares a dimension whose labels
   arrive with the data: it may start empty, and `set_value` at a label it doesn't have adds the
   label (recorded as `coords.add`, and not added if the value is refused). `dtype="date"` makes the

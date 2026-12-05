@@ -1,4 +1,5 @@
-"""Formulas and checks: a lambda of the cell, `lambda x: max(0, 25_000 - x["cash"])`.
+"""Formulas and checks: a lambda of the cell, `lambda x: max(0, 25_000 - x["cash"])`, or one that names its
+inputs, `lambda revenue, cost: revenue - cost` (the model resolves the names: items, aliases, `coords`).
 
 A formula is its source text. A function is turned into its lambda's source, so the code that
 runs in the session is the code that runs after `tm.load`; the function itself is never called.
@@ -6,7 +7,7 @@ The source is checked against an allow-list of Python expressions, then compiled
 RestrictedPython, which routes every attribute, `[]` and loop through the guards below:
 
 - attributes: only the names listed for an object's exact type (`_ATTRS`), never one with `_`;
-- names: the lambda's parameter, comprehension variables, the builtins in `BUILTINS`, and the
+- names: the lambda's parameters, comprehension variables, the builtins in `BUILTINS`, and the
   closure values the formula was written with, saved as data (numbers, strings, lists and
   dicts of them, dates);
 - size: `*`, `**`, `range` and loops are bounded as they run, so `9**9**9` or `"a" * 10**10`
@@ -259,6 +260,7 @@ _ATTRS: dict[type, frozenset[str]] = {
     list: frozenset({"count", "index"}),
     tuple: frozenset({"count", "index"}),
     dict: frozenset({"get", "items", "keys", "values"}),
+    types.MappingProxyType: frozenset({"get", "items", "keys", "values"}),  # coords, read-only
     date: frozenset({"day", "isoformat", "isoweekday", "month", "replace", "toordinal", "weekday", "year"}),
     datetime: frozenset({"date", "day", "hour", "isoformat", "isoweekday", "microsecond", "minute", "month",
                          "replace", "second", "toordinal", "weekday", "year"}),
@@ -295,7 +297,7 @@ def _what(obj: Any) -> str:
     return f"a {type(obj).__name__}" if not isinstance(obj, type) else obj.__name__
 
 
-_ITEM_TYPES = (dict, list, tuple, str)
+_ITEM_TYPES = (dict, list, tuple, str, types.MappingProxyType)
 
 
 def _getitem(obj: Any, key: Any) -> Any:
@@ -304,7 +306,7 @@ def _getitem(obj: Any, key: Any) -> Any:
     raise DefinitionError(f"a formula can't index {_what(obj)}")
 
 
-_ITER_TYPES = frozenset({list, tuple, dict, str, range, set, frozenset, types.GeneratorType, enumerate, zip,
+_ITER_TYPES = frozenset({list, tuple, dict, types.MappingProxyType, str, range, set, frozenset, types.GeneratorType, enumerate, zip,
                          reversed, type({}.keys()), type({}.values()), type({}.items()), type(reversed([])),
                          type(iter(range(0)))})
 
@@ -392,19 +394,29 @@ def _parse(source: str, what: str) -> ast.Lambda:
     return tree.body
 
 
-def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> str:
-    """Check the lambda against the allow-list; returns its parameter (the cell, usually x)."""
+def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> tuple[str, ...]:
+    """Check the lambda against the allow-list; returns its parameters without a default: the cell (x), or
+    the inputs it names (items, aliases, coords; the model resolves them)."""
 
     def fail(n: ast.AST, why: str) -> DefinitionError:
         return DefinitionError(f"{what} {text!r}: {why} ({ast.unparse(n)!r})")
 
     args = node.args
     if args.vararg or args.kwarg:
-        raise fail(node.args, "a formula takes one argument, the cell (x), not *args or **kwargs")
+        raise fail(node.args, "a formula names its inputs (lambda revenue, cost: ...) or takes the cell, x; "
+                              "not *args or **kwargs")
     positional = [*args.posonlyargs, *args.args]
     required = positional[:len(positional) - len(args.defaults)]
-    if len(required) != 1:
-        raise fail(node.args, "a formula takes exactly one argument without a default: the cell, e.g. lambda x: ...")
+    if not required:
+        raise fail(node.args, "a formula names the items it reads, e.g. lambda revenue, cost: revenue - cost "
+                              "(or takes exactly one argument, x, the cell)")
+    if any(d is None for d in args.kw_defaults):
+        raise fail(node.args, "an argument after * needs a default (k=k); name inputs before it")
+    if len(required) > 1 and "x" in {a.arg for a in required}:
+        raise fail(node.args, "x is the cell: a formula takes exactly one argument, x, or names the items it reads, "
+                              "e.g. lambda revenue, cost: revenue - cost (alias an item named x with aliases=)")
+    if len({a.arg for a in required}) != len(required):
+        raise fail(node.args, "an input is named twice")
     params = {a.arg for a in [*positional, *args.kwonlyargs]}
     bound = set(params)
     for n in ast.walk(node.body):
@@ -417,7 +429,7 @@ def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> st
         if not isinstance(n, _ALLOWED):
             raise fail(n, _WHY.get(type(n), f"{type(n).__name__} isn't allowed in a formula"))
         match n:
-            case ast.Name(id=name) if name.startswith("_"):
+            case ast.Name(id=name) if name.startswith("_") and name != "_":  # _ alone: a value not used
                 raise fail(n, f"names starting with _ aren't allowed ({name})")
             case ast.Name(id=name, ctx=ast.Load()) if name not in bound and name not in env and name not in BUILTINS:
                 raise fail(n, f"{name!r} isn't defined; a formula reads cells through x, e.g. x[{name!r}]")
@@ -441,7 +453,7 @@ def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> st
     for d in [*args.defaults, *(d for d in args.kw_defaults if d is not None)]:
         if not isinstance(d, (ast.Constant, ast.Name)):
             raise fail(d, "a default value must be a constant or a name (k=k)")
-    return required[0].arg
+    return tuple(a.arg for a in required)
 
 
 class _Policy(RestrictingNodeTransformer):
@@ -604,7 +616,8 @@ class Formula(FormulaBase):
         node = _parse(source, what)
         self.source = unparse(node)  # one line, as saved: lambda x: x['revenue'] * 0.6
         self.env = _check_env(dict(env or {}), what, self.source)
-        self.param = _check(node, self.source, self.env, what)
+        self.params = _check(node, self.source, self.env, what)  # ("x",), or the inputs it names: ("revenue", "coords")
+        self.param = self.params[0]
         self.node = node
         self.body = unparse(node.body)
         self._budget = _Budget()
@@ -643,13 +656,13 @@ class Formula(FormulaBase):
         lam = ast.Lambda(args=self.node.args, body=node)
         return Formula(unparse(lam), self.env, self._what)
 
-    def __call__(self, x: Any) -> Any:
+    def __call__(self, *args: Any) -> Any:
         # each call has a full budget; a cell it reads calculates with its own formula's
         budget = self._budget
         saved, budget.left = budget.left, MAX_STEPS
         _ACTIVE.append(budget)
         try:
-            return self._fn(x)
+            return self._fn(*args)
         finally:
             _ACTIVE.pop()
             budget.left = saved

@@ -98,7 +98,7 @@ def apply(model: Model, op: Op) -> None:
         model.remove_coords(key, [c for c in model.dimensions[key].coords if c not in keep])
     elif kind == "item.add":
         model.add_item(key, new["dims"], Ref(new["ref"]) if new.get("ref") else new["dtype"], new.get("attrs"),
-                       _item_formula(new), new.get("description"))
+                       _item_formula(new), new.get("description"), new.get("aliases"))
     elif kind == "item.update":
         if (old or {}).get("formula") != new.get("formula") or (old or {}).get("env") != new.get("env"):
             model.set_formula(key, _item_formula(new))
