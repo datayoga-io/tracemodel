@@ -65,7 +65,7 @@ def read_tools(session: StoreSession) -> list[Callable[..., Any]]:
         (every item that has those dims, e.g. {"use": "offices"}); sources=True adds each entered cell's source.
         what=cell: item and every dim in coords, give the value and its source; with some dims, the
         matching entries. table: item, as a grid. precedents or dependents: item and coords (deep=True follows them all
-        the way). evaluate: formula, a lambda of x such as 'lambda x: x["revenue"] - x["cost"]'."""
+        the way). evaluate: formula, a lambda naming the items it reads, such as 'lambda revenue, cost: revenue - cost'."""
         model = session.model()
         coords = coords or {}
         if what == "cell":

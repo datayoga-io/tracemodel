@@ -18,9 +18,9 @@ def small():
     m.add_dimension("period", ["FY1", "FY2", "FY3"], "Reporting period")
     m.add_dimension("segment", tm.Hierarchy([("/", "Total"), ("/a", "Segment A"), ("/b", "Segment B")]))
     m.add_item("revenue", ("segment", "period"), attrs={"units": "unit", "scale": "thousands"}, description="Net revenue")
-    m.add_item("cost", ("segment", "period"), formula=lambda x: x["revenue"] * 0.6, description="Cost of revenue")
+    m.add_item("cost", ("segment", "period"), formula=lambda revenue: revenue * 0.6, description="Cost of revenue")
     m.add_check("REV-TOTAL", coords={"period": tm.ANY},
-                expect=lambda x: x["revenue"]["/"] == x["revenue"]["/a"] + x["revenue"]["/b"],
+                expect=lambda revenue: revenue.sel(segment="/") == revenue.sel(segment="/a") + revenue.sel(segment="/b"),
                 description="Segments add up to the total")
     for p in ("FY1", "FY2", "FY3"):
         m.set_value("revenue", {"segment": "/a", "period": p}, 60.0, {"document": "Report"})
@@ -40,7 +40,7 @@ def test_the_outline_names_every_dimension_item_and_check_with_counts():
 def test_depth_zero_is_names_only_and_depth_two_shows_formulas():
     zero = d.describe(small(), depth=0)
     assert "Net revenue" not in zero and "revenue" in zero and len(zero) < len(d.describe(small()))
-    assert "x['revenue'] * 0.6" in d.describe(small(), depth=2)
+    assert "revenue * 0.6" in d.describe(small(), depth=2)
 
 
 def test_a_model_of_a_few_hundred_cells_has_a_small_outline():
@@ -50,7 +50,7 @@ def test_a_model_of_a_few_hundred_cells_has_a_small_outline():
     for n in range(12):
         m.add_item(f"item{n}", ("unit", "period"), description=f"Item number {n}", attrs={"units": "unit"})
     for n in range(6):
-        m.add_check(f"CHK-{n}", coords={"period": tm.ANY}, expect=lambda x: x["item0"]["U1"] >= 0, description="A check")
+        m.add_check(f"CHK-{n}", coords={"period": tm.ANY}, expect=lambda item0: item0.sel(unit="U1") >= 0, description="A check")
     out = d.describe(m)
     assert len(out) < 1500, len(out)  # measured 1030, about 300 tokens
     assert "… +" in out  # long coord lists are cut

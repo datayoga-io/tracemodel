@@ -18,10 +18,10 @@ def repo():
         m.add_dimension("period", ["P1", "P2"])
         m.add_dimension("segment", ["A", "B"])
         m.add_item("revenue", ("segment", "period"))
-        m.add_item("cost", ("segment", "period"), formula=lambda x: x["revenue"] * 0.5)
-        m.add_item("total", ("period",), formula=lambda x: x["revenue"]["A"] + x["revenue"]["B"])
+        m.add_item("cost", ("segment", "period"), formula=lambda revenue: revenue * 0.5)
+        m.add_item("total", ("period",), formula=lambda revenue: revenue.sel(segment="A") + revenue.sel(segment="B"))
         m.add_check("COST-LT-REV", coords={"period": tm.ANY, "segment": tm.ANY},
-                    expect=lambda x: x["cost"] < x["revenue"])
+                    expect=lambda cost, revenue: cost < revenue)
         for p in ("P1", "P2"):
             m.set_value("revenue", {"segment": "A", "period": p}, 10.0, SRC)
             m.set_value("revenue", {"segment": "B", "period": p}, 30.0, SRC)
@@ -71,7 +71,7 @@ def test_query_precedents_and_dependents(conn):
 
 
 def test_query_evaluate(conn):
-    out = text(conn.call("query", what="evaluate", formula='lambda x: x["revenue"] - x["cost"]'))
+    out = text(conn.call("query", what="evaluate", formula='lambda revenue, cost: revenue - cost'))
     assert "5" in out
 
 
@@ -121,9 +121,9 @@ def test_a_long_result_is_cut_and_says_so(connect):
     with r.model.transaction():
         r.model.add_dimension("period", ["P1", "P2"])
         r.model.add_dimension("unit", [f"U{n}" for n in range(200)])
-        r.model.add_item("x", ("unit", "period"))
+        r.model.add_item("level", ("unit", "period"))
     r.commit("many")
-    out = text(connect(build_server(r)).call("query", what="table", item="x"))
+    out = text(connect(build_server(r)).call("query", what="table", item="level"))
     assert "more lines" in out and len(out.splitlines()) < 150
 
 
@@ -136,7 +136,7 @@ def test_a_wide_result_on_few_lines_is_cut_by_characters():
 
 def test_no_read_tool_changes_the_repo(conn):
     before = (conn.repo.head, conn.repo.status())
-    for args in ({"what": "table", "item": "total"}, {"what": "evaluate", "formula": 'lambda x: x["revenue"]'}):
+    for args in ({"what": "table", "item": "total"}, {"what": "evaluate", "formula": 'lambda revenue: revenue'}):
         conn.call("query", **args)
     conn.call("check")
     conn.call("log")
@@ -150,13 +150,13 @@ def test_many_failures_and_many_commits_are_cut_with_a_note(connect):
     r = tm.Repo.memory("agent")
     with r.model.transaction():
         r.model.add_dimension("period", [f"P{n}" for n in range(CAP + 5)])
-        r.model.add_item("x", ("period",))
-        r.model.add_check("NEG", coords={"period": tm.ANY}, expect=lambda x: x["x"] < 0)
+        r.model.add_item("level", ("period",))
+        r.model.add_check("NEG", coords={"period": tm.ANY}, expect=lambda level: level < 0)
         for n in range(CAP + 5):
-            r.model.set_value("x", {"period": f"P{n}"}, 1.0, SRC)
+            r.model.set_value("level", {"period": f"P{n}"}, 1.0, SRC)
     r.commit("many failing")
     for n in range(CAP + 1):
-        r.model.set_value("x", {"period": "P0"}, float(n), SRC)
+        r.model.set_value("level", {"period": "P0"}, float(n), SRC)
         r.commit(f"revise {n}")
     c = connect(build_server(r))
     failures = text(c.call("check")).splitlines()
@@ -198,7 +198,7 @@ def test_slice_says_which_cell_is_missing_and_still_reads_the_rest(connect):
     with m.transaction():
         m.add_dimension("period", ["P1", "P2"])
         m.add_item("revenue", ("period",))
-        m.add_item("cost", ("period",), formula=lambda x: x["revenue"] * 0.5)
+        m.add_item("cost", ("period",), formula=lambda revenue: revenue * 0.5)
         m.set_value("revenue", {"period": "P1"}, 8.0, SRC)
     r.commit("one value")
     got = lines(text(connect(build_server(r)).call("query", what="slice", items=["cost"], coords={"period": "P1"})))

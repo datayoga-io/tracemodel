@@ -24,9 +24,9 @@ def memory_repo():
         m.add_dimension("period", ["P1", "P2"])
         m.add_dimension("segment", ["A", "B"])
         m.add_item("revenue", ("segment", "period"))
-        m.add_item("cost", ("segment", "period"), formula=lambda x: x["revenue"] * 0.5)
-        m.add_item("total", ("period",), formula=lambda x: x["revenue"]["A"] + x["revenue"]["B"])
-        m.add_check("COST-LT-REV", coords={"period": tm.ANY, "segment": tm.ANY}, expect=lambda x: x["cost"] < x["revenue"])
+        m.add_item("cost", ("segment", "period"), formula=lambda revenue: revenue * 0.5)
+        m.add_item("total", ("period",), formula=lambda revenue: revenue.sel(segment="A") + revenue.sel(segment="B"))
+        m.add_check("COST-LT-REV", coords={"period": tm.ANY, "segment": tm.ANY}, expect=lambda cost, revenue: cost < revenue)
         for p in ("P1", "P2"):
             m.set_value("revenue", {"segment": "A", "period": p}, 10.0, SRC)
             m.set_value("revenue", {"segment": "B", "period": p}, 30.0, SRC)
@@ -92,7 +92,7 @@ def test_describe_a_value_names_its_source_and_a_missing_one_is_refused(pair):
     {"what": "precedents", "item": "total", "coords": {"period": "P1"}},
     {"what": "dependents", "item": "revenue", "coords": {"segment": "A", "period": "P1"}},
     {"what": "precedents", "item": "total", "coords": {"period": "P1"}, "deep": True},
-    {"what": "evaluate", "formula": 'lambda x: x["revenue"] - x["cost"]'},
+    {"what": "evaluate", "formula": 'lambda revenue, cost: revenue - cost'},
 ])
 def test_query_says_what_the_repo_server_says(pair, args):
     repo, st, _ = pair
@@ -153,7 +153,7 @@ def test_status_names_the_store_the_model_and_the_head(pair):
 # == writing ==================================================================================================
 VALUE = {"kind": "value.set", "key": {"item": "revenue", "coords": {"segment": "A", "period": "P1"}}, "new": {"value": 11.0, "source": SRC}}
 ITEM = {"kind": "item.add", "key": "margin", "new": {"name": "margin", "dims": ["period"], "dtype": "float",
-                                                      "formula": "lambda x: x['total'] - x['cost']['A'] - x['cost']['B']"}}
+                                                      "formula": 'lambda total, cost: total - cost.sel(segment="A") - cost.sel(segment="B")'}}
 
 
 def test_a_batch_is_one_commit_and_the_reads_see_it(pair):
@@ -274,7 +274,7 @@ def test_a_grid_or_a_formula_over_a_model_too_big_to_load_is_refused_with_the_wa
     monkeypatch.setattr(store_tools, "WHOLE_LIMIT", 3)
     store = open_store(stored, write=True)
     conn = connect(build_store_server(store, "m", "agent"))
-    for args in ({"what": "table", "item": "total"}, {"what": "evaluate", "formula": 'lambda x: x["revenue"]'}):
+    for args in ({"what": "table", "item": "total"}, {"what": "evaluate", "formula": 'lambda revenue: revenue'}):
         out = error(conn.call("query", **args))
         assert "whole model in memory" in out and "what='slice'" in out
     store.close()

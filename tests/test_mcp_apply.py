@@ -18,7 +18,7 @@ ITEM = {"kind": "item.add", "key": "revenue", "new": {"name": "revenue", "dims":
 VALUE = {"kind": "value.set", "key": {"item": "revenue", "coords": {"period": "P1"}},
          "new": {"value": 100.0, "source": SRC}}
 CHECK = {"kind": "check.set", "key": "POSITIVE",
-         "new": {"id": "POSITIVE", "coords": {"period": ["P1"]}, "expect": "lambda x: x['revenue'] > 0"}}
+         "new": {"id": "POSITIVE", "coords": {"period": ["P1"]}, "expect": "lambda revenue: revenue > 0"}}
 
 
 def text(result):
@@ -209,7 +209,7 @@ def test_a_refused_batch_leaves_the_model_as_the_head(conn):
 def test_a_new_failing_warning_does_not_block_a_batch(conn):
     text(conn.call("apply", ops=[DIM, ITEM, VALUE], message="start"))
     warn = CHECK | {"key": "SMALL", "new": {"id": "SMALL", "severity": "warning", "coords": {"period": ["P1"]},
-                                            "expect": "lambda x: x['revenue'] < 50"}}
+                                            "expect": "lambda revenue: revenue < 50"}}
     assert text(conn.call("apply", ops=[warn], message="a warning check")).startswith("committed")  # fails, but only warns
 
 
