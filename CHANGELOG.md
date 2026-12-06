@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 — 2026-12-06
+
 - **Breaking: `lambda x` is gone; formulas name their inputs.** A formula, check or cell formula
   lists the items it reads as its parameters, and `coords` for the cell's labels:
 
