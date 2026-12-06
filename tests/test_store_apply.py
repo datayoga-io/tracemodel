@@ -23,12 +23,12 @@ def model():
     m.add_dimension("t", T)
     m.add_dimension("s", S)
     m.add_item("a", ("t", "s"))
-    m.add_item("b", ("t", "s"), formula='lambda x: x["a"] * 2')
-    m.add_item("c", ("t", "s"), formula='lambda x: x["b"].lag("t") + 1')
+    m.add_item("b", ("t", "s"), formula='lambda a: a * 2')
+    m.add_item("c", ("t", "s"), formula='lambda b: b.lag("t") + 1')
     m.add_item("d", ("t",))
-    m.add_item("e", ("t",), formula='lambda x: x["d"] + 1')
+    m.add_item("e", ("t",), formula='lambda d: d + 1')
     m.add_item("fee", ())
-    m.add_check("b_small", lambda x: x["b"] < 150, coords={"t": "Q2", "s": tm.ANY}, description="b stays small")
+    m.add_check("b_small", lambda b: b < 150, coords={"t": "Q2", "s": tm.ANY}, description="b stays small")
     for t in T:
         for s in S:
             m.set_value("a", {"t": t, "s": s}, 10 + len(t) + len(s), {"doc": "seed"})
@@ -140,7 +140,7 @@ def test_keep_passing_refuses_a_call_that_breaks_a_passing_check_and_changes_not
     st.apply("m", again, keep_passing=True)    # already failing is not newly failing
     # a structural call is held to it too
     st.apply("m", made(m, lambda m: m.set_value("a", {"t": "Q2", "s": "c0"}, 1)))
-    worse = made(m, lambda m: m.set_formula("b", 'lambda x: x["a"] * 100'))
+    worse = made(m, lambda m: m.set_formula("b", 'lambda a: a * 100'))
     with pytest.raises(DefinitionError, match="b_small"):
         st.apply("m", worse, keep_passing=True)
     assert not st.check_failures("m")
@@ -192,9 +192,9 @@ def test_ops_can_arrive_as_data(make, tmp_path):
 # == the definition ===========================================================================================
 def test_adding_and_changing_a_formula_item(make, tmp_path):
     st, fresh, m = make()
-    st.apply("m", made(m, lambda m: (m.add_item("tot", ("t",), formula='lambda x: x["d"] * 2'), m.set_value("fee", {}, 4))))
+    st.apply("m", made(m, lambda m: (m.add_item("tot", ("t",), formula='lambda d: d * 2'), m.set_value("fee", {}, 4))))
     same_as_oracle(st, fresh, m, tmp_path)
-    st.apply("m", made(m, lambda m: m.set_formula("b", 'lambda x: x["a"] * 3')))
+    st.apply("m", made(m, lambda m: m.set_formula("b", 'lambda a: a * 3')))
     same_as_oracle(st, fresh, m, tmp_path)
     assert st.read_cell("m", "b", {"t": "Q1", "s": "c0"})["v"] == m.get("b", t="Q1", s="c0")
 
@@ -211,7 +211,7 @@ def test_removing_an_item_and_what_reads_it_is_refused(make, tmp_path):
 
 def test_adding_replacing_and_removing_a_check(make, tmp_path):
     st, fresh, m = make()
-    st.apply("m", made(m, lambda m: m.add_check("d_big", lambda x: x["d"] > 100, coords={"t": tm.ANY}, description="d is big")))
+    st.apply("m", made(m, lambda m: m.add_check("d_big", lambda d: d > 100, coords={"t": tm.ANY}, description="d is big")))
     assert any("d_big" in r for r in map(repr, st.check_failures("m")))
     same_as_oracle(st, fresh, m, tmp_path)
     st.apply("m", made(m, lambda m: m.remove_check("d_big")))
@@ -222,9 +222,9 @@ def test_a_formula_that_loops_or_reads_nothing_is_refused_and_changes_nothing(ma
     st, _, _ = make()
     before = (snapshot(st), st.commits("m"))
     with pytest.raises(tm.TraceModelError):
-        st.apply("m", [Op("item.add", "z", None, {"name": "z", "dims": ["t"], "dtype": "float", "formula": "lambda x: x['nope'] + 1"})])
+        st.apply("m", [Op("item.add", "z", None, {"name": "z", "dims": ["t"], "dtype": "float", "formula": "lambda nope: nope + 1"})])
     with pytest.raises(tm.TraceModelError):
-        st.apply("m", [Op("item.update", "b", None, {"name": "b", "dims": ["t", "s"], "dtype": "float", "formula": "lambda x: x['b'] + 1"})])   # b reads itself
+        st.apply("m", [Op("item.update", "b", None, {"name": "b", "dims": ["t", "s"], "dtype": "float", "formula": "lambda b: b + 1"})])   # b reads itself
     assert (snapshot(st), st.commits("m")) == before
 
 
@@ -290,7 +290,7 @@ def test_an_interrupted_apply_changes_neither_the_file_nor_the_log(tmp_path, mon
         m = model()
         st.import_model("m", m.to_dict(), rows_of(m, tmp_path))
         before, size = snapshot(st), (tmp_path / "s.store.log").stat().st_size
-        ops = made(m, (lambda m: m.add_item("x", ("t",), formula='lambda x: x["d"] + 1')) if structural else (lambda m: m.set_value("fee", {}, 99)))
+        ops = made(m, (lambda m: m.add_item("x", ("t",), formula='lambda d: d + 1')) if structural else (lambda m: m.set_value("fee", {}, 99)))
 
         def boom(*a, **k):
             raise KeyboardInterrupt
@@ -310,7 +310,7 @@ def test_a_rebuild_from_the_log_repeats_every_kind_of_apply(tmp_path):
         m = model()
         st.import_model("m", m.to_dict(), rows_of(m, tmp_path))
         st.apply("m", made(m, lambda m: m.set_value("a", {"t": "Q1", "s": "c0"}, 9)))
-        st.apply("m", made(m, lambda m: (m.add_item("tot", ("t",), formula='lambda x: x["d"] * 2'), m.add_coords("t", ["Q5"]))), "structure")
+        st.apply("m", made(m, lambda m: (m.add_item("tot", ("t",), formula='lambda d: d * 2'), m.add_coords("t", ["Q5"]))), "structure")
         st.apply("m", made(m, lambda m: m.clear_value("d", {"t": "Q1"})))
         want = snapshot(st)
     with PersistentStore.rebuild(tmp_path / "s.store") as rebuilt:
@@ -324,7 +324,7 @@ def test_the_log_holds_the_ops_not_the_rows(tmp_path):
         m = model()
         st.import_model("m", m.to_dict(), rows_of(m, tmp_path))
         size = (tmp_path / "s.store.log").stat().st_size
-        st.apply("m", made(m, lambda m: m.add_item("x", ("t",), formula='lambda x: x["d"] + 1')))
+        st.apply("m", made(m, lambda m: m.add_item("x", ("t",), formula='lambda d: d + 1')))
         assert (tmp_path / "s.store.log").stat().st_size - size < 1500
 
 
@@ -366,13 +366,13 @@ def a_change(rng, m, k):
     if pick < 0.46:
         return lambda m: m.set_value("b", {"t": t, "s": s}, rng.randint(0, 300))
     if pick < 0.52:
-        return lambda m: m.add_item(f"n{k}", ("t",), formula=f'lambda x: x["d"] + {k}')
+        return lambda m: m.add_item(f"n{k}", ("t",), formula=f'lambda d: d + {k}')
     if pick < 0.58:
-        return lambda m: m.set_formula("e", f'lambda x: x["d"] * {rng.randint(1, 4)}')
+        return lambda m: m.set_formula("e", f'lambda d: d * {rng.randint(1, 4)}')
     if pick < 0.64:
         return lambda m: m.remove_item(rng.choice(["c", "e", "fee", f"n{k - 1}", "a"]))
     if pick < 0.70:
-        return lambda m: m.add_check(f"k{k}", lambda x: x["d"] < rng.randint(20, 90), coords={"t": tm.ANY}, description="d small")
+        return lambda m: m.add_check(f"k{k}", lambda d: d < rng.randint(20, 90), coords={"t": tm.ANY}, description="d small")
     if pick < 0.74:
         return lambda m: m.remove_check(rng.choice(["b_small", f"k{k - 1}", f"k{k - 2}"]))
     if pick < 0.82:
@@ -407,3 +407,25 @@ def test_random_changes_equal_the_model_and_refusals_change_nothing(make, tmp_pa
             st.apply("m", call, f"step {k}")
         same_as_oracle(st, fresh, m, tmp_path)
         assert st.definition("m") == m.to_dict()
+
+
+# == 0.6 concepts =============================================================================================
+@pytest.mark.xfail(strict=True, reason="a store calculates .items() over an open dimension from no cells: it reads the model's "
+                   "entered keys, which a store does not load (the same on a fresh import_model)")
+def test_open_and_date_dimensions_and_coords_formulas_apply_like_the_model(make, tmp_path):
+    st, fresh, m = make()
+
+    def change(m):
+        m.add_dimension("supplier", open=True)
+        m.add_dimension("paid_on", open=True, dtype="date")
+        m.add_item("amount", dims=("paid_on", "supplier"))
+        m.add_item("total_paid", dims=("supplier",),
+                   formula=lambda amount, coords: sum(v for (_, s), v in amount.items() if s == coords["supplier"]))
+        m.add_check("NO_NEGATIVE", lambda amount: all(v >= 0 for _, v in amount.items()))
+        m.set_value("amount", {"paid_on": "2026-01-15", "supplier": "acme"}, 10)
+        m.set_value("amount", {"paid_on": "2026-02-03", "supplier": "acme"}, 5)
+
+    ops = made(m, change)
+    st.apply("m", ops, "open and date dimensions")
+    same_as_oracle(st, fresh, m, tmp_path)
+    assert st.read_cells("m", ["total_paid"])[0]["v"] == 15
