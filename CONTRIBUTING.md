@@ -79,6 +79,12 @@ You do not need to add a copyright header to files. The project's git history re
 
 ## Releases
 
-A maintainer publishes a release. Pushing a tag that starts with `v` (for example `v0.3.0`) runs
-`.github/workflows/release.yml`: it runs the tests, checks that the tag matches the `version` in `pyproject.toml`,
-builds the package and publishes it to PyPI.
+Merging a change that raises `version` in `pyproject.toml` releases it. To release, open a pull request that:
+
+1. moves the "Unreleased" CHANGELOG entries under a new `## <version> — <date>` heading, and
+2. sets that `version` in `pyproject.toml` and `uv.lock`.
+
+When it merges, `.github/workflows/release.yml` runs the tests, publishes the package to PyPI, then creates the `v<version>`
+tag and a GitHub release whose notes are that CHANGELOG section. It refuses, before publishing, when the CHANGELOG has no
+section for the version. A push that leaves the version alone does nothing. If a release fails after the bump merged,
+run the Release workflow by hand on `main`.

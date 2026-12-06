@@ -1,11 +1,43 @@
 name: Release
 
+# Merging a change that raises `version` in pyproject.toml releases it: the tests run, the package is
+# published to PyPI (trusted publishing), then the tag and the GitHub release are created from the
+# CHANGELOG section for that version. A push that leaves the version alone does nothing.
+# To retry a release that failed after the bump merged, run this workflow by hand on main.
+
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths: [pyproject.toml]
+  workflow_dispatch:
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: Is this version already tagged?
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+            echo "new=false" >> "$GITHUB_OUTPUT"; echo "v$version is already tagged; nothing to release"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: The CHANGELOG has a section for this version (checked before anything is published)
+        if: steps.v.outputs.new == 'true'
+        run: |
+          awk -v v="${{ steps.v.outputs.version }}" '$1 == "##" && $2 == v {p=1; next} /^## /{p=0} p' CHANGELOG.md | grep -q . \
+            || { echo "CHANGELOG.md has no '## ${{ steps.v.outputs.version }} — date' section with entries"; exit 1; }
+
   pypi:
+    needs: plan
+    if: needs.plan.outputs.new == 'true'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -14,9 +46,20 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv run pytest -q
-      - name: Tag matches the version in pyproject.toml
-        run: |
-          version=$(python3 -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])")
-          test "${GITHUB_REF_NAME#v}" = "$version" || { echo "tag $GITHUB_REF_NAME != version $version"; exit 1; }
       - run: uv build
       - run: uv publish
+
+  github:
+    needs: [plan, pypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # creates the tag and the release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag and release, with the CHANGELOG section as the notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          awk -v v="$VERSION" '$1 == "##" && $2 == v {p=1; next} /^## /{p=0} p' CHANGELOG.md > notes.md
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
