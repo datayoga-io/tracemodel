@@ -116,14 +116,11 @@ def test_escape_is_refused_in_a_values_file(source, tmp_path):
     path.write_text(json.dumps({"line_item": "t", "coords": {"period": "2025"}, "formula": source,
                                 "source": SRC}) + "\n")
 
-    loaded = []
-
     def attempt():
         m.load_jsonl(path)
-        loaded.append(True)                                     # a loop too long to run loads, and fails when run
         m.get("t", period="2025")
     _raises_safely(attempt)
-    assert loaded or not any(e.item == "t" for e in m)          # a refused file leaves nothing half-loaded
+    assert not any(e.item == "t" for e in m)                    # nothing half-loaded
 
 
 @pytest.mark.parametrize("old", [

@@ -1,5 +1,6 @@
 """Static lineage: what a formula that names its inputs reads, from its source, before any cell exists."""
 
+import re
 import time
 import warnings
 from datetime import date, timedelta
@@ -268,6 +269,34 @@ def test_an_unfixed_dim_is_refused_at_definition(sales):
         sales.add_item("bad", ("month",), formula=lambda sales: sales * 2)
     with pytest.raises(tm.DefinitionError, match="leaves region unresolved"):
         sales.add_check("BAD", lambda sales: sales >= 0, coords={"month": tm.ANY})
+
+
+@pytest.mark.parametrize("source, match", [
+    ("lambda revenue: revenue.periods['quarter'].days", r"no 'quarter': this cell's time dims are month"),
+    ("lambda revenue: revenue.period.frobnicate", "can't use .frobnicate on a Period"),
+    ("lambda revenue: revenue.attrs('month').frobnicate()", "can't use .frobnicate on a dict"),
+    ("lambda revenue: revenue.labels('region').sum()", "can't use .sum on a list"),
+    ("lambda revenue: revenue.period.label % 1", "% formatting of text isn't allowed"),
+    ("lambda coords: sum(1 for a in range(1_000) for b in range(1_000))", "at most 1,000,000 steps"),
+    ("lambda coords: len([[b for b in range(10_000)] for a in range(1_000)])", "at most 1,000,000 steps"),
+])
+def test_what_no_value_can_make_work_is_refused_at_definition(source, match):
+    m = tm.Model()
+    m.add_dimension("month", tm.period_range("2026-01", periods=2))
+    m.add_dimension("region", ["north", "south"])
+    m.add_item("revenue", ("month",))
+    with pytest.raises(tm.DefinitionError, match=re.escape(match)):
+        m.add_item("bad", ("month",), formula=source)
+
+
+@pytest.mark.parametrize("source", [
+    "lambda coords: any(True for a in range(100_000) for b in range(100_000))",   # stops at the first
+    "lambda coords: sum(1 for a in range(100_000) for b in range(100_000)) if coords['month'] == '2099-01' else 0",
+    "lambda amount: sum(1 for a in range(1_000) for b in range(1_000)) + len(amount.items())",   # data adds steps
+])
+def test_a_long_loop_that_may_not_run_in_full_is_left_to_the_run(payments, source):
+    payments.add_item("fine", ("month",), formula=source)
+    assert "fine" in payments.items
 
 
 # == branches on the cell's labels: guards ===================================

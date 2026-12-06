@@ -53,11 +53,8 @@ def test_an_attribute_that_is_not_a_totalling_one_keeps_the_plain_message(m):
 
 
 def test_the_hint_does_not_appear_on_other_objects(m):
-    # .sum on a list is not a cell: it is refused when the cell runs, with no advice about dimensions
-    m.add_item("total", dims=("month",), dtype=float, formula="lambda spend: spend.labels('line').sum()")
-    with pytest.raises(DefinitionError) as e:
-        m.get("total", month="Jan")
-    message = str(e.value)
+    # .sum on a list is not a cell: it is refused as before, with no advice about dimensions
+    message = refused(m, "lambda spend: spend.labels('line').sum()")
     assert "a formula can't use .sum" in message
     assert "sum over its labels" not in message
 
