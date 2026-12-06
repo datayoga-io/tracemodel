@@ -10,6 +10,10 @@ Most formulas read the same cells relative to any cell (x["revenue"], x.lag("per
 walk with no labels gives a template of cells, resolved per cell as an expression's are. A
 formula that uses the labels is walked per cell.
 
+A formula that names its inputs (lambda amount, coords: ...) is walked the same way: an input is its item at the
+cell's labels, amount[d, s] and amount.get(...) one cell, and amount.items() every cell it may go through, each
+counted as read only where its value is used; `coords` needs the cell's labels.
+
 The walk uses the formula's own guards, size bounds and a step budget, so a hostile formula
 can't escape or hang through it.
 """
@@ -22,7 +26,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from .cellfn import Bound, _item_or_label
+from .cellfn import COORDS, Bound, ItemArg, _item_or_label, coords_of, inputs, label_value, point, rows
 from .errors import DefinitionError
 from .expr import Cell
 from .formula import _ACTIVE, BINARY, BUILTINS, OP_TEXT, WALK_STEPS, Formula, _Budget, _getattr, _getitem, compare
@@ -49,6 +53,17 @@ class _Ref:
 
     cell: Cell | None
     root: bool = True  # x itself, which takes item names; a cell reached from it takes labels
+    named: bool = False  # an input named in the signature (lambda revenue: ...): [...] takes one label per dim
+
+
+class _Coords:
+    """`coords` in a formula that names its inputs: the cell's labels, known only per cell."""
+
+    def __repr__(self) -> str:
+        return "coords"
+
+
+_COORDS = _Coords()
 
 
 @dataclass(frozen=True)
@@ -69,6 +84,7 @@ _TOTALLING = frozenset({"sum", "values", "mean", "total", "items"})
 _TOTAL_HINT = 'to total across a dimension, sum over its labels: sum(x["item"].sel(dim=c) for c in x.labels("dim"))'
 
 _REF_METHODS = {"sel", "lag", "lead", "shift", "is_nil", "children", "parent", "labels", "attrs"}
+_NAMED_METHODS = _REF_METHODS | {"get", "items"}  # an input named in the signature reads cells as a dict does
 _LABEL_ATTRS = {"coords", "period", "periods"}
 _MOVES = {"sel", "lag", "lead", "shift"}  # change which cell is read
 # builtins that only arrange their arguments, so a list of cells passes through them unread
@@ -91,6 +107,8 @@ class _Walk:
     def __init__(self, formula: Formula, model: Model, item: Item | None, at: Mapping[str, str] | None):
         self.formula, self.model, self.at = formula, model, at
         self.own = _Ref(Cell(model, item) if item is not None else None)
+        self.item = item
+        self.hint = ""  # for a lambda of one name that is neither x nor an item: which it was taken as
         self.reads: list[Cell] = []
         self.branched = False
         self.labels: set[str] = set()
@@ -100,7 +118,15 @@ class _Walk:
     def run(self) -> Precedents:
         _ACTIVE.append(self.budget)
         try:
-            scope = {self.formula.param: self.own}
+            names = inputs(self.formula, self.model, self.item)
+            if names is None:
+                scope = {self.formula.param: self.own}
+                if self.formula.param != "x" and (self.item is None or self.formula.param != self.item.name):
+                    self.hint = (f" ({self.formula.param!r} is not an item, so it is the cell, as x is; "
+                                 f"items: {', '.join(self.model.items) or 'none'})")
+            else:
+                scope = {p: _COORDS if n == COORDS else _Ref(self.model[n], root=False, named=True)
+                         for p, n in zip(self.formula.params, names)}
             args = self.formula.node.args
             for a, d in zip(reversed([*args.posonlyargs, *args.args]), reversed(args.defaults)):
                 scope[a.arg] = self.walk(d, {})
@@ -117,7 +143,7 @@ class _Walk:
         return Precedents(self.reads, self.branched, frozenset(self.labels))
 
     def fail(self, node: ast.AST, why: str) -> DefinitionError:
-        return DefinitionError(f"formula {self.formula.body!r}: {ast.unparse(node)}: {why}")
+        return DefinitionError(f"formula {self.formula.body!r}: {ast.unparse(node)}: {why}{self.hint}")
 
     def step(self) -> None:
         self.budget.charge(1)
@@ -125,6 +151,8 @@ class _Walk:
     # == values ==
     def use(self, v: Any) -> Any:
         """`v`'s value is used: a cell is read; the value is unknown."""
+        if v is _COORDS:
+            return self.coords(None)
         if isinstance(v, _Ref):
             if v.cell is None:
                 raise DefinitionError(f"check {self.formula.body!r}: in a check, x is the run, not a cell; "
@@ -148,7 +176,14 @@ class _Walk:
         if self.at is None:
             raise NeedsLabels
         self.labels |= set(self.at) if dims is None else set(dims) & set(self.at)
-        return Bound(self.model, ref.cell, self.at, [])
+        return (ItemArg if ref.named else Bound)(self.model, ref.cell, self.at, [])
+
+    def coords(self, dims: Any) -> Any:
+        """`coords`, the cell's labels; `dims` the labels it reads (None: all)."""
+        if self.at is None:
+            raise NeedsLabels
+        self.labels |= set(self.at) if dims is None else set(dims) & set(self.at)
+        return coords_of(self.model, self.at)
 
     def known(self, v: Any, node: ast.AST, what: str) -> Any:
         if isinstance(v, (_Ref, _Method)) or v is UNKNOWN or (isinstance(v, (list, tuple))
@@ -175,6 +210,12 @@ class _Walk:
                 return self.bound(self.walk(inner, scope), [dim]).coords[dim]
             case ast.Subscript(value=value, slice=key):
                 target, k = self.walk(value, scope), self.walk(key, scope)
+                if target is _COORDS:  # coords["month"]: only that label
+                    dim = self.known(self.use(k), key, "the dim")
+                    return _getitem(self.coords([dim]), dim)
+                if isinstance(target, _Ref) and target.named:  # amount[d, s]: that cell
+                    cell = point(self.model, target.cell, self.known(self.use_labels(k), key, "the cell read"))
+                    return UNKNOWN if cell is None else _Ref(cell, root=False, named=True)
                 if isinstance(target, _Ref):
                     k = self.known(k, key, "the item or label read")
                     return _Ref(_item_or_label(self.model, target.cell, k, target.root), root=False)
@@ -190,8 +231,10 @@ class _Walk:
                 return UNKNOWN if UNKNOWN in parts else slice(*parts)
             case ast.Attribute(value=value, attr=attr):
                 target = self.walk(value, scope)
+                if target is _COORDS:
+                    return _getattr(self.coords(None), attr)
                 if isinstance(target, _Ref):
-                    if attr in _REF_METHODS:
+                    if attr in (_NAMED_METHODS if target.named else _REF_METHODS):
                         return _Method(target, attr)
                     if attr in _LABEL_ATTRS:
                         time_dims = [d for d in self.at or () if self.model.dimensions[d].time is not None]
@@ -250,12 +293,18 @@ class _Walk:
                 return {self.use(self.walk(key, s)): self.walk(value, s) for s in self.comprehend(gens, scope)}
         raise self.fail(node, f"{type(node).__name__} isn't allowed in a formula")
 
+    def use_labels(self, k: Any) -> Any:
+        """A key of labels, item[d, s]: each label used (a label read from a cell is a value: refused later)."""
+        return tuple(self.use(e) for e in k) if isinstance(k, list) else self.use(k)
+
     def comprehend(self, gens: list[ast.comprehension], scope: dict[str, Any]):
         if not gens:
             yield scope
             return
         gen, rest = gens[0], gens[1:]
         items = self.walk(gen.iter, scope)
+        if items is _COORDS:
+            items = self.use(items)
         if isinstance(items, _Ref):
             raise self.fail(gen.iter, "a formula can't loop over a cell")
         items = self.known(items, gen.iter, "the loop") if not isinstance(items, list) else items
@@ -284,13 +333,34 @@ class _Walk:
         for t, p in zip(target.elts, parts):
             self.bind(t, p, scope)
 
+    def charged(self, found: list) -> list:
+        self.budget.charge(len(found))
+        return found
+
     def call(self, node: ast.Call, fn: Any, args: list[Any], kwargs: dict[str, Any]) -> Any:
         if isinstance(fn, _Method):
             name, ref = fn.name, fn.ref
             if name == "is_nil":
                 return self.use(ref)
+            if name == "items":  # every cell it may go through, each read only if its value is used
+                if args or kwargs:
+                    raise self.fail(node, ".items() takes no arguments")
+                return [[tuple(label_value(self.model, d, v) for d, v in r.items()),
+                         _Ref(Cell(self.model, ref.cell.item, ref.cell.coords | r, ref.cell.shifts), root=False, named=True)]
+                        for r in self.charged(rows(self.model, ref.cell))]
+            if name == "get":
+                if not args or len(args) > 2 or kwargs:
+                    raise self.fail(node, ".get() takes a key and a default, e.g. amount.get((d, s), 0)")
+                cell = point(self.model, ref.cell, self.known(self.use_labels(args[0]), node, "the cell read"))
+                default = args[1] if len(args) == 2 else None
+                if cell is None:
+                    return default
+                self.branched = True  # the cell's value, or the default when it has none
+                self.use(_Ref(cell, root=False, named=True))
+                self.use(default)
+                return UNKNOWN
             if name == "labels":
-                return Bound(self.model, ref.cell, self.at or {}, []).labels(
+                return (ItemArg if ref.named else Bound)(self.model, ref.cell, self.at or {}, []).labels(
                     *[self.known(a, node, "the dim") for a in args],
                     **{k: self.known(v, node, f"the attr {k}") for k, v in kwargs.items()})
             if name in ("children", "parent", "attrs"):
@@ -310,10 +380,13 @@ class _Walk:
                         self.use(v)  # reads the cell that holds the label
                     static = {k: self.known(v, node, ".sel()") for k, v in kwargs.items() if k not in dynamic}
                     cell = ref.cell.sel(**static) if static else ref.cell
-                    return _Ref(cell.by_value(*sorted(dynamic)), root=False)
+                    return _Ref(cell.by_value(*sorted(dynamic)), root=False, named=ref.named)
             fixed_args = [self.known(a, node, f".{name}()") for a in args]
             fixed_kwargs = {k: self.known(v, node, f".{name}()") for k, v in kwargs.items()}
-            return _Ref(getattr(ref.cell, name)(*fixed_args, **fixed_kwargs), root=False)
+            if ref.named and name == "sel":  # a date dimension's label may be a datetime.date
+                fixed_kwargs = {k: self.model.dimensions[k].label(v) if k in self.model.dimensions
+                                and self.model.dimensions[k].dtype else v for k, v in fixed_kwargs.items()}
+            return _Ref(getattr(ref.cell, name)(*fixed_args, **fixed_kwargs), root=False, named=ref.named)
         if fn is UNKNOWN:
             for v in [*args, *kwargs.values()]:
                 self.use(v)

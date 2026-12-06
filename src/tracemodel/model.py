@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn, Self
 
 from . import dates
-from .cellfn import Bound, Missing, run, run_check
+from .cellfn import Bound, Missing, inputs, run, run_check, sparse
 from .convert import from_by_label, from_expr, from_text
 from .deps import NeedsLabels, precedents
 from .dimensions import Dimension, Hierarchy, _parse_entry
@@ -33,7 +33,7 @@ from .errors import (
     UnknownItem,
 )
 from .expr import Cell, OutOfRange, diff
-from .formula import Formula, FormulaBase, Uncompiled, compare, env_from_data
+from .formula import BUILTINS, Formula, FormulaBase, Uncompiled, compare, env_from_data
 from .ops import Op
 from .periods import PeriodRange
 from .table import Table
@@ -113,6 +113,7 @@ class Item:
     formula: Formula | None = field(default=None, compare=False)  # calculates cells with no entered value
     description: str | None = None  # what the item is, as the source titles it: "Lease-related assets and liabilities"
     ref: str | None = None  # a pointer: the dimension whose labels are this item's values (dtype is str)
+    aliases: dict[str, str] = field(default_factory=dict)  # names its formulas give items: {"sales": "net_sales"}
 
     @property
     def unit_label(self) -> str:
@@ -196,6 +197,8 @@ class Model:
         self._journal: list[Op] | None = None  # the ops recorded, while recording (model.recording())
         self._quiet = 0  # > 0 while a verb runs another verb as its own detail (a check re-expanded)
         self._readonly: str | None = None  # why it can't change, e.g. "it is the model at commit 3fa2c1d0"
+        self._checking: list[tuple[str, tuple[tuple[str, str], ...]]] = []  # the check run in progress, innermost last
+        self._entered_keys: dict[str, list[tuple[str, tuple[str, ...]]]] = {}  # per item, its entered cells (item.items())
 
     # == transactions =======================================================
     @_writes
@@ -261,6 +264,7 @@ class Model:
         self._dependents.clear()
         self._runs.clear()
         self._run_dependents.clear()
+        self._entered_keys.clear()
 
     def _value_changed(self, key: tuple[str, tuple[str, ...]]) -> None:
         """A cell's entry changed: forget the cells and check runs that read it, and theirs."""
@@ -525,6 +529,7 @@ class Model:
         attrs: Mapping[str, Any] | None = None,
         formula: Formula | Callable[..., Any] | str | None = None,
         description: str | None = None,
+        aliases: Mapping[str, str] | None = None,
     ) -> Item:
         """Declare a line item: its dims, data type (int, float, str, bool, date or datetime), attrs
         (units, scale, ...) and a description, the item's title as people read it
@@ -534,6 +539,10 @@ class Model:
         overrides the formula for its cell. `formula` is a lambda of `x`, the cell being
         calculated, or its source text: lambda x: max(0, 25_000 - x["cash"]); x["item"] reads
         another item at the same coords, x.lag("period") this item's previous period.
+
+        Or the lambda names its inputs: lambda revenue, cost: revenue - cost reads both items at
+        this cell, and `coords` gives the cell's labels. `aliases` gives an item another name in
+        this item's formulas, as SQL's AS does: aliases={"sales": "net_sales"} for lambda sales: ...
         """
         if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name) or name == "abs":
             raise DefinitionError(f"item name {name!r} must be a Python identifier, e.g. {_identifier(name)!r}")
@@ -561,7 +570,8 @@ class Model:
             raise DefinitionError(f"item {name!r}: attrs must be a dict")
         if description is not None and not isinstance(description, str):
             raise DefinitionError(f"item {name!r}: description must be a string")
-        item = Item(name, dims, dtype, dict(attrs or {}), description=description, ref=ref)
+        aliases = _aliases(name, aliases)
+        item = Item(name, dims, dtype, dict(attrs or {}), description=description, ref=ref, aliases=aliases)
         old = self.items.get(name)
         if old is not None and old != item:
             raise DefinitionError(f"item {name!r} already exists with a different definition; change its attrs or "
@@ -575,7 +585,7 @@ class Model:
                     return old
                 raise DefinitionError(f"item {name!r} already exists with a different formula; "
                                       f"change it with set_formula({name!r}, ...)")
-            self.items[name] = item = Item(name, dims, dtype, dict(attrs or {}), formula, description, ref)
+            self.items[name] = item = Item(name, dims, dtype, dict(attrs or {}), formula, description, ref, aliases)
             # a new item changes no other cell's reads, unless its name is also a label (x["/a"])
             self._changed(reads_changed=any(name in d for d in self.dimensions.values()))
             if formula is not None:
@@ -599,7 +609,8 @@ class Model:
             formula = self._as_formula(formula, f"item {name!r}: formula")
         if formula == old.formula:
             return old
-        item = Item(old.name, old.dims, old.dtype, dict(old.attrs), formula, old.description, old.ref)  # type: ignore[arg-type]
+        item = Item(old.name, old.dims, old.dtype, dict(old.attrs), formula, old.description, old.ref,  # type: ignore[arg-type]
+                    dict(old.aliases))
         self.items[name] = item
         self._changed()
         if formula is not None:
@@ -624,7 +635,7 @@ class Model:
             raise DefinitionError(f"item {name!r}: description must be a string")
         item = Item(old.name, old.dims, old.dtype,
                     dict(old.attrs) if isinstance(attrs, _Unset) else dict(attrs or {}), old.formula,
-                    old.description if isinstance(description, _Unset) else description, old.ref)
+                    old.description if isinstance(description, _Unset) else description, old.ref, dict(old.aliases))
         if item == old:
             return old
         self.items[name] = item
@@ -778,7 +789,8 @@ class Model:
             raise DefinitionError(
                 f"check {id!r}: `expect` must be a lambda of x, e.g. lambda x: x['revenue'] >= 0, got {expect!r}")
         formula = self._as_formula(expect, f"check {id!r}: expect")
-        if isinstance(formula, Formula) and formula.param in run_over and formula.param != "x":
+        if (isinstance(formula, Formula) and formula.param in run_over and formula.param != "x"
+                and inputs(formula, self, None) is None):
             raise DefinitionError(
                 f"check {id!r}: `expect` takes {formula.param!r}, a dim in coords; a check is a lambda of the "
                 f"run, x: read the label as x.coords[{formula.param!r}] and items as x['item'], e.g. "
@@ -908,7 +920,11 @@ class Model:
         run_key = (check.id, tuple(at.items()))
         result = self._runs.get(run_key)
         if result is None:
-            result = self._run(check, at)
+            self._checking.append(run_key)
+            try:
+                result = self._run(check, at)
+            finally:
+                self._checking.pop()
             if result.error is None:  # a run that raised may not have read everything it needs
                 self._runs[run_key] = result
                 for r in result.cells:
@@ -1057,6 +1073,8 @@ class Model:
             self._entries[key] = Entry(line_item, full, value, source,
                                        overrides_formula=item.formula is not None)
         self._value_changed(key)
+        if previous is None:
+            self._cell_added(item)
         if item.formula is not None or _is_formula(value) or (previous is not None and _is_formula(previous.value)):
             self._dependents_index = None  # which cells have formulas changed
         if _is_formula(value):
@@ -1067,6 +1085,7 @@ class Model:
             except BaseException:
                 if previous is None:
                     del self._entries[key]
+                    self._cell_added(item)
                 else:
                     self._entries[key] = previous
                 self._value_changed(key)
@@ -1084,6 +1103,7 @@ class Model:
             raise MissingValue(f"{line_item}{_fmt(full)} has no value to clear")
         del self._entries[key]
         self._value_changed(key)
+        self._cell_added(self.items[line_item])
         if _is_formula(previous.value) or self.items[line_item].formula is not None:
             self._dependents_index = None
             self._acyclic.clear()  # this cell now reads what the item's formula reads
@@ -1093,6 +1113,7 @@ class Model:
             except BaseException:
                 self._entries[key] = previous
                 self._value_changed(key)
+                self._cell_added(self.items[line_item])
                 raise
         self._emit("value.clear", {"item": line_item, "coords": full}, _value_data(previous), None)
 
@@ -1117,6 +1138,7 @@ class Model:
             self._dependents.clear()
             self._runs.clear()
             self._run_dependents.clear()
+        self._entered_keys.clear()
         for item, coords, value in entered:
             key, full = self._key(item, coords)
             self._entries[key] = Entry(item, full, value, {})
@@ -1321,7 +1343,7 @@ class Model:
                 if i.get("formula") is not None:
                     formula = _formula_from_data(i, "formula", f"item {i['name']!r}: formula", formulas)
                 model.add_item(i["name"], i["dims"], Ref(i["ref"]) if i.get("ref") else i["dtype"], i.get("attrs"),
-                               formula=formula, description=i.get("description"))
+                               formula=formula, description=i.get("description"), aliases=i.get("aliases"))
         for c in data["checks"]:
             specs = {dim: _spec_from_data(spec) for dim, spec in c.get("coords", {}).items()}
             for dim in specs:
@@ -1542,6 +1564,32 @@ class Model:
                 for dep_key in _read_keys(c, full):
                     if dep_key not in self._cache and dep_key not in seen:
                         stack.append((dep_key, False))
+
+    def _cell_added(self, item: Item) -> None:
+        """A cell of `item` was entered or cleared. Along an open dim item.items() goes through the entered cells
+        only, so a formula that went through them may now see one more or one fewer: forget what was calculated."""
+        if sparse(self, item):
+            self._changed(reads_changed=False)
+
+    def _entered(self, name: str) -> list[tuple[str, tuple[str, ...]]]:
+        """The keys of the item's entered cells (a value, nil or a formula of its own)."""
+        found = self._entered_keys.get(name)
+        if found is None:
+            found = self._entered_keys[name] = [k for k in self._entries if k[0] == name]
+        return found
+
+    def _read_optional(self, cell: Cell, at: Mapping[str, str]) -> Any:
+        """A cell's value, or None, for item.get(key, default): a missing one is not among the reads a report lists,
+        but entering it later still recalculates the formula cell or reruns the check run that asked."""
+        value = self._value(cell, at)
+        if value is None and not self._calculating and self._checking:
+            try:
+                full = cell.resolve(at)
+            except OutOfRange:
+                return None
+            labels = tuple(full[d] for d in cell.item.dims)
+            self._run_dependents.setdefault((cell.item.name, labels), set()).add(self._checking[-1])
+        return value
 
     def _is_nil(self, cell: Cell, at: Mapping[str, str]) -> bool:
         return self._value(cell, at) is NIL
@@ -1811,6 +1859,8 @@ def _item_data(item: Item, model: Model) -> dict[str, Any]:
         data["description"] = item.description
     if item.attrs:
         data["attrs"] = item.attrs
+    if item.aliases:
+        data["aliases"] = dict(item.aliases)
     if item.formula is not None:
         data |= item.formula.to_data()
     return data
@@ -1859,6 +1909,23 @@ def _check_data(check: Check, model: Model) -> dict[str, Any]:
     if "formula" in saved:
         saved["expect"] = saved.pop("formula")
     return data | saved
+
+
+def _aliases(name: str, aliases: Any) -> dict[str, str]:
+    """add_item's aliases checked: {signature name: item name}."""
+    if aliases is None:
+        return {}
+    if not isinstance(aliases, Mapping):
+        raise DefinitionError(f"item {name!r}: aliases must be a dict of a name its formulas use to an item name, "
+                              f"e.g. {{'sales': 'net_sales'}}; got {aliases!r}")
+    for alias, target in aliases.items():
+        if not isinstance(alias, str) or not alias.isidentifier() or keyword.iskeyword(alias) or alias.startswith("_"):
+            raise DefinitionError(f"item {name!r}: alias {alias!r} must be a Python identifier, e.g. {_identifier(alias)!r}")
+        if alias in ("coords", "x") or alias in BUILTINS:
+            raise DefinitionError(f"item {name!r}: alias {alias!r} is a name formulas already use; pick another")
+        if not isinstance(target, str):
+            raise DefinitionError(f"item {name!r}: alias {alias!r} must name an item, got {target!r}")
+    return dict(aliases)
 
 
 def _identifier(name: object) -> str:

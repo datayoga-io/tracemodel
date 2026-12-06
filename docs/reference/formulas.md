@@ -156,6 +156,65 @@ A number the source reports is an input, even when it equals other numbers' arit
 subtotal, gross margin on the income statement): enter it with its source and add a check
 for the arithmetic. A formula on it would hide the reported number.
 
+## Formulas that name their inputs
+
+A formula may name the items it reads as its parameters instead of taking `x`. Each parameter is
+an item, an alias, or `coords`, and is resolved when the formula is added: a name that is none of
+them raises `DefinitionError`, listing the items. Items, checks and cell formulas all take this
+form, beside `lambda x`.
+
+```python
+model.add_item("margin", dims=("month",), formula=lambda revenue, cost: revenue - cost)
+model.add_item("growth", dims=("month",), formula=lambda revenue: revenue - revenue.lag("month"))
+```
+
+**An input is the item, seen from the cell being calculated.** Used as a value, `revenue` is the
+`revenue` cell at this cell's labels, as `x["revenue"]` is. It has the helpers `x["revenue"]`
+has, with the same meaning: `.shift(month=-1)`, `.lag(dim, n)`, `.lead(dim, n)`,
+`.sel(region="EU")`, `.labels(dim, **attrs)`, `.children(dim)`, `.parent(dim)`, `.attrs(dim)`,
+`.is_nil()`, `.dt` and `.str`. Labels from `.labels()` on a date dimension are dates.
+
+**It reads other cells as a `dict` does:**
+
+| In the lambda | Reads |
+| --- | --- |
+| `amount[d, s]` | the cell at one label per dim, in the item's dim order; a date dimension's label may be a `datetime.date` |
+| `price[coords["product"]]` | a one-dim item takes the label alone, or a 1-tuple: `price[(p,)]` |
+| `amount.get((d, s), 0)` | the cell's value, or the default when it has none |
+| `amount.items()` | `((label, ...), value)` for each cell: every combination of labels along closed dims, and only the entered cells along open ones |
+
+`amount[...]` on a cell of an open item that has not been entered raises `KeyError`, naming the
+cell; on a closed item the cell is missing, as with `x`. A value from `items()` is read only when
+the formula uses it, so a row an `if` leaves out on its labels is not read. An item with a
+formula of its own goes through every combination, open dims included.
+
+**`coords`** is the labels of the cell being calculated (of the run, in a check), read-only:
+`coords["month"]`, `coords.get("region")`. A date dimension's label is a `datetime.date`, so
+`.year`, `.month`, `.day` and `.replace(day=1)` work on it; other labels are text.
+
+A total over the entered facts, and one bucketed by month:
+
+```python
+model.add_dimension("supplier", open=True)
+model.add_dimension("purchase_date", open=True, dtype="date")
+model.add_dimension("month", ["2026-01-01", "2026-02-01", "2026-03-01"], dtype="date")
+model.add_item("amount", dims=("purchase_date", "supplier"))
+model.add_item("paid", dims=("supplier",),
+    formula=lambda amount, coords: sum(v for (d, s), v in amount.items() if s == coords["supplier"]))
+model.add_item("paid_by_month", dims=("month",),
+    formula=lambda amount, coords: sum(v for (d, s), v in amount.items() if d.replace(day=1) == coords["month"]))
+model.add_check("PAID", lambda paid: all(v >= 0 for _, v in paid.items()))
+```
+
+**Aliases.** `add_item(..., aliases={"sales": "net_sales"})` lets that item's formulas, and its
+cell formulas, name `net_sales` as `sales`, as SQL's `AS` does: `lambda sales, cost: sales - cost`.
+Aliases are saved with the item; precedents and dependents name the item, not the alias.
+
+- A formula takes `x` when its one parameter is `x`, the item it calculates
+  (`lambda sales: sales.lag("year") * 1.03` means the same either way), or a name that is not an
+  item. Two or more parameters always name inputs, and then none may be `x`.
+- The same allow-list, size limits and step budget apply as for `x`.
+
 ## What a formula may use
 
 A formula is checked against an allow-list when it is added or loaded, then compiled with
@@ -164,11 +223,11 @@ RestrictedPython, which routes every attribute, `[]` and loop through tracemodel
 - **Expressions only**: arithmetic, comparisons, `and`/`or`/`not`, `a if c else b`, calls,
   `[]`, list, dict and set literals and comprehensions. No statements, `def`, nested `lambda`,
   `:=`, f-strings, `*args`/`**kwargs`, `&`/`|`/`~` or `%` formatting of text.
-- **Names**: the lambda's parameter, comprehension variables, the values it was written with,
+- **Names**: the lambda's parameters, comprehension variables, the values it was written with,
   and `abs`, `all`, `any`, `bool`, `dict`, `enumerate`, `float`, `int`, `len`, `list`, `max`, `min`,
   `range`, `reversed`, `round`, `sorted`, `sum`, `tuple`, `zip`, `date`, `datetime`, `timedelta`
   and `math` (its arithmetic functions and constants).
-- **Attributes**: only those listed for each kind of object (`x`, periods, dates, `.dt`, text,
-  lists and dicts); never a name starting with `_`.
+- **Attributes**: only those listed for each kind of object (`x`, inputs, `coords`, periods, dates,
+  `.dt`, text, lists and dicts); never a name starting with `_`.
 - **Size**: text, lists and `range` up to 100,000 items, whole numbers up to about 3,000 digits,
   a million loop steps per run; `9**9**9` or `[0] * 10**9` raise instead of hanging.

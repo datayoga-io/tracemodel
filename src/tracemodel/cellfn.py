@@ -1,4 +1,5 @@
-"""`x`, the cell a formula or check runs with: lambda x: max(0, 25_000 - x["cash"]).
+"""What a formula or check runs with: `x`, the cell (lambda x: max(0, 25_000 - x["cash"])), or the inputs it names
+(lambda cash, coords: ...; see ItemArg).
 
 `x` behaves as the cell's value (a number, or a date for a date item), read on demand and
 traced; x["item"], .sel(), .lag() and .lead() read other cells, and x.coords, x.attrs(),
@@ -10,10 +11,12 @@ from __future__ import annotations
 
 import ast
 import inspect
+import itertools
 import linecache
 import types
 from collections.abc import Callable, Mapping
 from datetime import date, datetime, timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from . import dates
@@ -345,9 +348,175 @@ class StringAccessor:
 allow_attrs(StringAccessor, {"contains", "endswith", "len", "lower", "replace", "startswith", "strip", "upper"})
 
 
+# == formulas that name their inputs: lambda amount, coords: ... ===================
+
+COORDS = "coords"  # the one reserved input name: the labels of the cell being calculated (or of the check run)
+
+
+def inputs(formula: Formula, model: Model, owner: Item | None) -> tuple[str, ...] | None:
+    """The items a formula's parameters name, in order (COORDS for coords); None for a lambda of x.
+
+    A formula takes x when its one parameter is x, the item it calculates (lambda revenue: revenue.lag(...), which means
+    the same either way), or a name that is not an input (lambda g: g.lag(...)). Otherwise each parameter is coords, an
+    alias the owner item declares (add_item(..., aliases={"sales": "net_sales"})), or an item name."""
+    params = formula.params
+    aliases = owner.aliases if owner is not None else {}
+    if len(params) == 1:
+        (p,) = params
+        if p == "x" or (owner is not None and p == owner.name) or not (
+                p == COORDS or p in aliases or p in model.items):
+            return None
+    out = []
+    for p in params:
+        if p == COORDS:
+            out.append(COORDS)
+        elif p in aliases and aliases[p] in model.items:
+            out.append(aliases[p])
+        elif p not in aliases and p in model.items:
+            out.append(p)
+        else:
+            what = (f"its alias {p!r} names {aliases[p]!r}, which is not an item" if p in aliases
+                    else f"{p!r} is not an item, an alias or coords")
+            raise DefinitionError(f"formula {formula.body!r}: {what}; items: {', '.join(model.items) or 'none'}")
+    return tuple(out)
+
+
+def label_value(model: Model, dim: str, label: str) -> Any:
+    """A label as a formula sees it: a datetime.date on a date dimension, else its text."""
+    return date.fromisoformat(label) if model.dimensions[dim].dtype == "date" else str(label)
+
+
+def coords_of(model: Model, at: Mapping[str, str]) -> MappingProxyType:
+    """`coords`: the labels of the cell being calculated, read-only, dates as datetime.date."""
+    return MappingProxyType({d: label_value(model, d, label) for d, label in at.items()})
+
+
+def sparse(model: Model, item: Item) -> bool:
+    """Along its open dimensions the item has only the cells entered: it has an open dim and no formula."""
+    return item.formula is None and any(model.dimensions[d].open for d in item.dims)
+
+
+def point(model: Model, cell: Cell, key: Any) -> Cell | None:
+    """item[key]: the cell at one label per dim the cell leaves free, in the item's dim order; a date for a date
+    dimension may be a datetime.date. None when a label is new to an open dimension (no such cell yet)."""
+    free = cell.free_dims()
+    keys = key if isinstance(key, tuple) else (key,)
+    name = cell.item.name
+    if len(keys) != len(free):
+        raise DefinitionError(f"{name}[{key!r}]: an item is read with one label per dim ({', '.join(free) or 'none'}), "
+                              f"in that order, e.g. {name}[{', '.join(repr(d) for d in free) or '()'}]")
+    labels = {}
+    for d, k in zip(free, keys):
+        dim = model.dimensions[d]
+        label = dim.label(k) if dim.dtype is not None else k
+        if not isinstance(label, str):
+            raise DefinitionError(f"{name}[{key!r}]: a label of {d!r} is text, got {k!r}")
+        if label not in dim:
+            if dim.open:
+                return None
+            dim.require(label)
+        labels[d] = str(label)
+    return Cell(model, cell.item, cell.coords | labels, cell.shifts)
+
+
+def rows(model: Model, cell: Cell) -> list[dict[str, str]]:
+    """The cells item.items() goes through, as labels of the dims the cell leaves free, in the dims' order: every
+    combination along closed dims, and along open ones only those entered (or every one, for a formula item)."""
+    free = cell.free_dims()
+    labels = [model.dimensions[d].coords for d in free]
+    if not sparse(model, cell.item):
+        return [dict(zip(free, combo)) for combo in itertools.product(*labels)]
+    dims = cell.item.dims
+    entered = [k[1] for k in model._entered(cell.item.name)]
+    entered = [k for k in entered if all(k[dims.index(d)] == v for d, v in cell.coords.items())]
+    opened = [d for d in free if model.dimensions[d].open]
+    closed = [d for d in free if d not in opened]
+    present = dict.fromkeys(tuple(k[dims.index(d)] for d in opened) for k in entered)
+    out = [dict(zip(opened, o)) | dict(zip(closed, c))
+           for o in present for c in itertools.product(*(model.dimensions[d].coords for d in closed))]
+    index = [model.dimensions[d].index for d in free]
+    out.sort(key=lambda r: tuple(i[r[d]] for i, d in zip(index, free)))
+    return [{d: r[d] for d in free} for r in out]
+
+
+class ItemArg(Bound):
+    """An item named in a formula's signature, seen from the reader's cell: as a value it is the item's cell at the
+    reader's labels (as x["item"] is), with the same helpers, and it reads other cells as a dict does:
+    item[label, ...], item.get(key, default) and item.items(). Every cell whose value is used is traced."""
+
+    __slots__ = ()
+
+    def _wrap(self, cell: Cell) -> ItemArg:
+        return ItemArg(self._model, cell, self._at, self._reads, False)
+
+    def _cell_at(self, key: Any) -> Cell | None:
+        return point(self._model, self._own("[...]"), key)
+
+    def __getitem__(self, key: Any) -> ItemArg:  # type: ignore[override]
+        """The cell at one label per dim: amount[d, s]; a one-dim item takes the label or a 1-tuple."""
+        cell, model = self._cell_at(key), self._model
+        if cell is not None and (not sparse(model, cell.item)
+                                 or (cell.item.name, tuple(cell.resolve({}).values())) in model._entries):
+            return self._wrap(cell)
+        own = self._own("[...]")
+        labels = cell.coords if cell is not None else own.coords | dict(
+            zip(own.free_dims(), key if isinstance(key, tuple) else (key,)))
+        item = own.item
+        raise KeyError(f"{item.name}{_fmt_labels({d: labels[d] for d in item.dims})} has no value: "
+                       "use .get(key, default) for a cell that may not be entered")
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        """The value at one label per dim, or `default` when that cell has none."""
+        cell = self._cell_at(key)
+        if cell is None:
+            return default
+        model, at = self._model, self._at
+        if model._read_optional(cell, at) is None:
+            return default
+        self._reads.append((cell, at))
+        return model._lookup(cell, at)
+
+    def items(self) -> list[tuple[tuple[Any, ...], ItemArg]]:
+        """((label, ...), value) for each cell, as dict.items() gives them: along an open dim only the cells entered.
+        A label of a date dim is a datetime.date. A value is read (and traced) only when the formula uses it."""
+        cell = self._own("items")
+        model = self._model
+        out = []
+        for r in rows(model, cell):
+            key = tuple(label_value(model, d, label) for d, label in r.items())
+            out.append((key, self._wrap(Cell(model, cell.item, cell.coords | r, cell.shifts))))
+        return out
+
+    def sel(self, **coords: Any) -> ItemArg:  # type: ignore[override]
+        """Fix coords by label; a date dimension's label may be a datetime.date."""
+        for dim, label in coords.items():
+            if dim in self._model.dimensions and self._model.dimensions[dim].dtype and not isinstance(label, Bound):
+                coords[dim] = self._model.dimensions[dim].label(label)
+        return super().sel(**coords)  # type: ignore[return-value]
+
+    def labels(self, dim: str, **attrs: Any) -> list[Any]:
+        """The labels of a dimension, in order (dates on a date dimension); with attrs, only those that match."""
+        return [label_value(self._model, dim, label) for label in super().labels(dim, **attrs)]
+
+
+def _fmt_labels(coords: Mapping[str, Any]) -> str:
+    return "[" + ", ".join(f"{d}={v}" for d, v in coords.items()) + "]"
+
+
+allow_attrs(ItemArg, _BOUND_ATTRS | {"get", "items"})
+
+
+def _arguments(names: tuple[str, ...], model: Model, at: Mapping[str, str], reads: list) -> list[Any]:
+    return [coords_of(model, at) if n == COORDS else ItemArg(model, model[n], at, reads, False) for n in names]
+
+
 def run(formula: Formula, model: Model, item: Item, full: Mapping[str, str], reads: list) -> Any:
     """A formula's value for one cell: a number, text, True or False, a date, tm.NIL or None (missing)."""
-    result = formula.call(Bound(model, model[item.name], full, reads))
+    names = inputs(formula, model, item)
+    if names is None:
+        result = formula.call(Bound(model, model[item.name], full, reads))
+    else:
+        result = formula.call(*_arguments(names, model, full, reads))
     if isinstance(result, Bound):
         return result._get()
     if result is None or isinstance(result, (int, float, str, bool, date, timedelta)):
@@ -362,7 +531,10 @@ def run(formula: Formula, model: Model, item: Item, full: Mapping[str, str], rea
 
 def run_check(formula: Formula, model: Model, at: Mapping[str, str], reads: list) -> Any:
     """A check's result for one run: True, False, or something else (an error)."""
-    return formula.call(Bound(model, None, dict(at), reads))
+    names = inputs(formula, model, None)
+    if names is None:
+        return formula.call(Bound(model, None, dict(at), reads))
+    return formula.call(*_arguments(names, model, dict(at), reads))
 
 
-__all__ = ["Bound", "Missing", "run", "run_check"]
+__all__ = ["COORDS", "Bound", "ItemArg", "Missing", "inputs", "run", "run_check"]
