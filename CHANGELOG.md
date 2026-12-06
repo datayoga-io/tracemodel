@@ -27,10 +27,9 @@
   reads now come from read patterns, so recalculation follows the lineage for every formula, and
   `.items()`, refused on `x["item"]`, works on an input. Some refusals move from when a formula is added to when the
   cell runs, since a formula's text is no longer run on sample cells: a `.period` on a cell with no
-  time dim, and a loop too long for the step budget. Reading a fixed label of the item's own
-  dimension in a branch on `coords` (`bs.sel(bs_line="/current/receivables") if coords[...] ==
-  "/current"`) counts as a read by every line, so it is refused as circular; total the children
-  instead.
+  time dim, and a loop too long for the step budget. A branch on `coords` is weighed at each
+  cell, as the old per-cell run did (see Static lineage), so a line that reads other lines of
+  its own item in such a branch is not refused as circular.
 
 - **A new label of an open dimension costs the same however many it has:** `set_value` appends
   it in place instead of building the dimension again, so entering facts one at a time no longer
@@ -60,7 +59,15 @@
   without going through them. `model.precedents` shows a slice as one trace of kind `"slice"`
   (`amount[supplier=supplier1, purchase_date: any]`; with `deep=True` its cells), and
   `model.dependents` finds the cells a cell reaches by evaluating the patterns on its labels. A
-  formula that uses an item in a way the analysis can't follow warns once with
+  read inside a branch on the cell's labels (`a if coords["region"] == "east" else b`, an `and`
+  or `or` after such a condition, or a comprehension's `if` on `coords`) carries the condition
+  as a guard, and counts only at the cells where it holds: precedents, dependents, the loop
+  check and recalculation weigh it at each reader cell, so
+  `bs.sel(bs_line="/current/receivables") if coords["bs_line"] == "/current" else ...` is read
+  by the `/current` line alone and isn't circular. A guard uses only `coords`, constants,
+  comparisons, arithmetic, a date's `.year`, `.month`, `.day` and `.replace(...)`, `in` a
+  literal tuple, list or set, `not`, `and` and `or`; a condition that also reads a value counts
+  both arms. A formula that uses an item in a way the analysis can't follow warns once with
   `tm.LineageWarning`, naming the item it can't follow; any change to that item then reaches every
   cell of the formula's item.
 

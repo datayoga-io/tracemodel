@@ -877,6 +877,8 @@ class Model:
         for r in moved:
             item = self.items[r.item]
             for at in check.runs():
+                if not lineage.holds(r, self, at):  # in a branch on coords this run doesn't take
+                    continue
                 fixed = {d: (p.label if isinstance(p, lineage.Const) else at[p.dim])
                          for d, p in r.positions.items() if isinstance(p, lineage.Const)
                          or isinstance(p, lineage.Coord) and p.dim != d}
@@ -958,6 +960,8 @@ class Model:
         for i, read in enumerate(self._lineage(formula, item).reads):  # type: ignore[union-attr]
             if isinstance(read, lineage.Point):
                 out += lineage.cells(read, self, at)
+                continue
+            if not lineage.holds(read, self, at):  # in a branch on coords not taken at this cell
                 continue
             pinned, where = (lineage.pinned(read, self, at) if isinstance(read, lineage.Slice)
                              else ({}, {d: "any" for d in self.items[read.item].dims}))

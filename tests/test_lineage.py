@@ -270,6 +270,128 @@ def test_an_unfixed_dim_is_refused_at_definition(sales):
         sales.add_check("BAD", lambda sales: sales >= 0, coords={"month": tm.ANY})
 
 
+# == branches on the cell's labels: guards ===================================
+
+PICK = lambda revenue, sales, coords: revenue if coords["region"] == "/EU" else sales.sel(region="/US")
+
+
+def at_reads(m, name, **coords):
+    return m.cell_reads(name, **coords)
+
+
+def test_a_read_in_a_branch_on_coords_counts_where_the_branch_is_taken(sales):
+    sales.add_item("pick", ("region", "month"), formula=PICK)
+    eu, us = patterns(sales, "pick")
+    assert eu.item == "revenue" and eu.guard.text == "coords['region'] == '/EU'"
+    assert us.item == "sales" and us.guard.text == "not (coords['region'] == '/EU')"
+    assert at_reads(sales, "pick", region="/EU", month="2026-02") == [("revenue", ("2026-02",))]   # guard holds
+    assert at_reads(sales, "pick", region="/EU/FR", month="2026-02") == [("sales", ("/US", "2026-02"))]   # it doesn't
+    assert [(t.name, t.coords) for t in sales.precedents("pick", region="/US", month="2026-02")] == [
+        ("sales", {"region": "/US", "month": "2026-02"})]
+    sales.set_value("revenue", {"month": "2026-02"}, 10)
+    sales.set_value("sales", {"region": "/US", "month": "2026-02"}, 20)
+    assert [sales.get("pick", region=r, month="2026-02") for r in ("/EU", "/US")] == [10, 20]
+
+
+def test_readers_skip_the_cells_where_the_guard_is_false(sales):
+    sales.add_item("pick", ("region", "month"), formula=PICK)
+    eu, us = patterns(sales, "pick")
+    reader = sales.items["pick"]
+    assert readers(eu, reader, key(sales, "revenue", month="2026-02"), sales) == [{"region": "/EU", "month": "2026-02"}]
+    assert readers(us, reader, key(sales, "sales", region="/US", month="2026-02"), sales) == [
+        {"region": r, "month": "2026-02"} for r in ("/EU/FR", "/EU/DE", "/US")]
+    assert [(t.name, t.coords) for t in sales.dependents("revenue", month="2026-02")] == [
+        ("pick", {"region": "/EU", "month": "2026-02"})]
+    sales.set_value("revenue", {"month": "2026-02"}, 10)
+    sales.set_value("sales", {"region": "/US", "month": "2026-02"}, 20)
+    assert sales.get("pick", region="/EU", month="2026-02") == 10
+    sales.set_value("revenue", {"month": "2026-02"}, 11)                  # recalculates /EU, the one cell that reads it
+    assert sales.get("pick", region="/EU", month="2026-02") == 11
+
+
+def test_a_cycle_only_across_arms_never_taken_together_is_accepted(sales):
+    with sales.transaction():
+        sales.add_item("a", ("month",), formula=lambda b, revenue, coords: b if coords["month"] == "2026-01" else revenue)
+        sales.add_item("b", ("month",), formula=lambda a, revenue, coords: a if coords["month"] == "2026-02" else revenue)
+    for m, v in [("2026-01", 1), ("2026-02", 2)]:
+        sales.set_value("revenue", {"month": m}, v)
+    assert [sales.get("a", month=m) for m in ("2026-01", "2026-02")] == [1, 2]   # a[01] reads b[01], which reads revenue
+    sales.add_item("own", ("region", "month"), formula=lambda own, revenue, coords:
+                   own.sel(region="/US") if coords["region"] == "/EU" else revenue)
+    assert sales.get("own", region="/EU", month="2026-02") == 2
+
+
+def test_a_real_cycle_in_a_guarded_arm_is_still_refused(sales):
+    sales.add_item("b", ("month",), formula=lambda revenue: revenue * 2)
+    sales.add_item("a", ("month",), formula=lambda b, revenue, coords: b if coords["month"] == "2026-02" else revenue)
+    with pytest.raises(tm.DefinitionError, match=r"circular formula: b\[month=2026-02\] -> a\[month=2026-02\]"):
+        sales.set_formula("b", lambda a: a * 2)
+    with pytest.raises(tm.DefinitionError, match="circular formula"):
+        sales.add_item("own", ("region", "month"), formula=lambda own, revenue, coords:
+                       own.sel(region="/US") if coords["region"] in ("/EU", "/US") else revenue)
+
+
+def test_a_condition_that_reads_a_value_is_not_a_guard(sales):
+    sales.add_item("cost", ("month",))
+    sales.add_item("mixed", ("region", "month"), formula=lambda revenue, cost, coords:
+                   cost if coords["region"] == "/EU" and revenue > 0 else 0)
+    revenue, cost = patterns(sales, "mixed")
+    assert revenue.guard is not None and cost.guard is None   # revenue > 0 runs after the coords part; cost may be read
+    assert at_reads(sales, "mixed", region="/US", month="2026-02") == [("cost", ("2026-02",))]
+    sales.add_item("value_first", ("region", "month"), formula=lambda revenue, cost, coords:
+                   cost if revenue > 0 and coords["region"] == "/EU" else 0)
+    assert all(r.guard is None for r in patterns(sales, "value_first"))
+    assert at_reads(sales, "value_first", region="/US", month="2026-02") == [
+        ("revenue", ("2026-02",)), ("cost", ("2026-02",))]
+    sales.add_item("method", ("region", "month"), formula=lambda cost, coords:
+                   cost if coords["region"].startswith("/EU") else 0)
+    assert patterns(sales, "method")[0].guard is None
+
+
+def test_and_or_and_a_comprehension_if_on_coords_guard_what_follows(sales, payments):
+    sales.add_item("both", ("region", "month"), formula=lambda revenue, coords: coords["region"] == "/EU" and revenue > 0)
+    sales.add_item("either", ("region", "month"), formula=lambda revenue, coords: coords["region"] == "/EU" or revenue > 0)
+    assert at_reads(sales, "both", region="/US", month="2026-02") == []
+    assert at_reads(sales, "both", region="/EU", month="2026-02") == [("revenue", ("2026-02",))]
+    assert at_reads(sales, "either", region="/EU", month="2026-02") == []
+    assert at_reads(sales, "either", region="/US", month="2026-02") == [("revenue", ("2026-02",))]
+    payments.add_item("first", ("supplier",), formula=lambda amount, coords: sum(
+        v for (d, s), v in amount.items() if coords["supplier"] == "supplier1"))
+    payments.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier2"}, 100)
+    (read,) = patterns(payments, "first")
+    assert readers(read, payments.items["first"], key(payments, "amount", purchase_date="2026-01-05",
+                                                     supplier="supplier2"), payments) == []
+    payments.set_value("amount", {"purchase_date": "2026-01-06", "supplier": "supplier1"}, 5)
+    assert [payments.get("first", supplier=s) for s in ("supplier1", "supplier2")] == [105, 0]
+
+
+def test_in_a_literal_is_a_guard(sales):
+    sales.add_item("early", ("month",), formula=lambda revenue, coords:
+                   revenue if coords["month"] in ("2026-01", "2026-02") else 0)
+    sales.add_item("late", ("month",), formula=lambda revenue, coords:
+                   revenue if coords["month"] not in ["2026-01", "2026-02"] else 0)
+    assert at_reads(sales, "early", month="2026-02") == [("revenue", ("2026-02",))]
+    assert at_reads(sales, "early", month="2026-03") == []
+    assert at_reads(sales, "late", month="2026-02") == []
+    assert at_reads(sales, "late", month="2026-04") == [("revenue", ("2026-04",))]
+
+
+def test_nested_branches_combine_their_guards(sales, payments):
+    sales.add_item("cost", ("month",))
+    sales.add_item("nested", ("region", "month"), formula=lambda revenue, cost, coords:
+                   revenue if coords["region"] == "/EU" else (cost if coords["month"] == "2026-01" else 0))
+    _, cost = patterns(sales, "nested")
+    assert cost.guard.cond[0] == "and"
+    assert at_reads(sales, "nested", region="/EU", month="2026-01") == [("revenue", ("2026-01",))]
+    assert at_reads(sales, "nested", region="/US", month="2026-01") == [("cost", ("2026-01",))]
+    assert at_reads(sales, "nested", region="/US", month="2026-02") == []
+    payments.add_item("rate", ("month",))
+    payments.add_item("q1", ("month",), formula=lambda rate, coords:          # pure functions of a date label
+                      rate if coords["month"].replace(day=1).month <= 3 and coords["month"].year == 2026 else 0)
+    assert payments.cell_reads("q1", month="2026-03-01") == [("rate", ("2026-03-01",))]
+    assert payments.cell_reads("q1", month="2026-04-01") == []
+
+
 # == the runtime-subset check (R11b) ==========================================
 
 def test_the_subset_check_is_on_in_the_test_suite():                       # AE5
