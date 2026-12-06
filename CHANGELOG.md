@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Open and date dimensions:** `add_dimension(name, open=True)` declares a dimension whose labels
+  arrive with the data: it may start empty, and `set_value` at a label it doesn't have adds the
+  label (recorded as `coords.add`, and not added if the value is refused). `dtype="date"` makes the
+  labels dates: a `datetime.date`, a `datetime` (its date) or `"YYYY-MM-DD"` is one label, kept as
+  `"YYYY-MM-DD"`, and another form such as `"14/03/2026"` is refused. Both are saved with the model.
+  Closed dimensions are unchanged.
+
 ## 0.5.0 — 2026-12-02
 
 - **Python 3.14 and 3.15:** `import tracemodel` failed on 3.14 (`module 'ast' has no attribute '_Unparser'`): formulas were written out through a private class of the standard library that 3.14 removed. They now go through the public `ast.unparse`, with the same saved text, and the tests run on 3.12 to 3.15. Nothing in the package may use a private name of `ast` again (a test checks).

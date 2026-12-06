@@ -78,11 +78,11 @@ def invert(op: Op) -> Op:
 
 def apply(model: Model, op: Op) -> None:
     """Make the change `op` records, through the verb that makes it, checked as that verb checks."""
-    from .model import _dimension_from_data, _formula_from_data, _spec_from_data, _value_from_data
+    from .model import _dimension_from_data, _dimension_kind, _formula_from_data, _spec_from_data, _value_from_data
 
     kind, key, old, new = op.kind, op.key, op.old, op.new
     if kind == "dimension.add":
-        model.add_dimension(key, _dimension_from_data(new), new.get("description"), new.get("attrs"))
+        model.add_dimension(key, _dimension_from_data(new), new.get("description"), new.get("attrs"), **_dimension_kind(new))
     elif kind == "dimension.update":
         model.update_dimension(key, description=new.get("description"), attrs=new.get("attrs"))
     elif kind == "dimension.remove":

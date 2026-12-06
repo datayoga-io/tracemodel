@@ -10,7 +10,7 @@ model = tm.Model()
 
 | Call | Does |
 | --- | --- |
-| `add_dimension(name, coords, description=None, attrs=None)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
+| `add_dimension(name, coords=(), description=None, attrs=None, *, open=False, dtype=None)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). `open=True` lets a list start empty and take labels from `set_value`; `dtype="date"` makes its labels dates (see Open and date dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
 | `update_dimension(name, *, description=..., attrs=...)` | Change a dimension's description or attrs (`None` clears); its labels don't change. Recorded as a `dimension.update` op, so it is versioned. |
 | `add_coords(name, entries)` | Appends labels to a dimension, e.g. forecast periods (entries as in Coord entries; a hierarchy path needs its parent). Items get the new cells, not entered. Checks given `tm.ANY` or `tm.filter_by_attrs(...)` for that dimension are re-expanded to cover the new labels; checks with listed labels keep them. Labels already there with the same entry are a no-op. Labels can't be reordered; `remove_coords` removes them. A time dimension takes the periods that continue it: `add_coords("month", tm.period_range("2027-01", periods=12))`. |
 | `remove_coords(name, labels)` | Removes labels, with the values entered at them. A time dimension loses periods from its end; a hierarchy path goes with its children. Checks over `tm.ANY` or `tm.filter_by_attrs(...)` shrink with the dimension. Refused, with nothing removed, while a formula reads a removed label by name or a check lists one in `coords`. |
@@ -85,6 +85,33 @@ falling back to the code (for a hierarchy, the last path segment), and `dim["Q1"
 read-only, or `{}`. A `Label` is a `str`, so it compares, hashes and prints as its code and goes
 wherever a label string does; `dim.labels` lists them. (`dim.description(label)` and
 `dim.attrs(label)` still work and warn: use the label.)
+
+## Open and date dimensions
+
+A dimension whose labels arrive with the data, such as suppliers or purchase dates, is declared
+open. It may start empty, and a value entered at a label it doesn't have adds the label, after the
+ones it has:
+
+```python
+model.add_dimension("supplier", open=True)
+model.add_dimension("purchase_date", open=True, dtype="date")
+model.add_item("amount", ("purchase_date", "supplier"))
+model.set_value("amount", {"purchase_date": "2026-01-05", "supplier": "supplier1"}, 100)
+model.dimensions["supplier"].coords   # ("supplier1",)
+```
+
+- A closed dimension (the default) still refuses a label it doesn't have with `UnknownCoord`, and
+  still needs at least one coord.
+- The label is added as `add_coords` adds it, recorded as a `coords.add` op before the
+  `value.set`, so it is versioned and undone with the value. If the value is refused, the label is
+  not added.
+- `dtype="date"` makes the labels dates. A label is given as a `datetime.date`, a
+  `datetime.datetime` (its date) or the text `"YYYY-MM-DD"`, and kept as that text, so
+  `date(2026, 3, 14)` and `"2026-03-14"` are one label. Any other form, such as `"14/03/2026"`,
+  raises `InvalidValue` in `set_value` and `get`, and `DefinitionError` in `add_dimension` and
+  `add_coords`. A date dimension may be open or closed.
+- Only a list of labels can be open or dated: a hierarchy and a time spine can't.
+- `open` and `dtype` are saved with the model, and `dim.open` and `dim.dtype` read them.
 
 ## Hierarchy
 
