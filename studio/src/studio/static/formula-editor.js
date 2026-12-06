@@ -32,7 +32,7 @@ var FormulaEditor = (function () {
     return loading;
   }
 
-  // What can be typed where: item names inside x['…'], dimension names after .sel( , and a dimension's labels after dim='.
+  // What can be typed where: item names after lambda (the formula's parameters: lambda revenue, cost: revenue - cost), dimension names after .sel( , and a dimension's labels after dim='.
   function complete(monaco) {
     monaco.languages.registerCompletionItemProvider('python', {
       triggerCharacters: ["'", '"', '(', ',', ' '],
@@ -41,7 +41,7 @@ var FormulaEditor = (function () {
         var word = model.getWordUntilPosition(pos);
         var range = { startLineNumber: pos.lineNumber, endLineNumber: pos.lineNumber, startColumn: word.startColumn, endColumn: word.endColumn };
         var K = monaco.languages.CompletionItemKind, out = [], m;
-        if (/x\[['"]\w*$/.test(before)) {
+        if (/lambda\s+(\w+\s*,\s*)*\w*$/.test(before)) {
           Object.keys(typeof ITEMS === 'object' ? ITEMS : {}).forEach(function (n) {
             out.push({ label: n, kind: K.Field, insertText: n, range: range, detail: ITEMS[n].description || '', documentation: ITEMS[n].kind === 'calc' ? 'calculated' : 'entered' });
           });

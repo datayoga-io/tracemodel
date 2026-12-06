@@ -281,10 +281,8 @@ class Studio:
                 values = sum(1 for labels in itertools.product(*(m.dimensions[d].coords for d in item.dims))
                              if _cell(m, item, dict(zip(item.dims, labels))).get("v") is not None
                              or _cell(m, item, dict(zip(item.dims, labels))).get("nil"))
-            needles = (f'["{name}"]', f"['{name}']")
-            readers = [i.name for i in m.items.values() if i.name != name and i.formula is not None
-                       and any(n in i.formula.source for n in needles)]
-            readers += [c.id for c in m.checks.values() if any(n in c.expect.source for n in needles)]
+            readers = [i.name for i in m.items.values() if i.name != name and i.formula is not None and name in i.formula.params]
+            readers += [c.id for c in m.checks.values() if name in c.expect.params]
             return {"values": values, "read_by": readers}
 
     def discard(self) -> None:

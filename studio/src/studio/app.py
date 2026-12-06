@@ -115,7 +115,7 @@ class ItemIn(BaseModel):
     ref: str | None = None        # the dimension a pointer points at
     unit: str = ""
     description: str = ""
-    formula: str = ""             # "lambda x: ..." for a calculated item
+    formula: str = ""             # "lambda revenue, cost: revenue - cost" for a calculated item
 
 
 class ItemPatch(BaseModel):

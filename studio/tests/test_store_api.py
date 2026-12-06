@@ -213,7 +213,7 @@ def test_failing_checks_and_the_commits_are_what_the_store_holds(tmp_path):
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_check("positive", "lambda x: x['a'] > 0", coords={"t": "Q2"}, description="a stays above zero")
+    m.add_check("positive", "lambda a: a > 0", coords={"t": "Q2"}, description="a stays above zero")
     m.set_value("a", {"t": "Q1"}, 1, {"document": "Doc"})
     m.set_value("a", {"t": "Q2"}, -3, {"document": "Doc"})
     with PersistentStore(tmp_path / "c.sqlite", write=True) as w:

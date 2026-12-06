@@ -87,53 +87,55 @@ ENTERED: list[tuple[str, tuple[str, ...], Any, str, str]] = [
 # A line's project, found through its engagement: used by the date and the amount.
 # The lambdas are the model's formulas: their source is what the grid shows.
 FORMULAS: dict[str, tuple[Callable[..., Any], tuple[str, ...], Any, str, str]] = {
-    "area_total": (lambda x: x["unit_count"] * x["area_per_unit"],
+    "area_total": (lambda unit_count, area_per_unit: unit_count * area_per_unit,
                    ("project", "unit_type"), "float", "sqm", "Floor area of all the units of a type"),
-    "sale_value": (lambda x: x["area_total"] * x["price_per_sqm"],
+    "sale_value": (lambda area_total, price_per_sqm: area_total * price_per_sqm,
                    ("project", "unit_type"), "float", "thousands", "What the units of a type sell for"),
     "payment_date": (
-        lambda x: x["milestone_date"].sel(
-            project=x["engagement_project"].sel(engagement=x["line_engagement"]),
-            milestone=x["date_milestone"]) + x["date_offset_days"] * timedelta(days=1),  # noqa: F821 - the formula sandbox provides it
+        lambda milestone_date, engagement_project, line_engagement, date_milestone, date_offset_days: milestone_date.sel(
+            project=engagement_project.sel(engagement=line_engagement),
+            milestone=date_milestone) + date_offset_days * timedelta(days=1),  # noqa: F821 - the formula sandbox provides it
         ("line",), "date", "", "The line's milestone date in its project, plus the offset"),
     "payment_amount": (
-        lambda x: (
-            x["price_rate"] if x["price_basis"] == "fixed"
-            else x["price_rate"] * sum(
-                x["area_total"].sel(project=x["engagement_project"].sel(engagement=x["line_engagement"]), unit_type=u)
-                for u in x.labels("unit_type") if x["unit_use"].sel(unit_type=u) == "residential")
-            if x["price_basis"] == "per_sqm_residential"
-            else x["price_rate"] * sum(
-                x["area_total"].sel(project=x["engagement_project"].sel(engagement=x["line_engagement"]), unit_type=u)
-                for u in x.labels("unit_type") if x["unit_use"].sel(unit_type=u) == "retail")
-            if x["price_basis"] == "per_sqm_retail"
-            else x["price_rate"] / 100 * sum(
-                x["sale_value"].sel(project=x["engagement_project"].sel(engagement=x["line_engagement"]), unit_type=u)
-                for u in x.labels("unit_type"))
-            if x["price_basis"] == "pct_of_sales"
+        lambda price_basis, price_rate, area_total, sale_value, unit_use, engagement_project, line_engagement: (
+            price_rate if price_basis == "fixed"
+            else price_rate * sum(
+                area_total.sel(project=engagement_project.sel(engagement=line_engagement), unit_type=u)
+                for u in area_total.labels("unit_type") if unit_use.sel(unit_type=u) == "residential")
+            if price_basis == "per_sqm_residential"
+            else price_rate * sum(
+                area_total.sel(project=engagement_project.sel(engagement=line_engagement), unit_type=u)
+                for u in area_total.labels("unit_type") if unit_use.sel(unit_type=u) == "retail")
+            if price_basis == "per_sqm_retail"
+            else price_rate / 100 * sum(
+                sale_value.sel(project=engagement_project.sel(engagement=line_engagement), unit_type=u)
+                for u in sale_value.labels("unit_type"))
+            if price_basis == "pct_of_sales"
             else None),
         ("line",), "float", "thousands", "What the line pays, by its price term"),
     "engagement_amount": (
-        lambda x: sum(x["payment_amount"].sel(line=ln) for ln in x.labels("line")
-                      if x["line_engagement"].sel(line=ln) == x.coords["engagement"]),
+        lambda payment_amount, line_engagement, coords: sum(
+            payment_amount.sel(line=ln) for ln in payment_amount.labels("line")
+            if line_engagement.sel(line=ln) == coords["engagement"]),
         ("engagement",), "float", "thousands", "The amounts of the engagement's lines, added up"),
     "contract_committed": (
-        lambda x: sum(x["engagement_amount"].sel(engagement=e) for e in x.labels("engagement")
-                      if x["engagement_contract"].sel(engagement=e) == x.coords["contract"]),
+        lambda engagement_amount, engagement_contract, coords: sum(
+            engagement_amount.sel(engagement=e) for e in engagement_amount.labels("engagement")
+            if engagement_contract.sel(engagement=e) == coords["contract"]),
         ("contract",), "float", "thousands", "The amounts of the contract's engagements, across projects"),
 }
 
 CHECKS: list[tuple[str, Callable[..., Any], str, str]] = [
     ("lines_have_terms",
-     lambda x: x["price_rate"] >= 0 and x["date_offset_days"] > -10000 and bool(x["date_milestone"])
-     and bool(x["price_basis"]) and bool(x["line_engagement"]),
+     lambda price_rate, date_offset_days, date_milestone, price_basis, line_engagement: price_rate >= 0
+     and date_offset_days > -10000 and bool(date_milestone) and bool(price_basis) and bool(line_engagement),
      "line", "every payment line has a date term and a price term"),
     ("milestones_dated",
-     lambda x: x["milestone_date"].sel(project=x["engagement_project"].sel(engagement=x["line_engagement"]),
-                                       milestone=x["date_milestone"]) >= "2000-01-01",
+     lambda milestone_date, engagement_project, line_engagement, date_milestone: milestone_date.sel(
+         project=engagement_project.sel(engagement=line_engagement), milestone=date_milestone) >= "2000-01-01",
      "line", "every milestone a line depends on has a date"),
     ("within_contract_value",
-     lambda x: x["contract_committed"] <= x["contract_value"],
+     lambda contract_committed, contract_value: contract_committed <= contract_value,
      "contract", "what a contract's engagements commit is no more than the contract value"),
 ]
 

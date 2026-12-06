@@ -59,7 +59,7 @@ def test_the_model_lists_dimensions_items_checks_and_views(client):
     pointer = body["items"]["line_engagement"]
     assert pointer["dtype"] == "ref" and pointer["ref"] == "engagement" and pointer["kind"] == "entered"
     amount = body["items"]["payment_amount"]
-    assert amount["kind"] == "calc" and amount["formula"].startswith("lambda x:") and amount["dims"] == ["line"]
+    assert amount["kind"] == "calc" and amount["formula"].startswith("lambda ") and amount["dims"] == ["line"]
     assert body["items"]["milestone_date"]["dtype"] == "date"
     assert body["dimensions"]["unit_type"]["title"] == "Unit type" and body["dimensions"]["project"]["title"] == "Project"
     assert body["items"]["site_area"]["description"] == "Site area"   # the name the grid shows
@@ -236,7 +236,7 @@ def test_removing_a_row_says_what_it_takes_and_what_stops_it(client):
 def test_a_column_is_added_as_an_item_and_calculated_from_others(client):
     r = post(client, "/api/items", {"name": "area_gross", "dims": ["project", "unit_type"], "dtype": "float",
                                     "unit": "sqm", "description": "Floor area with 10% for walls",
-                                    "formula": 'lambda x: x["area_total"] * 1.1'})
+                                    "formula": 'lambda area_total: area_total * 1.1'})
     assert r.status_code == 200
     item = client.get("/api/model").json()["items"]["area_gross"]
     assert item["kind"] == "calc" and item["unit"] == "sqm" and item["dims"] == ["project", "unit_type"]
@@ -246,7 +246,7 @@ def test_a_column_is_added_as_an_item_and_calculated_from_others(client):
 
 def test_a_column_that_cannot_be_made_says_why(client):
     assert post(client, "/api/items", {"name": "price_rate", "dims": ["line"]}).status_code == 422
-    r = post(client, "/api/items", {"name": "bad", "dims": ["line"], "formula": 'lambda x: x["nothing"]'})
+    r = post(client, "/api/items", {"name": "bad", "dims": ["line"], "formula": 'lambda nothing: nothing'})
     assert r.status_code == 422 and "nothing" in r.json()["detail"]
     assert post(client, "/api/items", {"name": "p", "dims": ["line"], "dtype": "ref", "ref": "nowhere"}).status_code == 422
 
@@ -265,9 +265,9 @@ def test_a_column_is_changed_or_removed_only_when_nothing_reads_it(client):
 
 
 def test_a_formula_can_be_replaced_or_removed(client):
-    assert client.patch("/api/items/area_total", json={"formula": 'lambda x: x["unit_count"] * x["area_per_unit"] + 1'}).status_code == 200
+    assert client.patch("/api/items/area_total", json={"formula": 'lambda unit_count, area_per_unit: unit_count * area_per_unit + 1'}).status_code == 200
     assert cells(client)["cells"]["area_total"]["PA|Studio"]["v"] == 701
-    assert client.patch("/api/items/area_total", json={"formula": "lambda x: x['nothing']"}).status_code == 422
+    assert client.patch("/api/items/area_total", json={"formula": "lambda nothing: nothing"}).status_code == 422
     assert cells(client)["cells"]["area_total"]["PA|Studio"]["v"] == 701  # the refused one changed nothing
 
 

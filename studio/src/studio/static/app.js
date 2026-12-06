@@ -1209,7 +1209,7 @@ function openEditItem(name) {
 function openEditFormula(name) {
   var it = ITEMS[name], ed = null;
   openDialog('Formula of ' + name, '<form id="dlg-form" class="dlg-form dlg-wide"><div class="fld"><span>Formula</span><div id="f-formula-host"></div>' +
-    '<small>Clear it to make the column entered. The model checks the formula before it changes anything. Type <span class="num">x[\'</span> for the items, <span class="num">.sel(</span> for dimensions.</small></div>' +
+    '<small>Clear it to make the column entered. The model checks the formula before it changes anything. Name the items it reads: <span class="num">lambda revenue, cost: revenue - cost</span>; <span class="num">.sel(</span> fixes a dimension.</small></div>' +
     '<div class="notice" id="dlg-err" hidden></div><div class="dlg-actions"><button type="button" class="btn" data-dlg-cancel>Cancel</button><button type="submit" class="btn primary" disabled>Save formula</button></div></form>',
     function (root) {
       var save = root.querySelector('button[type=submit]');

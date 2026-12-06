@@ -251,7 +251,7 @@ def test_comment_requires_a_note(page):
 
 
 # == the formula editor ==
-NEW_FORMULA = "lambda x: x['price_rate'] * 2"
+NEW_FORMULA = "lambda price_rate: price_rate * 2"
 
 
 def formula_of(page, item):
