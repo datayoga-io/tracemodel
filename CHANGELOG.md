@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **A new label of an open dimension costs the same however many it has:** `set_value` appends
+  it in place instead of building the dimension again, so entering facts one at a time no longer
+  slows as labels pile up: 100,000 facts over 10,000 dates and 1,000 suppliers took over three
+  minutes, and now take under a second. Its `coords.add` op holds only the labels it appends,
+  `{"name": "supplier", "append": ["supplier9"]}` as `new` and `{"name": "supplier"}` as `old`,
+  rather than the whole dimension before and after; its inverse, a `coords.remove` with the labels
+  in `old`, takes them away. A `coords.add` recorded with the whole dimension, in a log or a list of
+  ops written earlier, still applies and undoes.
+
 - **Recalculation follows the lineage:** a new line, a cleared one, or a new label of an open
   dimension no longer forgets every calculated cell. The model finds the cells it reaches from
   their formulas' read patterns: adding `supplier1`'s line dated 2026-03-14 recalculates only
