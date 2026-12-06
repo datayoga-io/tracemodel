@@ -14,8 +14,8 @@ def repo():
     m.add_dimension("term", ["T1", "T2"])
     m.add_item("price", ("term",))
     m.add_item("qty", ("term",))
-    m.add_item("revenue", ("term",), formula=lambda x: x["price"] * x["qty"])
-    m.add_item("total", (), formula=lambda x: x["revenue"]["T1"] + x["revenue"]["T2"])
+    m.add_item("revenue", ("term",), formula=lambda price, qty: price * qty)
+    m.add_item("total", (), formula=lambda revenue: revenue.sel(term="T1") + revenue.sel(term="T2"))
     with m.transaction():
         for t in ("T1", "T2"):
             m.set_value("price", {"term": t}, 10.0, SRC)
@@ -36,7 +36,7 @@ def test_entered_values_and_definitions(repo):
     m.set_value("qty", {"term": "T1"}, 40.0, SRC)
     m.clear_value("qty", {"term": "T2"})
     m.update_item("price", attrs={"scale": "thousands"})
-    m.add_check("POS", coords={"term": tm.ANY}, expect=lambda x: x["price"] > 0)
+    m.add_check("POS", coords={"term": tm.ANY}, expect=lambda price: price > 0)
     m.add_coords("term", ["T3"])
     repo.commit("what if")
     d = repo.diff("main", "what-if")
@@ -59,7 +59,7 @@ def test_calculated_cells_that_moved_and_why(repo):
 
 
 def test_a_formula_change_is_why(repo):
-    repo.model.set_formula("revenue", lambda x: x["price"] * x["qty"] * 1.17)
+    repo.model.set_formula("revenue", lambda price, qty: price * qty * 1.17)
     d = repo.diff("main", calculated=True)
     assert [c.target for c in d.of("calc")] == ["calc:revenue[term=T1]", "calc:revenue[term=T2]", "calc:total[]"]
     assert all(c.because == ("item:revenue",) for c in d.of("calc"))

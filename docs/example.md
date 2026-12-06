@@ -30,8 +30,8 @@ model.add_item("stores", dims=("period",), dtype=int, attrs={"units": "stores"})
 # 3. Data quality: total revenue equals north plus south, in every period
 model.add_check("DQ-1",
     coords={"period": tm.ANY},
-    expect=lambda x: abs(
-        x["revenue"]["/"] - (x["revenue"]["/north"] + x["revenue"]["/south"])
+    expect=lambda revenue: abs(
+        revenue.sel(region="/") - (revenue.sel(region="/north") + revenue.sel(region="/south"))
     ) <= 0.5,                                  # within 0.5 (USD thousands) for rounding
     description="Total revenue = North + South",
 )

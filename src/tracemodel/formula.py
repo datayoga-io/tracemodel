@@ -1,5 +1,5 @@
-"""Formulas and checks: a lambda of the cell, `lambda x: max(0, 25_000 - x["cash"])`, or one that names its
-inputs, `lambda revenue, cost: revenue - cost` (the model resolves the names: items, aliases, `coords`).
+"""Formulas and checks: a lambda that names its inputs, `lambda revenue, cost: revenue - cost` (the model resolves
+the names: items, aliases, and `coords`, the cell's labels).
 
 A formula is its source text. A function is turned into its lambda's source, so the code that
 runs in the session is the code that runs after `tm.load`; the function itself is never called.
@@ -51,7 +51,7 @@ WALK_STEPS = 200_000  # steps to find a formula's reads when it is added
 # == comparisons and arithmetic, as they run ==================================
 
 class CellValue:
-    """The base of `x` (cellfn.Bound): a cell whose value is read on demand, with _get()."""
+    """The base of an input (cellfn.ItemArg): a cell whose value is read on demand, with _get()."""
 
     __slots__ = ()
 
@@ -60,7 +60,7 @@ class CellValue:
 
 
 def _value(v: Any) -> Any:
-    """A cell (x["a"]) as its value, read now; anything else as it is."""
+    """A cell (an input, `revenue`) as its value, read now; anything else as it is."""
     return v._get() if isinstance(v, CellValue) else v
 
 
@@ -402,7 +402,7 @@ def _parse(source: str, what: str) -> ast.Lambda:
     except (MemoryError, RecursionError):
         raise DefinitionError(f"{what} is nested too deeply to read; split it into items") from None
     except SyntaxError as e:
-        hint = "; a formula is one lambda, e.g. 'lambda x: x[\"revenue\"] * 0.6'" if text.startswith("def ") else ""
+        hint = "; a formula is one lambda, e.g. 'lambda revenue: revenue * 0.6'" if text.startswith("def ") else ""
         raise DefinitionError(f"{what} {text!r}: {e.msg}{hint}") from None
     depth, stack = 0, [(tree, 0)]
     while stack:  # without recursion: a deep tree is what this guards against
@@ -412,31 +412,30 @@ def _parse(source: str, what: str) -> ast.Lambda:
             raise DefinitionError(f"{what} is nested more than {MAX_DEPTH} levels deep; split it into items")
         stack.extend((c, d + 1) for c in ast.iter_child_nodes(node))
     if not isinstance(tree.body, ast.Lambda):
-        raise DefinitionError(f"{what} {text!r} must be a lambda, e.g. 'lambda x: x[\"revenue\"] * 0.6'")
+        raise DefinitionError(f"{what} {text!r} must be a lambda, e.g. 'lambda revenue: revenue * 0.6'")
     return tree.body
 
 
 def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> tuple[str, ...]:
-    """Check the lambda against the allow-list; returns its parameters without a default: the cell (x), or
-    the inputs it names (items, aliases, coords; the model resolves them)."""
+    """Check the lambda against the allow-list; returns its parameters without a default: the inputs it names
+    (items, aliases, coords; the model resolves them)."""
 
     def fail(n: ast.AST, why: str) -> DefinitionError:
         return DefinitionError(f"{what} {text!r}: {why} ({ast.unparse(n)!r})")
 
     args = node.args
     if args.vararg or args.kwarg:
-        raise fail(node.args, "a formula names its inputs (lambda revenue, cost: ...) or takes the cell, x; "
-                              "not *args or **kwargs")
+        raise fail(node.args, "a formula names its inputs (lambda revenue, cost: ...), not *args or **kwargs")
     positional = [*args.posonlyargs, *args.args]
     required = positional[:len(positional) - len(args.defaults)]
     if not required:
         raise fail(node.args, "a formula names the items it reads, e.g. lambda revenue, cost: revenue - cost "
-                              "(or takes exactly one argument, x, the cell)")
+                              "(lambda coords: ... for one that reads only the cell's labels)")
     if any(d is None for d in args.kw_defaults):
         raise fail(node.args, "an argument after * needs a default (k=k); name inputs before it")
-    if len(required) > 1 and "x" in {a.arg for a in required}:
-        raise fail(node.args, "x is the cell: a formula takes exactly one argument, x, or names the items it reads, "
-                              "e.g. lambda revenue, cost: revenue - cost (alias an item named x with aliases=)")
+    if [a.arg for a in required] == ["x"] and not args.kwonlyargs:
+        raise DefinitionError(f"{what} {text!r}: formulas name their inputs: lambda revenue, cost: revenue - cost"
+                              f"{_signature_hint(node)}")
     if len({a.arg for a in required}) != len(required):
         raise fail(node.args, "an input is named twice")
     params = {a.arg for a in [*positional, *args.kwonlyargs]}
@@ -454,7 +453,7 @@ def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> tu
             case ast.Name(id=name) if name.startswith("_") and name != "_":  # _ alone: a value not used
                 raise fail(n, f"names starting with _ aren't allowed ({name})")
             case ast.Name(id=name, ctx=ast.Load()) if name not in bound and name not in env and name not in BUILTINS:
-                raise fail(n, f"{name!r} isn't defined; a formula reads cells through x, e.g. x[{name!r}]")
+                raise fail(n, f"{name!r} isn't defined; a formula names the items it reads, e.g. lambda {name}: ...")
             case ast.Attribute(attr=attr) if attr.startswith("_"):
                 raise fail(n, f"attributes starting with _ aren't allowed (.{attr})")
             case ast.Constant(value=v) if not (v is None or isinstance(v, (bool, int, float, str))):
@@ -476,6 +475,43 @@ def _check(node: ast.Lambda, text: str, env: Mapping[str, Any], what: str) -> tu
         if not isinstance(d, (ast.Constant, ast.Name)):
             raise fail(d, "a default value must be a constant or a name (k=k)")
     return tuple(a.arg for a in required)
+
+
+def _signature_hint(node: ast.Lambda) -> str:
+    """For a lambda of x that reads items only as x['name'] (and its labels as x.coords): "; write" the same formula
+    in the signature form, e.g. "; write lambda revenue, cost: revenue - cost". Empty when it does more with x."""
+    names: list[str] = []
+    coords = False
+    if node.args.defaults or node.args.kwonlyargs:
+        return ""  # x with k=k: the defaults stay as they are written
+    if any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Subscript) and isinstance(n.value.value, ast.Name)
+           and n.value.value.id == "x" for n in ast.walk(node.body)):
+        return ""  # x['sales']['/a'] picks a label of any dim: which one, only the model knows
+
+    class Rewrite(ast.NodeTransformer):
+        def visit_Subscript(self, n: ast.Subscript) -> ast.AST:
+            if isinstance(n.value, ast.Name) and n.value.id == "x" and isinstance(n.slice, ast.Constant) \
+                    and isinstance(n.slice.value, str) and n.slice.value.isidentifier() \
+                    and not keyword.iskeyword(n.slice.value) and n.slice.value not in ("x", "coords"):
+                if n.slice.value not in names:
+                    names.append(n.slice.value)
+                return ast.copy_location(ast.Name(n.slice.value, ast.Load()), n)
+            return self.generic_visit(n)
+
+        def visit_Attribute(self, n: ast.Attribute) -> ast.AST:
+            nonlocal coords
+            if isinstance(n.value, ast.Name) and n.value.id == "x" and n.attr == "coords":
+                coords = True
+                return ast.copy_location(ast.Name("coords", ast.Load()), n)
+            return self.generic_visit(n)
+
+    body = Rewrite().visit(copy.deepcopy(node.body))
+    used = {n.id for n in ast.walk(body) if isinstance(n, ast.Name)}
+    params = names + (["coords"] if coords else [])
+    if "x" in used or not params or {n.id for n in ast.walk(node.body) if isinstance(n, ast.Name)} & set(params):
+        return ""  # x does more than name items, or an input's name is already a name in the formula
+    args = ast.arguments(posonlyargs=[], args=[ast.arg(p) for p in params], kwonlyargs=[], kw_defaults=[], defaults=[])
+    return f"; write {unparse(ast.fix_missing_locations(ast.Lambda(args, body)))}"
 
 
 class _Policy(RestrictingNodeTransformer):
@@ -538,7 +574,7 @@ def _check_env(env: Mapping[str, Any], what: str, text: str) -> dict[str, Any]:
                 or name.startswith("_") or name in BUILTINS):
             raise DefinitionError(f"{what} {text!r}: {name!r} can't be a name a formula uses")
         if not _env_ok(value):
-            hint = ("; read cells through x instead, e.g. x['revenue']"
+            hint = ("; name the item as an input instead, e.g. lambda revenue: revenue * 0.6"
                     if type(value).__module__.startswith("tracemodel") else "")
             shown = repr(value) if len(repr(value)) <= 60 else f"a {type(value).__name__}"
             raise DefinitionError(
@@ -562,7 +598,7 @@ def env_to_data(env: Mapping[str, Any]) -> dict[str, Any]:
 
 def env_from_data(data: Mapping[str, Any], what: str) -> dict[str, Any]:
     """Saved closure values back as values. Old files may name the model, an expression or a
-    module: the model and expressions are refused (x reads cells), math is built in."""
+    module: the model and expressions are refused (a formula names the items it reads), math is built in."""
 
     def one(name: str, v: Any) -> Any:
         if isinstance(v, list):
@@ -575,7 +611,7 @@ def env_from_data(data: Mapping[str, Any], what: str) -> dict[str, Any]:
                 raise DefinitionError(
                     f"{what}: the saved formula uses {name!r}, "
                     f"{'the model' if key == '$model' else 'a module' if key == '$module' else 'an expression'}; "
-                    "a formula reads cells through x, e.g. x['revenue']. Rewrite it as a lambda of x")
+                    "a formula names the items it reads: rewrite it as lambda revenue, cost: revenue - cost")
         if isinstance(v, dict):
             return {k: one(name, x) for k, x in v.items()}
         return v
@@ -629,17 +665,16 @@ class Uncompiled(FormulaBase):
 
 
 class Formula(FormulaBase):
-    """A checked, compiled lambda of the cell. `repr(f)` is its body, `f.source` the lambda, both
-    on one line as Python writes them (x['revenue'], single quotes)."""
+    """A checked, compiled lambda that names its inputs. `repr(f)` is its body, `f.source` the lambda, both
+    on one line as Python writes them (single quotes)."""
 
     runnable = True
 
     def __init__(self, source: str, env: Mapping[str, Any] | None = None, what: str = "formula"):
         node = _parse(source, what)
-        self.source = unparse(node)  # one line, as saved: lambda x: x['revenue'] * 0.6
+        self.source = unparse(node)  # one line, as saved: lambda revenue: revenue * 0.6
         self.env = _check_env(dict(env or {}), what, self.source)
-        self.params = _check(node, self.source, self.env, what)  # ("x",), or the inputs it names: ("revenue", "coords")
-        self.param = self.params[0]
+        self.params = _check(node, self.source, self.env, what)  # the inputs it names: ("revenue", "coords")
         self.node = node
         self.body = unparse(node.body)
         self._budget = _Budget()
@@ -698,7 +733,7 @@ class Formula(FormulaBase):
             return cls(value, None, what)
         if callable(value):
             return cls.from_function(value, what)
-        raise DefinitionError(f"{what} must be a lambda, e.g. lambda x: x['revenue'] * 0.6; got {value!r}")
+        raise DefinitionError(f"{what} must be a lambda, e.g. lambda revenue: revenue * 0.6; got {value!r}")
 
     @classmethod
     def from_function(cls, fn: Callable[..., Any], what: str = "formula") -> Formula:
@@ -706,13 +741,13 @@ class Formula(FormulaBase):
 
         if getattr(fn, "__name__", None) != "<lambda>" and inspect.isfunction(fn):
             raise DefinitionError(
-                f"{what} {fn.__name__}(): a formula is one lambda, e.g. lambda x: max(0, x['a'] - x['b']); "
+                f"{what} {fn.__name__}(): a formula is one lambda, e.g. lambda a, b: max(0, a - b); "
                 "a def can't be saved")
         source = _function_source(fn)
         if source is None:
             raise DefinitionError(
                 f"{what} {fn!r}: its source isn't available (was it typed at a plain python prompt or "
-                "built with exec?); pass the source text instead, e.g. 'lambda x: x[\"a\"] * 2'")
+                "built with exec?); pass the source text instead, e.g. 'lambda a: a * 2'")
         node = _parse(source, what)
         return cls(source, _closure_values(fn, node, source, what), what)
 

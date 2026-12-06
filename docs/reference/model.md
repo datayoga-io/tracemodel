@@ -15,11 +15,11 @@ model = tm.Model()
 | `add_coords(name, entries)` | Appends labels to a dimension, e.g. forecast periods (entries as in Coord entries; a hierarchy path needs its parent). Items get the new cells, not entered. Checks given `tm.ANY` or `tm.filter_by_attrs(...)` for that dimension are re-expanded to cover the new labels; checks with listed labels keep them. Labels already there with the same entry are a no-op. Labels can't be reordered; `remove_coords` removes them. A time dimension takes the periods that continue it: `add_coords("month", tm.period_range("2027-01", periods=12))`. |
 | `remove_coords(name, labels)` | Removes labels, with the values entered at them. A time dimension loses periods from its end; a hierarchy path goes with its children. Checks over `tm.ANY` or `tm.filter_by_attrs(...)` shrink with the dimension. Refused, with nothing removed, while a formula reads a removed label by name or a check lists one in `coords`. |
 | `remove_dimension(name)` | Removes a dimension that no item uses; raises `DefinitionError` naming the items that do. |
-| `add_item(name, dims, dtype=float, attrs=None, formula=None, description=None, aliases=None)` | `dims`: tuple of declared dimension names. `dtype`: `int`, `float`, `str`, `bool`, `date` or `datetime` (as types or names; see Text, Yes/no and Dates). `attrs`: free-form dict; `units` and `scale` are shown in tables. By convention `period_type` is `"duration"` (a flow over the period) or `"instant"` (a balance at its end), for whoever reads the model; the library doesn't act on it. `formula`: a lambda of `x`, or one that names its inputs (`lambda revenue, cost: ...`), or its source text, that calculates the item's cells (see Formulas). `aliases`: `{"sales": "net_sales"}` lets this item's formulas name an item differently (see Formulas that name their inputs). `description`: the item's title as people read it, e.g. the caption the source prints ("Lease-related assets and liabilities"), as a dimension label has one; `name` stays the code formulas use. Re-adding an identical item is a no-op. |
+| `add_item(name, dims, dtype=float, attrs=None, formula=None, description=None, aliases=None)` | `dims`: tuple of declared dimension names. `dtype`: `int`, `float`, `str`, `bool`, `date` or `datetime` (as types or names; see Text, Yes/no and Dates). `attrs`: free-form dict; `units` and `scale` are shown in tables. By convention `period_type` is `"duration"` (a flow over the period) or `"instant"` (a balance at its end), for whoever reads the model; the library doesn't act on it. `formula`: a lambda that names its inputs (`lambda revenue, cost: ...`), or its source text, that calculates the item's cells (see Formulas). `aliases`: `{"sales": "net_sales"}` lets this item's formulas name an item differently (see Inputs and `coords` in Formulas). `description`: the item's title as people read it, e.g. the caption the source prints ("Lease-related assets and liabilities"), as a dimension label has one; `name` stays the code formulas use. Re-adding an identical item is a no-op. |
 | `set_formula(name, formula)` | Changes an item's formula; `None` removes it. Values entered over it stay. Checked as `add_item` checks a formula; a refused formula changes nothing. |
 | `update_item(name, *, attrs=..., description=...)` | Changes an item's attrs or description; an argument not given is kept. Dims and dtype don't change: remove the item and add it again. |
 | `remove_item(name)` | Removes an item with its values. Refused, with nothing removed, while a formula or a check reads it; in a transaction, checked at commit, so items that read each other can go together. |
-| `add_check(id, expect, coords=None, description=None, severity="error")` | `expect`: a lambda of `x`, or its source text, that returns `True` or `False` (see Data quality). `coords`: `{dim: tm.ANY \| tm.filter_by_attrs(...) \| label \| [labels]}` — the check runs once per combination. Every dimension a cell it reads leaves open must appear here, and every dimension here must be left open by some cell (otherwise `DefinitionError`). When every cell fixes all its coords, omit `coords`: the check runs once. `severity`: `"error"` or `"warning"`; a failing warning is reported but doesn't make `report.ok` false. An existing `id` is replaced. |
+| `add_check(id, expect, coords=None, description=None, severity="error")` | `expect`: a lambda that names its inputs, or its source text, that returns `True` or `False` (see Data quality). `coords`: `{dim: tm.ANY \| tm.filter_by_attrs(...) \| label \| [labels]}` — the check runs once per combination. Every dimension a cell it reads leaves open must appear here, and every dimension here must be left open by some cell (otherwise `DefinitionError`). When every cell fixes all its coords, omit `coords`: the check runs once. `severity`: `"error"` or `"warning"`; a failing warning is reported but doesn't make `report.ok` false. An existing `id` is replaced. |
 | `remove_check(id)` | Removes a check. |
 | `model[item]` | The item's cells, to show as a table; see Selecting and showing cells. |
 | `model.item(name)` | The declared `Item`; raises `UnknownItem`. |
@@ -33,19 +33,19 @@ model = tm.Model()
 | `Dimension` | `name`, `coords` (tuple of labels), `hierarchy` (the `tm.Hierarchy`, or `None` for a plain list), `description(label)`, `attrs(label)` |
 | `Item` | `name`, `dims`, `dtype`, `attrs`, `formula` (or `None`), `unit_label` (`units` and `scale` joined) |
 | `Check` | `id`, `expect` (a `tm.Formula`), `coords` (dim → labels it runs over), `description`, `severity`, `runs()` (the coords of each run) |
-| `Formula` | `source` (`"lambda x: x['revenue'] * 0.6"`), `env` (the closure values it uses), `repr()` (its body); `tm.Formula("lambda x: ...")` checks and compiles one |
+| `Formula` | `source` (`"lambda revenue: revenue * 0.6"`), `env` (the closure values it uses), `repr()` (its body); `tm.Formula("lambda coords: ...")` checks and compiles one |
 
 **Values**
 
 | Call | Does |
 | --- | --- |
-| `set_value(line_item, coords, value, source=None)` | `coords` must give exactly one declared label for each of the item's dims. `value` must match the item's `dtype` (`int` items reject non-integers; `str` items take text; date items take a date or an ISO string), or `tm.NIL` (see below), or a lambda (or its text, `"lambda x: ..."`, except on a `str` item, where text is the value): a formula for this one cell (see Formulas). `source`: optional, see Source. The last write wins: setting a cell again replaces its value and source, and the old ones are kept in the entry's `history`. |
+| `set_value(line_item, coords, value, source=None)` | `coords` must give exactly one declared label for each of the item's dims. `value` must match the item's `dtype` (`int` items reject non-integers; `str` items take text; date items take a date or an ISO string), or `tm.NIL` (see below), or a lambda (or its text, `"lambda cost: ..."`, except on a `str` item, where text is the value): a formula for this one cell (see Formulas). `source`: optional, see Source. The last write wins: setting a cell again replaces its value and source, and the old ones are kept in the entry's `history`. |
 | `clear_value(line_item, coords)` | Removes a cell's entered value, so it is not entered again (unlike `tm.NIL`, which says the source shows nothing). On a formula item, the item's formula calculates the cell again. |
 | `get(line_item, **coords)` | The value at full coords: a number, or a date for a date item (0 for a nil cell; `tm.NIL` for a nil date). |
 | `entry(line_item, **coords)` | With full coords: an `Entry` (`value`, `source`, `history`). With fewer coords: a `Table` of matching entries. |
 | `cells(items=None, /, **coords)` | Many cells at once, one row each (`item`, `coords`, `value`, `kind`, `source`), as a `Table`. `coords` fixes some dims (an item's other dims run over all their labels); `items` names the items (default: every item that has all the dims in `coords`). `model.cells(use="offices")` reads every item at that label. `kind` is `entered`, `calculated` or `missing`; a cell with no value is `missing` (value `None`) and does not raise. |
 | `table(line_item)` | The item as a grid: `period` across (if the item has it), other dims down. Cells not entered are blank; nil cells show `—`. |
-| `evaluate(formula)` | Runs a lambda of `x` for every combination of the dims its cells leave open, e.g. `model.evaluate(lambda x: x["revenue"] - x["cost"])`: a `Table`, or a number when no dim is open. |
+| `evaluate(formula)` | Runs a lambda for every combination of the dims its cells leave open, e.g. `model.evaluate(lambda revenue, cost: revenue - cost)`: a `Table`, or a number when no dim is open. |
 | `precedents(line_item, deep=False, **coords)` / `dependents(...)` | What a cell's formula can read, and what can read the cell; see Tracing. |
 | `check()` | Runs every check; returns a `Report`. |
 | `transaction()` | Groups changes; see Transactions. |
@@ -138,16 +138,16 @@ model["revenue"].sel(region="/north", period="Q1")
 model["revenue"]["/"].lag("period")              # each period's previous one; the first shows blank
 ```
 
-To compute with cells, write a lambda of `x` (see Formulas); `model.evaluate` runs one for
+To compute with cells, write a lambda that names its inputs (see Formulas); `model.evaluate` runs one for
 every combination of the dims its cells leave open, as xarray broadcasts by dimension name:
 
 ```python
-model.evaluate(lambda x: x["revenue"] / x["revenue"]["/"])     # each region's share, by region and period
-model.evaluate(lambda x: x["revenue"]["/"] / x["stores"])      # revenue per store, by period
+model.evaluate(lambda revenue: revenue / revenue.sel(region="/"))     # each region's share, by region and period
+model.evaluate(lambda revenue, stores: revenue.sel(region="/") / stores)      # revenue per store, by period
 ```
 
 Arithmetic on `model["revenue"]` itself raises `DefinitionError`, with the lambda to write:
-`model["revenue"] * 0.6` says `formula=lambda x: x['revenue'] * 0.6`.
+`model["revenue"] * 0.6` says `formula=lambda revenue: revenue * 0.6`.
 
 **Earlier and later labels.** `lag` and `lead` (named as in SQL's window functions) read the
 same item a number of labels earlier or later along a plain dimension; `shift` is the
@@ -155,9 +155,9 @@ xarray / pandas spelling of the same thing.
 
 | Write | Reads |
 | --- | --- |
-| `x.lag("period")`, `x.lag("period", 2)` | the previous period, two periods back |
-| `x.lead("period")` | the next period |
-| `x.shift(period=1)`, `x.shift(period=-1)` | the same as `lag` and `lead` |
+| `revenue.lag("period")`, `revenue.lag("period", 2)` | the previous period, two periods back |
+| `revenue.lead("period")` | the next period |
+| `revenue.shift(period=1)`, `revenue.shift(period=-1)` | the same as `lag` and `lead` |
 
 A check that lags must leave the first label out of its coords, because it has nothing before
 it; a lead leaves out the last. Slice the dimension's labels, like any Python tuple:
@@ -165,7 +165,7 @@ it; a lead leaves out the last. Slice the dimension's labels, like any Python tu
 ```python
 model.add_check("GROWTH-1",
     coords={"period": model.dimensions["period"].coords[1:]},   # every period but the first
-    expect=lambda x: x["revenue"]["/"] >= x["revenue"]["/"].lag("period"),
+    expect=lambda revenue: revenue.sel(region="/") >= revenue.sel(region="/").lag("period"),
     description="Total revenue doesn't shrink",
 )
 # runs once, period=Q2: revenue['/'] at Q2 >= revenue['/'] at Q1

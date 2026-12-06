@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Breaking: `lambda x` is gone; formulas name their inputs.** A formula, check or cell formula
+  lists the items it reads as its parameters, and `coords` for the cell's labels:
+
+  ```python
+  # before
+  model.add_item("profit", dims=("period",), formula=lambda x: x["revenue"] - x["cost"])
+  model.add_check("MIX", coords={"period": tm.ANY}, expect=lambda x: x["revenue"]["/north"] <= x["revenue"]["/"])
+  # now
+  model.add_item("profit", dims=("period",), formula=lambda revenue, cost: revenue - cost)
+  model.add_check("MIX", coords={"period": tm.ANY},
+                  expect=lambda revenue: revenue.sel(region="/north") <= revenue.sel(region="/"))
+  ```
+
+  The helpers move onto the input (`x["sales"].lag("year")` is `sales.lag("year")`; `x.lag("year")`
+  names the item itself, `lambda sales: sales.lag("year")`), `x.coords` is `coords`, and
+  `x.labels(...)`, `x.children(...)`, `x.attrs(...)` and `x.period` are on any input. A lambda whose
+  one parameter is `x` is refused when it is added, and when a saved model, values file, log or op
+  holding one is loaded: `formulas name their inputs: lambda revenue, cost: revenue - cost`,
+  followed by `; write lambda revenue, cost: revenue - cost` when the formula only reads items. A
+  lone parameter is no longer taken as `x` either: `lambda s: s.lag("year")` is refused because
+  `s` is not an item. Old expression text and `{"python": ...}` formulas still convert on load, now
+  to the new form, and a label read such as `cost['/a']` becomes `cost.sel(seg='/a')`. Every cell's
+  reads now come from read patterns, so recalculation follows the lineage for every formula, and
+  `.items()`, refused on `x["item"]`, works on an input. Some refusals move from when a formula is added to when the
+  cell runs, since a formula's text is no longer run on sample cells: a `.period` on a cell with no
+  time dim, and a loop too long for the step budget. Reading a fixed label of the item's own
+  dimension in a branch on `coords` (`bs.sel(bs_line="/current/receivables") if coords[...] ==
+  "/current"`) counts as a read by every line, so it is refused as circular; total the children
+  instead.
+
 - **A new label of an open dimension costs the same however many it has:** `set_value` appends
   it in place instead of building the dimension again, so entering facts one at a time no longer
   slows as labels pile up: 100,000 facts over 10,000 dates and 1,000 suppliers took over three
@@ -17,8 +47,7 @@
   `paid[supplier1]` (and what reads it), and only `paid_by_month[2026-03-01]` for a
   `d.replace(day=1) == coords["month"]` loop. At commit, a transaction recalculates the cells it
   reached that had been calculated, each once; cells nobody read stay uncalculated until read.
-  Formulas of `x`, whose reads aren't known from patterns, are recalculated whole, and while one
-  is in the model a new label recalculates everything, as before. A loop over `amount.items()`
+  A loop over `amount.items()`
   goes only through the lines its patterns reach, and a pass over an input's cells no longer
   counts against the million-step budget, so `paid` over a million lines runs, for every supplier
   in one pass over them. `repr(model)` no longer fails on an open dimension with no labels.
@@ -33,19 +62,17 @@
   `model.dependents` finds the cells a cell reaches by evaluating the patterns on its labels. A
   formula that uses an item in a way the analysis can't follow warns once with
   `tm.LineageWarning`, naming the item it can't follow; any change to that item then reaches every
-  cell of the formula's item. Formulas of `x` are traced as before.
+  cell of the formula's item.
 
-- **Formulas name their inputs:** a formula may list the items it reads as its parameters,
-  `lambda revenue, cost: revenue - cost`, instead of taking `x`. An input is the item at the cell
-  being calculated, with the helpers `x["item"]` has (`.shift()`, `.lag()`, `.sel()`, `.labels()`,
-  `.children()`, ...), and reads other cells as a `dict` does: `amount[d, s]`,
+- **Formulas name their inputs:** a formula lists the items it reads as its parameters,
+  `lambda revenue, cost: revenue - cost`. An input is the item at the cell being calculated, with
+  helpers (`.shift()`, `.lag()`, `.sel()`, `.labels()`, `.children()`, ...), and reads other cells as a `dict` does: `amount[d, s]`,
   `amount.get((d, s), 0)` and `amount.items()`, which goes through the entered cells of an open
   dimension. The reserved `coords` gives the cell's labels, with a date dimension's as
   `datetime.date`: `lambda amount, coords: sum(v for (d, s), v in amount.items() if s == coords["supplier"])`.
   `add_item(..., aliases={"sales": "net_sales"})` names an item differently in that item's
   formulas, and is saved with it. A name that is not an item, an alias or `coords` is refused when
-  the formula is added. Items, checks and cell formulas all take the new form; `lambda x` works as
-  before.
+  the formula is added. Items, checks and cell formulas all take this form.
 
 - **Open and date dimensions:** `add_dimension(name, open=True)` declares a dimension whose labels
   arrive with the data: it may start empty, and `set_value` at a label it doesn't have adds the

@@ -17,8 +17,8 @@ def m():
     m.add_dimension("month", tm.period_range("2026-01", periods=3, freq="M"))
     m.add_item("rate", ("contract",))
     m.add_item("units", ("contract",))
-    m.add_item("fee", ("contract",), formula=lambda x: x["rate"] * x["units"])
-    m.add_check("RATE-POSITIVE", coords={"contract": tm.ANY}, expect=lambda x: x["rate"] > 0)
+    m.add_item("fee", ("contract",), formula=lambda rate, units: rate * units)
+    m.add_check("RATE-POSITIVE", coords={"contract": tm.ANY}, expect=lambda rate: rate > 0)
     with m.transaction():
         for c in CONTRACTS:
             m.set_value("rate", {"contract": c}, 10.0, SRC)
@@ -37,7 +37,7 @@ def test_remove_item_removes_its_values(m):
     assert list(m.items) == ["rate"] and len(m) == 3
 
 
-@pytest.mark.parametrize("name, reader", [("units", "fee"), ("rate", "x\\['rate'\\]")])
+@pytest.mark.parametrize("name, reader", [("units", "fee"), ("rate", "formula 'rate \\* units'")])
 def test_remove_item_refuses_while_something_reads_it(m, name, reader):
     before = _state(m)
     with pytest.raises(tm.DefinitionError, match=f"can't remove item '{name}'.*{reader}"):
@@ -48,7 +48,7 @@ def test_remove_item_refuses_while_something_reads_it(m, name, reader):
 def test_remove_item_read_by_a_cell_formula(m):
     m.remove_item("fee")
     m.add_item("bonus", ())
-    m.set_value("rate", {"contract": "C-104"}, lambda x: x["bonus"] * 2, SRC)
+    m.set_value("rate", {"contract": "C-104"}, lambda bonus: bonus * 2, SRC)
     with pytest.raises(tm.DefinitionError, match="can't remove item 'bonus'"):
         m.remove_item("bonus")
 
@@ -69,7 +69,7 @@ def test_a_transaction_that_leaves_a_reader_rolls_back(m):
 
 # == set_formula and update_item =============================================
 def test_set_formula_changes_and_removes_a_formula(m):
-    m.set_formula("fee", lambda x: x["rate"] * 3)
+    m.set_formula("fee", lambda rate: rate * 3)
     assert m.get("fee", contract="C-101") == 30
     m.set_formula("fee", None)
     with pytest.raises(tm.MissingValue):
@@ -78,13 +78,13 @@ def test_set_formula_changes_and_removes_a_formula(m):
 
 def test_set_formula_keeps_values_entered_over_it(m):
     m.set_value("fee", {"contract": "C-104"}, 99.0, SRC)
-    m.set_formula("fee", lambda x: x["rate"] * 3)
+    m.set_formula("fee", lambda rate: rate * 3)
     assert m.get("fee", contract="C-104") == 99 and m.get("fee", contract="C-101") == 30
 
 
 @pytest.mark.parametrize("formula, error, match", [
-    (lambda x: x["fee"] + 1, tm.DefinitionError, "circular formula"),
-    (lambda x: x["nothing"], tm.UnknownItem, "neither an item nor a label"),
+    (lambda fee: fee + 1, tm.DefinitionError, "circular formula"),
+    (lambda nothing: nothing, tm.DefinitionError, "'nothing' is not an item"),
 ])
 def test_set_formula_refuses_a_bad_formula(m, formula, error, match):
     m.clear_value("units", {"contract": "C-101"})
@@ -95,7 +95,7 @@ def test_set_formula_refuses_a_bad_formula(m, formula, error, match):
 
 def test_add_item_points_to_set_formula(m):
     with pytest.raises(tm.DefinitionError, match="set_formula"):
-        m.add_item("fee", ("contract",), formula=lambda x: x["rate"])
+        m.add_item("fee", ("contract",), formula=lambda rate: rate)
 
 
 def test_update_item(m):
@@ -125,14 +125,14 @@ def test_clear_value_is_not_entered_again(m):
 
 
 def test_clear_value_gives_the_cell_back_to_the_item_formula(m):
-    m.set_value("fee", {"contract": "C-104"}, lambda x: x["rate"] * 5, SRC)
+    m.set_value("fee", {"contract": "C-104"}, lambda rate: rate * 5, SRC)
     assert m.get("fee", contract="C-104") == 50
     m.clear_value("fee", {"contract": "C-104"})
     assert m.get("fee", contract="C-104") == 20
 
 
 def test_clear_value_refuses_to_reveal_a_loop(m):
-    m.set_formula("rate", lambda x: x["fee"] / 2)  # every rate is entered: no loop yet
+    m.set_formula("rate", lambda fee: fee / 2)  # every rate is entered: no loop yet
     with pytest.raises(tm.DefinitionError, match="circular formula"):
         m.clear_value("rate", {"contract": "C-101"})
     assert m.entry("rate", contract="C-101").value == 10
@@ -147,7 +147,7 @@ def test_remove_coords_removes_the_labels_and_their_values(m):
 
 
 def test_remove_coords_refuses_while_a_formula_reads_the_label(m):
-    m.add_item("c104_fee", (), formula=lambda x: x["fee"].sel(contract="C-104"))
+    m.add_item("c104_fee", (), formula=lambda fee: fee.sel(contract="C-104"))
     before = _state(m)
     with pytest.raises(tm.DefinitionError, match="can't remove C-104 from 'contract'"):
         m.remove_coords("contract", "C-104")
@@ -155,7 +155,7 @@ def test_remove_coords_refuses_while_a_formula_reads_the_label(m):
 
 
 def test_remove_coords_refuses_while_a_check_lists_the_label(m):
-    m.add_check("C104", coords={"contract": ["C-104"]}, expect=lambda x: x["rate"] < 100)
+    m.add_check("C104", coords={"contract": ["C-104"]}, expect=lambda rate: rate < 100)
     with pytest.raises(tm.DefinitionError, match="checks C104 list them"):
         m.remove_coords("contract", ["C-104"])
 

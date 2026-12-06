@@ -132,7 +132,7 @@ def env_restore(key: str, v: Any) -> Any:
 ENV_KEYS = ("$class", "$datetime", "$date", "$timedelta")
 
 
-# == x["d"].dt in a function formula ============================================
+# == start.dt in a formula ======================================================
 
 _PERIODS = {
     "D": lambda d: d.strftime("%Y-%m-%d"),
@@ -143,7 +143,7 @@ _PERIODS = {
 
 
 class DatetimeAccessor:
-    """`.dt` on a date cell, named as pandas' Series.dt: x["start"].dt.month, .dt.to_period("M")."""
+    """`.dt` on a date cell, named as pandas' Series.dt: start.dt.month, .dt.to_period("M")."""
 
     __slots__ = ("_v",)
 
@@ -178,7 +178,7 @@ class DatetimeAccessor:
     def to_period(self, freq: str) -> str:
         """The period label holding this date, as pandas prints a Period: "M" -> "2026-03",
         "Q" -> "2026Q1", "Y" -> "2026", "D" -> "2026-03-31". It matches a dim's labels when
-        they are written that way, e.g. x["start"].dt.to_period("M") == x.coords["month"]."""
+        they are written that way, e.g. start.dt.to_period("M") == str(coords["month"])."""
         if freq not in _PERIODS:
             raise DefinitionError(f"to_period({freq!r}): freq must be one of {', '.join(map(repr, _PERIODS))}")
         return _PERIODS[freq](self._v)

@@ -14,7 +14,7 @@ def m():
     m.add_dimension("period", ["P1", "P2"])
     m.add_item("area", ("use",))
     m.add_item("price", ("use", "period"))
-    m.add_item("sales", ("use", "period"), formula=lambda x: x["area"] * x["price"])
+    m.add_item("sales", ("use", "period"), formula=lambda area, price: area * price)
     m.add_item("fee", ())
     m.set_value("area", {"use": "offices"}, 10.0, SRC)
     m.set_value("area", {"use": "homes"}, 20.0, SRC)

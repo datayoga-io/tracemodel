@@ -15,14 +15,16 @@ model.load_jsonl("retail.values.jsonl")
 - The definition and the values are separate files, as in XBRL (taxonomy vs instance): one
   agent defines the model, another enters values against it.
 - A formula or check is saved as its lambda's source, with the values it uses beside it:
-  `"formula": "lambda x: max(0, FLOOR - x['cash'])", "env": {"FLOOR": 25000}`. Loading checks it
+  `"formula": "lambda cash: max(0, FLOOR - cash)", "env": {"FLOOR": 25000}`. Loading checks it
   against the formula allow-list and compiles it with RestrictedPython, as `add_item` does;
   nothing else in the file runs, and `allow_code` isn't needed (it is accepted and ignored, with
   a `DeprecationWarning`).
 - Files saved by earlier versions load: expression text (`"cost * 0.6"`), checks saved per
   label (`expect_by_label`) and `{"python": ...}` formulas are converted to lambdas, and saving
   again writes the lambdas. A saved formula that used the model itself (`{"$model": true}`)
-  raises: rewrite it to read cells through `x`.
+  raises: rewrite it to name the items it reads as inputs. A formula saved as a lambda of `x`
+  (`x["cost"] * 2`, the form of earlier versions) raises too, with the form to write
+  (`lambda cost: cost * 2`).
 - `tm.load(path, formulas="off")` loads the dimensions, items, checks and values but keeps
   formulas as text: nothing is compiled or run, formula cells have no value and checks don't
   run. Use it to read a file you don't trust; to calculate one, also run tracemodel in a sandbox
@@ -39,7 +41,7 @@ model.load_jsonl("retail.values.jsonl")
 {"line_item": "revenue", "coords": {"region": "/north", "period": "Q1"}, "value": 700, "source": {"document": "Q2 sales report", "url": "https://example.com/q2.pdf", "section": "Table 1"}}
 ```
 
-A date is written as an ISO string (`"value": "2026-03-31"`). A nil cell is written with `"value": null`; a cell formula with `"formula": "lambda x: ..."` (and `"env"` when it uses values) instead of `"value"`. A value that overrides a formula adds `"overrides_formula": true`.
+A date is written as an ISO string (`"value": "2026-03-31"`). A nil cell is written with `"value": null`; a cell formula with `"formula": "lambda cost: ..."` (and `"env"` when it uses values) instead of `"value"`. A value that overrides a formula adds `"overrides_formula": true`.
 
 ## Excel export
 

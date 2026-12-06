@@ -50,9 +50,8 @@ with model.transaction():
   each once, what they read first. A cell nobody has read stays uncalculated until it is read.
   Outside a transaction a change only forgets; the next read recalculates. Check runs are
   forgotten the same way and re-run by the next `check()`.
-- A formula of `x`, whose reads aren't known from patterns, is recalculated whole when a line
-  is entered or cleared, and a new label of an open dimension recalculates everything while the
-  model has one. So is an opaque read (see `tm.LineageWarning`): every cell of its item.
+- An opaque read (see `tm.LineageWarning`) counts as reading every cell of its item, so every
+  cell of the formula's item is recalculated when one of those is entered or cleared.
 - A loop over `amount.items()` goes only through the lines its patterns can reach (the supplier's
   lines, for `paid`), so `paid` for every supplier takes one pass over the lines, not one per
   supplier.

@@ -22,7 +22,7 @@ def build():
     m.add_dimension("t", ["Q1", "Q2", "Q3"])
     m.add_item("sales", ("t",))
     m.add_item("cost", ("t",))
-    m.add_item("margin", ("t",), formula=lambda x: x["sales"] - x["cost"])
+    m.add_item("margin", ("t",), formula=lambda sales, cost: sales - cost)
     for t, sales, cost in (("Q1", 100, 60), ("Q2", 120, 70), ("Q3", 90, 95)):
         m.set_value("sales", {"t": t}, sales)
         m.set_value("cost", {"t": t}, cost)
@@ -160,7 +160,7 @@ def test_failing_checks_are_listed_with_why_and_where(store, tmp_path):
     if "check_failures" not in store.capabilities:
         pytest.skip("this engine does not answer queries")
     m = build()
-    m.add_check("margin_positive", lambda x: x["margin"] > 0, coords={"t": "Q3"}, description="margin stays above zero")
+    m.add_check("margin_positive", lambda margin: margin > 0, coords={"t": "Q3"}, description="margin stays above zero")
     store.import_model("chk", *parts(m, tmp_path))
     failing = store.check_failures("chk")
     assert [f["check_id"] for f in failing] == ["margin_positive"] and failing[0]["at"] == {"t": "Q3"} and failing[0]["why"]
@@ -242,7 +242,7 @@ def test_text_values_of_every_shape_are_kept_and_never_taken_for_formulas(store)
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2", "Q3", "Q4", "Q5"])
     m.add_item("note", ("t",), dtype=str)
-    values = {"Q1": "שורה ראשונה\nשורה שנייה\t" + "x" * 300_000, "Q2": '{"formula": "lambda x: 1"}', "Q3": "lambda x: 1", "Q4": "", "Q5": "it's \"quoted\"; DROP TABLE cell; --"}
+    values = {"Q1": "שורה ראשונה\nשורה שנייה\t" + "x" * 300_000, "Q2": '{"formula": "lambda coords: 1"}', "Q3": "lambda coords: 1", "Q4": "", "Q5": "it's \"quoted\"; DROP TABLE cell; --"}
     store.import_model("n", m.to_dict(), [{"line_item": "note", "coords": {"t": t}, "value": v, "source": {"page": i}} for i, (t, v) in enumerate(values.items())])
     assert {c["coords"]["t"]: c["v"] for c in store.read_cells("n", ["note"])} == values
     assert {r["coords"]["t"]: r["value"] for r in store.cells("n")} == values
@@ -326,7 +326,7 @@ def test_rebuilding_from_the_log_keeps_text_hostile_names_and_empty_labels(tmp_p
     m = tm.Model()
     m.add_dimension("d'\"; --", ["", "it's", "é漢字", "{\"a\": 1}"])
     m.add_item("note", ("d'\"; --",), dtype=str)
-    values = {"": "שורה\nשנייה" + "x" * 50_000, "it's": "lambda x: 1", "é漢字": "", "{\"a\": 1}": '{"formula": 1}'}
+    values = {"": "שורה\nשנייה" + "x" * 50_000, "it's": "lambda coords: 1", "é漢字": "", "{\"a\": 1}": '{"formula": 1}'}
     rows = [{"line_item": "note", "coords": {"d'\"; --": k}, "value": v, "source": {"k": k}} for k, v in values.items()]
     path = tmp_path / "rb.store"
     with PersistentStore(path, write=True) as s:
@@ -341,7 +341,7 @@ def test_a_result_a_store_cannot_keep_is_that_cells_error_not_a_null(store):
     m = tm.Model()
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("a", ("t",))
-    m.add_item("big", ("t",), formula='lambda x: x["a"] * 1e308 * 10')
+    m.add_item("big", ("t",), formula='lambda a: a * 1e308 * 10')
     store.import_model("f", m.to_dict(), [{"line_item": "a", "coords": {"t": "Q1"}, "value": 1, "source": {}}, {"line_item": "a", "coords": {"t": "Q2"}, "value": 0, "source": {}}])
     got = {c["coords"]["t"]: c for c in store.read_cells("f", ["big"])}
     assert "not a number a store can keep" in got["Q1"]["err"] and got["Q1"]["v"] is None
@@ -352,7 +352,7 @@ def test_a_page_of_an_item_that_mixes_entered_and_calculated_cells_is_never_long
     m = tm.Model()
     m.add_dimension("t", [f"p{i}" for i in range(12)])
     m.add_item("a", ("t",))
-    m.add_item("b", ("t",), formula='lambda x: x["a"] + 1')
+    m.add_item("b", ("t",), formula='lambda a: a + 1')
     rows = [{"line_item": "a", "coords": {"t": f"p{i}"}, "value": i, "source": {}} for i in range(0, 12, 2)]
     rows += [{"line_item": "b", "coords": {"t": f"p{i}"}, "value": 100 + i, "source": {}} for i in range(1, 12, 4)]     # entered cells of b among its calculated ones
     store.import_model("mix", m.to_dict(), rows)

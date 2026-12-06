@@ -120,7 +120,7 @@ def test_a_total_over_an_open_item_follows_a_new_label():
     m = tm.Model()
     m.add_dimension("supplier", open=True)
     m.add_item("paid", ("supplier",))
-    m.add_item("total", (), formula=lambda x: sum(x["paid"].sel(supplier=s) for s in x.labels("supplier")))
+    m.add_item("total", (), formula=lambda paid: sum(paid.sel(supplier=s) for s in paid.labels("supplier")))
     m.set_value("paid", {"supplier": "supplier1"}, 100)
     m.set_value("paid", {"supplier": "supplier2"}, 200)
     assert m.get("total") == 300

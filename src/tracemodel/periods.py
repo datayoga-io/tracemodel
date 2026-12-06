@@ -5,10 +5,10 @@
 
 A label stays a string, so lag, sel, checks, saving and Excel work as for any dimension; the
 dimension also knows each label's Period: its start and end dates, as pandas' start_time and
-end_time. In a function formula, x.period is the cell's Period:
+end_time. In a formula, an input's .period is the Period of the cell being calculated:
 
-    x["start"] in x.period                      # the date falls in this period
-    x.period.overlap(x["start"], x["end"])      # the share of the period's days in a date range
+    start in fee.period                         # the date falls in this period
+    fee.period.overlap(start, end)              # the share of the period's days in a date range
 
 Frequencies are pandas' period aliases: "M"; "Q" or "Q-SEP" (quarters of a fiscal year ending
 in September); "Y" or "Y-SEP" (fiscal years). A fiscal year is named by the calendar year it

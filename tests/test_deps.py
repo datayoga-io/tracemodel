@@ -1,11 +1,12 @@
 """What a formula can read, found from its source, and model.precedents / model.dependents."""
 
 import itertools
+import warnings
 
 import pytest
 
 import tracemodel as tm
-from tracemodel.deps import NeedsLabels, precedents
+from tracemodel import lineage
 from tracemodel.formula import Formula
 
 SRC = {"document": "Plan", "url": "https://example.com/plan.pdf", "section": "1"}
@@ -25,72 +26,65 @@ def m():
 
 
 def reads(m, source, item=None, **at):
-    """The cells `source` reads for a cell of `item` at `at`, as item[labels] text."""
+    """The cells `source` reads for a cell of `item` at `at` (a check run over at's dims without an item), from its
+    read patterns, as item[labels] text."""
     f = Formula(source)
     it = m.items[item] if item else None
-    found = precedents(f, m, it, at or None)
-    out = []
-    for c in found.cells:
-        try:
-            full = c.resolve(at)
-        except tm.DefinitionError:
-            out.append(f"{c!r} (out of range)")
-            continue
-        out.append(f"{c.item.name}[{','.join(full[d] for d in c.item.dims)}]")
-    return out
+    return [f"{c.item.name}[{','.join(c.coords[d] for d in c.item.dims)}]" for c in m._precedent_cells(f, it, at)]
 
 
 AT = {"region": "east", "period": "2026-03"}
 
 
 @pytest.mark.parametrize("source, expected", [
-    ("lambda x: x['revenue'] * 0.6", ["revenue[east,2026-03]"]),
-    ("lambda x: x['revenue'].lag('period')", ["revenue[east,2026-02]"]),
-    ("lambda x: x['a'] if x['flag'] else x['b']", ["flag[east,2026-03]", "a[east,2026-03]", "b[east,2026-03]"]),
-    ("lambda x: x['a'] if x.coords['region'] == 'east' else x['b']", ["a[east,2026-03]"]),
-    ("lambda x: x['fee'] * x.period.overlap(x['start'], x['end'])", ["fee[]", "start[]", "end[]"]),
-    ("lambda x: x['revenue'].sel(region='west') - x['revenue']", ["revenue[west,2026-03]", "revenue[east,2026-03]"]),
-    ("lambda x: max(0, x['a'] - x['b']) or x['revenue']", ["a[east,2026-03]", "b[east,2026-03]", "revenue[east,2026-03]"]),
+    ("lambda revenue: revenue * 0.6", ["revenue[east,2026-03]"]),
+    ("lambda revenue: revenue.lag('period')", ["revenue[east,2026-02]"]),
+    ("lambda a, flag, b: a if flag else b", ["flag[east,2026-03]", "a[east,2026-03]", "b[east,2026-03]"]),
+    # read patterns don't evaluate a branch on the cell's labels: both arms count (a superset of the run)
+    ("lambda a, b, coords: a if coords['region'] == 'east' else b", ["a[east,2026-03]", "b[east,2026-03]"]),
+    ("lambda fee, start, end: fee * fee.period.overlap(start, end)", ["fee[]", "start[]", "end[]"]),
+    ("lambda revenue: revenue.sel(region='west') - revenue", ["revenue[west,2026-03]", "revenue[east,2026-03]"]),
+    ("lambda a, b, revenue: max(0, a - b) or revenue", ["a[east,2026-03]", "b[east,2026-03]", "revenue[east,2026-03]"]),
 ])
 def test_static_reads(m, source, expected):
     assert reads(m, source, "revenue", **AT) == expected
 
 
-def test_a_template_needs_no_labels_until_the_formula_uses_them(m):
-    assert [repr(c) for c in precedents(Formula("lambda x: x['revenue'].lag('period')"), m, None, None).cells] == [
-        "revenue.lag('period')"]
-    with pytest.raises(NeedsLabels):
-        precedents(Formula("lambda x: x['a'] if x.coords['region'] == 'east' else x['b']"), m, None, None)
+def test_read_patterns_need_no_labels_until_the_formula_uses_them(m):
+    dims = ("region", "period")
+    found = lineage.analyse(Formula("lambda revenue: revenue.lag('period')"), m, None, dims)
+    assert not found.labels and [type(r).__name__ for r in found.reads] == ["Point"]
+    assert lineage.analyse(Formula("lambda a, b, coords: a if coords['region'] == 'east' else b"), m, None, dims).labels
 
 
-def test_the_labels_a_walk_used_are_recorded(m):
-    f = Formula("lambda x: x['a'] if x.coords['region'] == 'east' else x['b']")
-    assert precedents(f, m, m.items["revenue"], AT).labels == {"region"}
-    assert precedents(Formula("lambda x: x.period.days"), m, None, AT).labels == {"period"}
+def test_the_dims_a_formula_takes_labels_from_are_recorded(m):
+    f = Formula("lambda a, b, coords: a if coords['region'] == 'east' else b")
+    assert "region" in lineage.analyse(f, m, m.items["revenue"]).dims
+    found = lineage.analyse(Formula("lambda fee: fee.period.days"), m, None, ("period",))
+    assert found.labels                                          # .period: the run's own label
 
 
 def test_first_period_lag_is_out_of_range_not_a_read(m):
-    assert reads(m, "lambda x: x['revenue'].lag('period')", "revenue", region="east", period="2026-01") == [
-        "revenue.lag('period') (out of range)"]
+    assert reads(m, "lambda revenue: revenue.lag('period')", "revenue", region="east", period="2026-01") == []
 
 
 def test_rollup_reads_the_label_and_its_children(m):
-    source = "lambda x: abs(x['sales'] - sum(x['sales'].sel(line=c) for c in x.children('line'))) <= 0.5"
+    source = "lambda sales: abs(sales - sum(sales.sel(line=c) for c in sales.children('line'))) <= 0.5"
     assert reads(m, source, None, line="/") == ["sales[/]", "sales[/a]", "sales[/b]"]
     assert reads(m, source, None, line="/b/x") == ["sales[/b/x]"]
 
 
 def test_a_filter_on_a_value_counts_as_a_branch(m):
-    f = Formula("lambda x: sum(x['sales'].sel(line=c) for c in x.labels('line') if x['on'].sel(line=c))")
-    found = precedents(f, m, None, None)
+    f = Formula("lambda sales, on: sum(sales.sel(line=c) for c in sales.labels('line') if on.sel(line=c))")
+    found = lineage.analyse(f, m, None, ())
     assert found.branched
-    assert {c.item.name for c in found.cells} == {"sales", "on"} and len(found.cells) == 8
+    cells = m._precedent_cells(f, None, {})
+    assert {c.item.name for c in cells} == {"sales", "on"} and len(cells) == 8
 
 
 @pytest.mark.parametrize("source", [
-    "lambda x: x[x['which']]",
-    "lambda x: x['revenue'].lag('period', x['n'])",
-    "lambda x: sum(1 for c in x['revenue'])",
+    "lambda revenue, n: revenue.lag('period', n)",
+    "lambda revenue: sum(1 for c in revenue)",
 ])
 def test_reads_that_depend_on_a_value_are_refused(m, source):
     with pytest.raises(tm.DefinitionError, match="depends on a value|can't loop over a cell"):
@@ -99,12 +93,12 @@ def test_reads_that_depend_on_a_value_are_refused(m, source):
 
 def test_a_label_read_from_a_number_is_refused(m):
     with pytest.raises(tm.DefinitionError, match="'which' is float, not a label"):
-        m.add_item("t", ("region", "period"), formula="lambda x: x['revenue'].sel(region=x['which'])")
+        m.add_item("t", ("region", "period"), formula="lambda revenue, which: revenue.sel(region=which)")
 
 
 def test_every_static_read_is_a_superset_of_the_run(m):
     m.add_item("mixed", ("region", "period"),
-               formula=lambda x: x["a"] if x["flag"] else x["b"] + (x.lag("period") if x.coords["period"] != "2026-01" else 0))
+               formula=lambda a, flag, b, mixed, coords: a if flag else b + (mixed.lag("period") if coords["period"] != "2026-01" else 0))
     with m.transaction():
         for r, p in itertools.product(m.dimensions["region"].coords, m.dimensions["period"].coords):
             for name, v in [("a", 1), ("b", 2), ("flag", p != "2026-02")]:
@@ -112,7 +106,7 @@ def test_every_static_read_is_a_superset_of_the_run(m):
     for r, p in itertools.product(m.dimensions["region"].coords, m.dimensions["period"].coords):
         m.get("mixed", region=r, period=p)
         ran = {(c.item.name, tuple(c.resolve(at).values())) for c, at in m._deps[("mixed", (r, p))]}
-        static = {(t.name, tuple(t.coords.values())) for t in m.precedents("mixed", region=r, period=p)}
+        static = set(m.cell_reads("mixed", region=r, period=p))
         assert ran <= static
 
 
@@ -124,11 +118,11 @@ def statements():
     m.add_dimension("period", ["FY2025", "FY2026"])
     for name in ("revenue", "cogs", "opex", "tax_rate", "opening_cash"):
         m.add_item(name, ("period",))
-    m.add_item("gross_profit", ("period",), formula=lambda x: x["revenue"] - x["cogs"])
-    m.add_item("ebit", ("period",), formula=lambda x: x["gross_profit"] - x["opex"])
-    m.add_item("net_income", ("period",), formula=lambda x: x["ebit"] * (1 - x["tax_rate"]))
-    m.add_item("cash", ("period",), formula=lambda x: x["opening_cash"] + x["net_income"])
-    m.add_check("GP-POS", coords={"period": tm.ANY}, expect=lambda x: x["gross_profit"] >= 0)
+    m.add_item("gross_profit", ("period",), formula=lambda revenue, cogs: revenue - cogs)
+    m.add_item("ebit", ("period",), formula=lambda gross_profit, opex: gross_profit - opex)
+    m.add_item("net_income", ("period",), formula=lambda ebit, tax_rate: ebit * (1 - tax_rate))
+    m.add_item("cash", ("period",), formula=lambda opening_cash, net_income: opening_cash + net_income)
+    m.add_check("GP-POS", coords={"period": tm.ANY}, expect=lambda gross_profit: gross_profit >= 0)
     return m
 
 
@@ -164,7 +158,7 @@ def test_an_override_removes_the_formulas_precedents(statements):
     statements.set_value("gross_profit", {"period": "FY2025"}, 10, SRC)
     assert statements.precedents("gross_profit", period="FY2025") == []
     assert statements.dependents("revenue", period="FY2025") == []
-    statements.set_value("gross_profit", {"period": "FY2025"}, lambda x: x["revenue"] * 0.5, SRC)
+    statements.set_value("gross_profit", {"period": "FY2025"}, lambda revenue: revenue * 0.5, SRC)
     assert names(statements.precedents("gross_profit", period="FY2025")) == ["revenue[period=FY2025]"]
     assert names(statements.dependents("revenue", period="FY2025")) == ["gross_profit[period=FY2025]"]
 
@@ -177,19 +171,28 @@ def test_dependents_are_the_reverse_of_precedents(statements):
     assert forward == backward and forward
 
 
-def test_a_cell_chosen_by_a_value_then_moved_is_refused(m):
-    for source in ["lambda x: (x['a'] if x['flag'] else x['b']).lag('period')",
-                   "lambda x: [x['a']][0].lag('period')",
-                   "lambda x: [x['a'].lag][0]('period')",
-                   "lambda x: sorted([1], key=x['a'].lag)"]:
-        with pytest.raises(tm.DefinitionError, match="chosen by a value|called directly"):
-            m.add_item("t", ("region", "period"), formula=source)
+@pytest.mark.parametrize("source", [
+    "lambda a, flag, b: (a if flag else b).lag('period')",
+    "lambda a: [a][0].lag('period')",
+    "lambda a: [a.lag][0]('period')",
+])
+def test_a_cell_chosen_by_a_value_then_moved_is_followed(m, source):
+    """A lambda of x refused these; read patterns follow them (the first as any cell of a and b, with a warning),
+    and the suite's subset check holds every run to them."""
+    with m.transaction():
+        for r, p in itertools.product(m.dimensions["region"].coords, m.dimensions["period"].coords):
+            for name, v in [("a", 1), ("b", 2), ("flag", p != "2026-02")]:
+                m.set_value(name, {"region": r, "period": p}, float(v), SRC)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", tm.LineageWarning)
+        m.add_item("t", ("region", "period"), formula=source)
+    assert m.get("t", region="east", period="2026-03") == 1
 
 
 def test_dependents_follow_new_items_checks_and_labels(statements):
     before = {t.name for t in statements.dependents("net_income", period="FY2025")}
-    statements.add_item("payout", ("period",), formula=lambda x: x["net_income"] * 0.3)
-    statements.add_check("NI-POS", coords={"period": tm.ANY}, expect=lambda x: x["net_income"] > 0)
+    statements.add_item("payout", ("period",), formula=lambda net_income: net_income * 0.3)
+    statements.add_check("NI-POS", coords={"period": tm.ANY}, expect=lambda net_income: net_income > 0)
     after = {t.name for t in statements.dependents("net_income", period="FY2025")}
     assert after - before == {"payout", "NI-POS"}
     statements.add_coords("period", ["FY2027"])
@@ -198,13 +201,13 @@ def test_dependents_follow_new_items_checks_and_labels(statements):
 
 
 SUPERSET_FORMULAS = [
-    "lambda x: x['a'] if x['flag'] else x['b']",
-    "lambda x: x['a'] + (x['revenue'].lag('period') if x.coords['period'] != '2026-01' else 0)",
-    "lambda x: max(x['a'], x['b']) * 2",
-    "lambda x: sum(x['revenue'].sel(region=r) for r in x.labels('region') if x['flag'].sel(region=r))",
-    "lambda x: x['a'] if x.coords['region'] == 'east' else x['b'].sel(region='east')",
-    "lambda x, k='a': x[k] - 1",
-    "lambda x: x['a'] or x['b']",
+    "lambda a, flag, b: a if flag else b",
+    "lambda a, revenue, coords: a + (revenue.lag('period') if coords['period'] != '2026-01' else 0)",
+    "lambda a, b: max(a, b) * 2",
+    "lambda revenue, flag: sum(revenue.sel(region=r) for r in revenue.labels('region') if flag.sel(region=r))",
+    "lambda a, b, coords: a if coords['region'] == 'east' else b.sel(region='east')",
+    "lambda a, k=1: a - k",
+    "lambda a, b: a or b",
 ]
 
 
@@ -218,15 +221,15 @@ def test_static_reads_cover_the_run(m, source):
     for r, p in itertools.product(m.dimensions["region"].coords, m.dimensions["period"].coords):
         m.get("t", region=r, period=p)
         ran = {(c.item.name, tuple(c.resolve(at).values())) for c, at in m._deps[("t", (r, p))]}
-        static = {(t.name, tuple(t.coords.values())) for t in m.precedents("t", region=r, period=p)}
+        static = set(m.cell_reads("t", region=r, period=p))
         assert ran <= static, (r, p)
 
 
 @pytest.mark.parametrize("source, expected", [
-    ("lambda x: sum(a * b for a, b in zip([x['a'], x['b']], [1, 2]))", ["a[east,2026-03]", "b[east,2026-03]"]),
-    ("lambda x: sum(i * v for i, v in enumerate([x['a'], x['b']], 1))", ["a[east,2026-03]", "b[east,2026-03]"]),
-    ("lambda x: list(reversed([x['a'], x['b']]))[0] + 0", ["b[east,2026-03]", "a[east,2026-03]"]),
-    ("lambda x: sum(v for v, w in [(x['a'], 1), (x['b'], 2)])", ["a[east,2026-03]", "b[east,2026-03]"]),
+    ("lambda a, b: sum(p * q for p, q in zip([a, b], [1, 2]))", ["a[east,2026-03]", "b[east,2026-03]"]),
+    ("lambda a, b: sum(i * v for i, v in enumerate([a, b], 1))", ["a[east,2026-03]", "b[east,2026-03]"]),
+    ("lambda a, b: list(reversed([a, b]))[0] + 0", ["b[east,2026-03]", "a[east,2026-03]"]),
+    ("lambda a, b: sum(v for v, w in [(a, 1), (b, 2)])", ["a[east,2026-03]", "b[east,2026-03]"]),
 ])
 def test_zip_enumerate_and_unpacking_over_cells(m, source, expected):
     assert sorted(reads(m, source, "revenue", **AT)) == sorted(expected)

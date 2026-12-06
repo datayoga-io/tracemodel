@@ -8,8 +8,8 @@ def model():
     m.add_dimension("t", ["Q1", "Q2"])
     m.add_item("sales", ("t",))
     m.add_item("cost", ("t",))
-    m.add_item("margin", ("t",), formula=lambda x: x["sales"] - x["cost"])
-    m.add_check("margin_positive", lambda x: x["margin"] > 0, coords={"t": "Q1"})
+    m.add_item("margin", ("t",), formula=lambda sales, cost: sales - cost)
+    m.add_check("margin_positive", lambda margin: margin > 0, coords={"t": "Q1"})
     return m
 
 

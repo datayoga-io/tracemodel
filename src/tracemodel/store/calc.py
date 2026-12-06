@@ -456,10 +456,10 @@ def item_order(model: tm.Model) -> list[str]:
         reads: set[str] = set()
         if item.formula is not None:
             try:
-                template = model._template(item.formula, item)
+                found = model._lineage(item.formula, item)
             except errors.TraceModelError:
-                template = None
-            reads = {c.item.name for c in template.cells} if template is not None else set()
+                found = None
+            reads = {r.item for r in found.reads} if found is not None else set()
         deps[name] = reads - {name}
     order: list[str] = []
     seen: set[str] = set()

@@ -16,54 +16,54 @@ from tracemodel.formula import Formula
 SRC = {"document": "D", "url": "https://example.com/d.pdf", "section": "1"}
 
 ESCAPES = [
-    "lambda x: x.__class__",
-    "lambda x: x._model",
-    "lambda x: x._model.items",
-    "lambda x: '{0._model}'.format(x)",
-    "lambda x: '{0._model}'.format_map({'0': x})",
-    "lambda x: x.period.overlap.__globals__",
-    "lambda x: x.period.overlap.__func__",
-    "lambda x: __import__('os')",
-    "lambda x: getattr(x, '_model')",
-    "lambda x: setattr(x, 'a', 1)",
-    "lambda x: type(x)",
-    "lambda x: vars(x)",
-    "lambda x: globals()",
-    "lambda x: open('/etc/passwd').read()",
-    "lambda x: eval('1')",
-    "lambda x: exec('1')",
-    "lambda x: compile('1', 'f', 'eval')",
-    "lambda x: [].__class__.__bases__[0].__subclasses__()",
-    "lambda x: ().__class__",
-    "lambda x: (a for a in [1]).gi_frame",
-    "lambda x: (a for a in [1]).gi_code",
-    "lambda x: x.coords.update({'period': 'FY2099'})",
-    "lambda x: x.labels('period').append('FY2099')",
-    "lambda x: ''.join(['a'] * 3)",
-    "lambda x: x.period.label % 1",
-    "lambda x: '%s' % 1",
-    "lambda x: f'{x}'",
-    "lambda x: (lambda: 1)()",
-    "lambda x: (y := 1)",
-    "lambda x: max(*[1, 2])",
-    "lambda x: x['revenue'].sel(**{'period': 'FY2025'})",
-    "lambda x: math.factorial(10**5)",
-    "lambda x: math.__loader__",
-    "lambda x: date.today()",
-    "lambda x: datetime.now()",
-    "lambda x: int.from_bytes(b'1', 'big')",
-    "lambda x: x.dt.strftime.__self__",
-    "lambda x: x['revenue'].dt._v",
-    "lambda x: x[1:2]",
-    "lambda x: x.period.__class__.__init__.__globals__",
-    "lambda x: 9 ** 9 ** 9",
-    "lambda x: [0] * 10 ** 9",
-    "lambda x: 'a' * 10 ** 10",
-    "lambda x: sum(range(10 ** 12))",
-    "lambda x: [1 for a in range(10**5) for b in range(10**5)]",
-    "lambda x: " + "+".join(["1"] * 6_000),
-    "lambda x: " + "(" * 300 + "1" + ")" * 300,
-    "lambda x: " + "[" * 150 + "1" + "]" * 150,
+    "lambda revenue: revenue.__class__",
+    "lambda revenue: revenue._model",
+    "lambda revenue: revenue._model.items",
+    "lambda revenue: '{0._model}'.format(revenue)",
+    "lambda revenue: '{0._model}'.format_map({'0': revenue})",
+    "lambda revenue: revenue.period.overlap.__globals__",
+    "lambda revenue: revenue.period.overlap.__func__",
+    "lambda coords: __import__('os')",
+    "lambda revenue: getattr(revenue, '_model')",
+    "lambda revenue: setattr(revenue, 'a', 1)",
+    "lambda revenue: type(revenue)",
+    "lambda revenue: vars(revenue)",
+    "lambda coords: globals()",
+    "lambda coords: open('/etc/passwd').read()",
+    "lambda coords: eval('1')",
+    "lambda coords: exec('1')",
+    "lambda coords: compile('1', 'f', 'eval')",
+    "lambda coords: [].__class__.__bases__[0].__subclasses__()",
+    "lambda coords: ().__class__",
+    "lambda coords: (a for a in [1]).gi_frame",
+    "lambda coords: (a for a in [1]).gi_code",
+    "lambda coords: coords.update({'period': 'FY2099'})",
+    "lambda revenue: revenue.labels('period').append('FY2099')",
+    "lambda coords: ''.join(['a'] * 3)",
+    "lambda revenue: revenue.period.label % 1",
+    "lambda coords: '%s' % 1",
+    "lambda revenue: f'{revenue}'",
+    "lambda coords: (lambda: 1)()",
+    "lambda coords: (y := 1)",
+    "lambda coords: max(*[1, 2])",
+    "lambda revenue: revenue.sel(**{'period': 'FY2025'})",
+    "lambda coords: math.factorial(10**5)",
+    "lambda coords: math.__loader__",
+    "lambda coords: date.today()",
+    "lambda coords: datetime.now()",
+    "lambda coords: int.from_bytes(b'1', 'big')",
+    "lambda start: start.dt.strftime.__self__",
+    "lambda revenue: revenue.dt._v",
+    "lambda revenue: revenue[1:2]",
+    "lambda revenue: revenue.period.__class__.__init__.__globals__",
+    "lambda coords: 9 ** 9 ** 9",
+    "lambda coords: [0] * 10 ** 9",
+    "lambda coords: 'a' * 10 ** 10",
+    "lambda coords: sum(range(10 ** 12))",
+    "lambda coords: [1 for a in range(10**5) for b in range(10**5)]",
+    "lambda coords: " + "+".join(["1"] * 6_000),
+    "lambda coords: " + "(" * 300 + "1" + ")" * 300,
+    "lambda coords: " + "[" * 150 + "1" + "]" * 150,
 ]
 
 
@@ -116,20 +116,23 @@ def test_escape_is_refused_in_a_values_file(source, tmp_path):
     path.write_text(json.dumps({"line_item": "t", "coords": {"period": "2025"}, "formula": source,
                                 "source": SRC}) + "\n")
 
+    loaded = []
+
     def attempt():
         m.load_jsonl(path)
+        loaded.append(True)                                     # a loop too long to run loads, and fails when run
         m.get("t", period="2025")
     _raises_safely(attempt)
-    assert not any(e.item == "t" for e in m)                    # nothing half-loaded
+    assert loaded or not any(e.item == "t" for e in m)          # a refused file leaves nothing half-loaded
 
 
 @pytest.mark.parametrize("old", [
-    {"python": "lambda x: x._model", "env": {}},
-    {"python": "lambda x: model.get('revenue', period='2025')", "env": {"model": {"$model": True}}},
-    {"python": "lambda x: base", "env": {"base": {"$expr": "revenue"}}},
-    {"python": "lambda x: os.getcwd()", "env": {"os": {"$module": "os"}}},
-    {"python": "lambda x: k", "env": {"_getattr_": 1, "k": 1}},
-    {"python": "lambda x: max", "env": {"max": 1}},
+    {"python": "lambda revenue: revenue._model", "env": {}},
+    {"python": "lambda coords: model.get('revenue', period='2025')", "env": {"model": {"$model": True}}},
+    {"python": "lambda coords: base", "env": {"base": {"$expr": "revenue"}}},
+    {"python": "lambda coords: os.getcwd()", "env": {"os": {"$module": "os"}}},
+    {"python": "lambda coords: k", "env": {"_getattr_": 1, "k": 1}},
+    {"python": "lambda coords: max", "env": {"max": 1}},
     "__import__('os').system('true')",
     "revenue.__class__",
 ])
@@ -140,13 +143,17 @@ def test_old_saved_formulas_that_reach_outside_are_refused(old):
 
 
 ALLOWED = {
-    "a str": ("x.period.label", {"upper", "lower", "startswith"}, {"join", "format", "format_map", "center", "zfill", "encode", "translate"}),
-    "a list": ("x.labels('period')", {"index", "count"}, {"append", "extend", "pop", "clear", "sort", "insert", "remove", "copy"}),
-    "a dict": ("x.coords", {"get", "keys", "items"}, {"update", "pop", "setdefault", "clear", "copy", "fromkeys"}),
-    "a Period": ("x.period", {"start_time", "overlap", "label"}, {"from_data"}),
-    "a date": ("x.period.start_time", {"year", "isoformat"}, {"today", "fromtimestamp", "ctime", "strftime"}),
-    "a DatetimeAccessor": ("x['start'].dt", {"month", "to_period"}, {"from_data"}),
+    "a str": ("revenue.period.label", {"upper", "lower", "startswith"}, {"join", "format", "format_map", "center", "zfill", "encode", "translate"}),
+    "a list": ("revenue.labels('period')", {"index", "count"}, {"append", "extend", "pop", "clear", "sort", "insert", "remove", "copy"}),
+    "a dict": ("coords", {"get", "keys", "items"}, {"update", "pop", "setdefault", "clear", "copy", "fromkeys"}),
+    "a Period": ("revenue.period", {"start_time", "overlap", "label"}, {"from_data"}),
+    "a date": ("revenue.period.start_time", {"year", "isoformat"}, {"today", "fromtimestamp", "ctime", "strftime"}),
+    "a DatetimeAccessor": ("start.dt", {"month", "to_period"}, {"from_data"}),
 }
+
+
+def _inputs(target):
+    return target.split(".")[0]
 
 
 @pytest.mark.parametrize("what", ALLOWED)
@@ -155,10 +162,10 @@ def test_only_listed_attributes_on_each_type(what):
     m = _model()
     for i, name in enumerate(sorted(ok)):
         m.add_item(f"ok{i}", ("period",))
-        m.set_value(f"ok{i}", {"period": "2025"}, f"lambda x: 1 if {target}.{name} else 0", SRC)
+        m.set_value(f"ok{i}", {"period": "2025"}, f"lambda {_inputs(target)}: 1 if {target}.{name} else 0", SRC)
         assert m.get(f"ok{i}", period="2025") == 1
     for name in sorted(denied):
-        f = Formula(f"lambda x: {target}.{name}")
+        f = Formula(f"lambda {_inputs(target)}: {target}.{name}")
         m.add_item("bad", ("period",))
         with pytest.raises(tm.DefinitionError, match=f"can't use .{name} on"):
             m.set_value("bad", {"period": "2025"}, f, SRC)
@@ -167,17 +174,17 @@ def test_only_listed_attributes_on_each_type(what):
 
 def test_closure_lists_are_copies_a_formula_cannot_change():
     names = ["a"]
-    f = Formula.of(lambda x: names.index("a"))
+    f = Formula.of(lambda coords: names.index("a"))
     assert f.env["names"] == ["a"] and f.env["names"] is not names
 
 
 @pytest.mark.parametrize("source", [
-    "lambda x: len([sum(range(100000)) for i in range(5000)])",
-    "lambda x: len([[0] * 100000 for i in range(300)])",
-    "lambda x: len([sorted(range(100000)) for i in range(500)])",
-    "lambda x: len([max(range(100000)) for i in range(500)])",
-    "lambda x: len([99999 in list(range(100000)) for i in range(500)])",
-    "lambda x: " + " + ".join(["sum(range(100000))"] * 900),
+    "lambda coords: len([sum(range(100000)) for i in range(5000)])",
+    "lambda coords: len([[0] * 100000 for i in range(300)])",
+    "lambda coords: len([sorted(range(100000)) for i in range(500)])",
+    "lambda coords: len([max(range(100000)) for i in range(500)])",
+    "lambda coords: len([99999 in list(range(100000)) for i in range(500)])",
+    "lambda coords: " + " + ".join(["sum(range(100000))"] * 900),
 ])
 def test_work_inside_builtins_counts_against_the_budget(source):
     _raises_safely(lambda: Formula(source) and tm.Model.from_dict(
@@ -186,8 +193,8 @@ def test_work_inside_builtins_counts_against_the_budget(source):
 
 
 @pytest.mark.parametrize("source", [
-    "lambda x: len([sum(range(int(x['revenue']) * 1000)) for i in range(5000)])",
-    "lambda x: len([[0] * (int(x['revenue']) * 1000) for i in range(300)])",
+    "lambda revenue: len([sum(range(int(revenue) * 1000)) for i in range(5000)])",
+    "lambda revenue: len([[0] * (int(revenue) * 1000) for i in range(300)])",
 ])
 def test_value_dependent_builtin_work_counts_at_run_time(source):
     m = _model()

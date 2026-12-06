@@ -24,16 +24,16 @@ def build(tm):
     m.add_dimension("period", [f"M{i:02}" for i in range(MONTHS)])
     m.add_item("revenue", ("line", "period"))
     if hasattr(tm, "Formula"):
-        m.add_item("cost", ("line", "period"), formula=lambda x: x["revenue"] * 0.6)
-        m.add_item("margin", ("line", "period"), formula=lambda x: x["revenue"] - x["cost"])
+        m.add_item("cost", ("line", "period"), formula=lambda revenue: revenue * 0.6)
+        m.add_item("margin", ("line", "period"), formula=lambda revenue, cost: revenue - cost)
         m.add_check("COST-BELOW-REVENUE", coords={"line": tm.ANY, "period": tm.ANY},
-                    expect=lambda x: x["cost"] <= x["revenue"])
+                    expect=lambda cost, revenue: cost <= revenue)
     else:
         m.add_item("cost", ("line", "period"), formula=m["revenue"] * 0.6)
         m.add_item("margin", ("line", "period"), formula=m["revenue"] - m["cost"])
         m.add_check("COST-BELOW-REVENUE", coords={"line": tm.ANY, "period": tm.ANY}, expect=m["cost"] <= m["revenue"])
     m.add_item("cum", ("line", "period"),
-               formula=lambda x: x["margin"] + (x.lag("period") if x.coords["period"] != "M00" else 0))
+               formula=lambda margin, cum, coords: margin + (cum.lag("period") if coords["period"] != "M00" else 0))
     with m.transaction():
         for i, j in itertools.product(range(LINES), range(MONTHS)):
             m.set_value("revenue", {"line": f"L{i:04}", "period": f"M{j:02}"}, 100 + i + j, SRC)

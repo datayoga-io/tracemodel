@@ -27,7 +27,7 @@ model.add_dimension("region", ["north", "south"])
 # Items: what we measure, and over which dimensions. profit is calculated, not entered.
 model.add_item("revenue", dims=("region", "period"), dtype=float)
 model.add_item("cost", dims=("region", "period"), dtype=float)
-model.add_item("profit", dims=("region", "period"), dtype=float, formula=lambda x: x["revenue"] - x["cost"])
+model.add_item("profit", dims=("region", "period"), dtype=float, formula=lambda revenue, cost: revenue - cost)
 
 # Facts: each number is entered with where it came from.
 source = {"document": "Q2 sales report", "page": 4}

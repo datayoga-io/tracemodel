@@ -62,7 +62,6 @@ A read is one of:
 - An opaque read warns once, when the formula is added, with `tm.LineageWarning` naming the
   formula's item and the item it can't follow. Every cell of the formula's item counts as reading
   every cell of that item.
-- Formulas of `x` are traced from their source per cell, as above.
 
 ## Errors
 

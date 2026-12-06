@@ -1,4 +1,4 @@
-"""Time dimensions whose labels know their dates: tm.period_range and x.period."""
+"""Time dimensions whose labels know their dates: tm.period_range and an input's .period."""
 
 import json
 from datetime import date
@@ -132,10 +132,10 @@ def m():
     m.add_item("end", (), dtype="date")
     m.add_item("milestone_date", (), dtype="date")
     m.add_item("milestone_amount", ())
-    m.add_item("retainer", ("month",), formula=lambda x: x["fee"] * x.period.overlap(x["start"], x["end"]))
+    m.add_item("retainer", ("month",), formula=lambda fee, start, end: fee * fee.period.overlap(start, end))
     m.add_item("milestone", ("month",),
-               formula=lambda x: x["milestone_amount"] if x["milestone_date"] in x.period else 0)
-    m.add_item("after_start", ("month",), dtype=int, formula=lambda x: int(x["start"] < x.period))
+               formula=lambda milestone_amount, milestone_date: milestone_amount if milestone_date in milestone_amount.period else 0)
+    m.add_item("after_start", ("month",), dtype=int, formula=lambda start: int(start < start.period))
     with m.transaction():
         m.set_value("fee", {}, 31_000, SRC)
         m.set_value("start", {}, "2026-03-16", SRC)
@@ -168,7 +168,7 @@ def test_dimension_knows_its_dates(m):
 
 def test_a_date_matches_its_label(m):
     m.add_item("same_month", ("month",), dtype=int,
-               formula=lambda x: int(x["milestone_date"].dt.to_period("M") == x.period))
+               formula=lambda milestone_date: int(milestone_date.dt.to_period("M") == milestone_date.period))
     assert column(m, "same_month") == [0, 0, 0, 1, 0, 0]
 
 
@@ -191,17 +191,19 @@ def test_x_period_needs_one_time_dim():
     m.add_dimension("month", tm.period_range("2026-01", periods=2))
     m.add_dimension("year", tm.period_range("2026", periods=1, freq="Y"))
     m.add_dimension("line", ["a"])
-    with pytest.raises(tm.DefinitionError, match="none of this cell's dims"):   # caught when added
-        m.add_item("by_line", ("line",), formula=lambda x: x.period.days)
-    with pytest.raises(tm.DefinitionError, match=r"x.periods\['month'\]"):
-        m.add_item("both", ("month", "year"), formula=lambda x: x.period.days)
-    m.add_item("days", ("month", "year"), formula=lambda x: x.periods["month"].days)
+    m.add_item("by_line", ("line",), formula=lambda by_line: by_line.period.days)
+    with pytest.raises(tm.DefinitionError, match="none of this cell's dims"):   # caught when the cell runs
+        m.get("by_line", line="a")
+    m.add_item("both", ("month", "year"), formula=lambda both: both.period.days)
+    with pytest.raises(tm.DefinitionError, match=r"both.periods\['month'\]"):
+        m.get("both", month="2026-02", year="2026")
+    m.add_item("days", ("month", "year"), formula=lambda days: days.periods["month"].days)
     assert m.get("days", month="2026-02", year="2026") == 28
 
 
 def test_value_check_reads_the_period(m):
     m.add_check("MILESTONE-IN-RANGE", coords={"month": ["2026-04"]},
-                expect=lambda x: x["milestone_date"] in x.period)
+                expect=lambda milestone_date: milestone_date in milestone_date.period)
     assert m.check().ok
 
 
@@ -230,8 +232,8 @@ def test_52_53_week_spine(tmp_path):
     m.add_dimension("quarter", tm.period_range("2024Q1", periods=4, freq="Q-JAN-SAT-NEAREST-4"))
     m.add_item("per_day", ())
     m.add_item("ship_date", (), dtype="date")
-    m.add_item("spend", ("fy",), formula=lambda x: x["per_day"] * x.period.days)
-    m.add_item("shipped", ("fy",), dtype=int, formula=lambda x: int(x["ship_date"] in x.period))
+    m.add_item("spend", ("fy",), formula=lambda per_day: per_day * per_day.period.days)
+    m.add_item("shipped", ("fy",), dtype=int, formula=lambda ship_date: int(ship_date in ship_date.period))
     with m.transaction():
         m.set_value("per_day", {}, 10, SRC)
         m.set_value("ship_date", {}, "2024-09-29", SRC)  # a Sunday: the first day of FY2025
