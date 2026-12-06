@@ -52,6 +52,37 @@ shows which numbers broke a rule ([Data quality](https://datayoga-io.github.io/t
 [Example](https://datayoga-io.github.io/tracemodel/example/), and Apple's FY2024–FY2025 10-K runs in
 [Colab](https://colab.research.google.com/github/datayoga-io/tracemodel/blob/main/apple.ipynb).
 
+**Facts that arrive one at a time.** When you don't know the labels in advance (payments, invoices, readings), declare the
+dimension `open=True` and enter each fact with `set_value`: a new label is added as it arrives. Date labels are written as
+`"YYYY-MM-DD"`. A formula totals them with `.items()`, which gives each entered fact as its labels (a tuple, in the order of the
+item's `dims`) and its value, and a check can run over every label with `tm.ANY`. To total by month, declare the months you want
+as date labels (the first of each month) and compare each fact's date with `d.replace(day=1)`; inside a formula a date is a
+`datetime.date`, so `.year`, `.month` and `.replace(...)` work:
+
+```python
+model = tm.Model()
+model.add_dimension("supplier", open=True)
+model.add_dimension("paid_on", open=True, dtype="date")
+model.add_item("amount", dims=("paid_on", "supplier"))
+model.add_item("total_paid", dims=("supplier",),
+               formula=lambda amount, coords: sum(v for (date, s), v in amount.items() if s == coords["supplier"]))
+model.add_dimension("month", ["2026-01-01", "2026-02-01"], dtype="date")
+model.add_item("paid_in_month", dims=("month",),
+               formula=lambda amount, coords: sum(v for (date, s), v in amount.items() if date.replace(day=1) == coords["month"]))
+model.add_check("NO_NEGATIVE", lambda amount: all(v >= 0 for _, v in amount.items()))     # one run over all payments
+
+model.set_value("amount", {"paid_on": "2026-01-05", "supplier": "Acme"}, 100, {"document": "invoice 17"})
+model.set_value("amount", {"paid_on": "2026-02-09", "supplier": "Acme"}, 70, {"document": "invoice 21"})
+model.set_value("amount", {"paid_on": "2026-02-11", "supplier": "Bolt"}, 130, {"document": "invoice 22"})
+model.get("total_paid", supplier="Acme")      # 170
+model.get("paid_in_month", month="2026-02-01")   # 200
+model.check()                                 # NO_NEGATIVE passes
+```
+
+A payment dated in a month you did not declare is in no month's total, so declare every month you report. To check each label on its own instead, name the dimensions in `coords`: `model.add_check("NO_NEGATIVE", lambda amount: amount >= 0,
+coords={"paid_on": tm.ANY, "supplier": tm.ANY})` runs once per date and supplier, and a combination with no entered value is
+reported as missing. More in [Formulas](https://datayoga-io.github.io/tracemodel/reference/formulas/).
+
 **Compared with Excel and pandas.**
 
 | | Excel | pandas / xarray | tracemodel |
