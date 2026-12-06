@@ -230,4 +230,7 @@ RestrictedPython, which routes every attribute, `[]` and loop through tracemodel
 - **Attributes**: only those listed for each kind of object (`x`, inputs, `coords`, periods, dates,
   `.dt`, text, lists and dicts); never a name starting with `_`.
 - **Size**: text, lists and `range` up to 100,000 items, whole numbers up to about 3,000 digits,
-  a million loop steps per run; `9**9**9` or `[0] * 10**9` raise instead of hanging.
+  a million loop steps per run; `9**9**9` or `[0] * 10**9` raise instead of hanging. A pass over
+  an input's cells (`amount.items()`) is as long as the data the model holds, so the first four
+  passes over each input in a run don't count against the million: `paid` over a million entered
+  lines runs. A loop over the cells inside a loop over them, or other work, still counts.

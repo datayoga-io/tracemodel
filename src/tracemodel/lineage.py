@@ -268,6 +268,7 @@ class Lineage:
     branched: bool = False  # a branch on a value: some reads may not happen in a run
     labels: bool = False  # it uses the reader's labels itself (coords, children, attrs ...)
     dims: frozenset[str] = frozenset()  # the reader's dims its reads take a label from
+    listed: frozenset[str] = frozenset()  # dims whose labels it goes through (labels(dim), children(dim)): a new one reaches it
 
     @property
     def opaque(self) -> list[str]:
@@ -418,6 +419,7 @@ class _Analysis:
         self.branched = False
         self.labels = False
         self.used: set[str] = set()
+        self.listed: set[str] = set()
         self.budget = _Budget(WALK_STEPS, f"formula {formula.body!r} takes more than {WALK_STEPS:,} steps to check")
 
     def run(self, names: tuple[str, ...]) -> Lineage:
@@ -449,7 +451,7 @@ class _Analysis:
                 reads.append(r)
         for name in dict.fromkeys(self.opaque):
             reads.append(Opaque(name))
-        return Lineage(reads, self.branched, self.labels, frozenset(self.used))
+        return Lineage(reads, self.branched, self.labels, frozenset(self.used), frozenset(self.listed))
 
     def fail(self, node: ast.AST, why: str) -> DefinitionError:
         return DefinitionError(f"formula {self.formula.body!r}: {ast.unparse(node)}: {why}")
@@ -909,6 +911,8 @@ class _Analysis:
         if not isinstance(dim, str) or dim not in self.model.dimensions:
             raise self.fail(node, f".{name}({dim!r}): no dimension {dim!r}")
         dimension = self.model.dimensions[dim]
+        if name in ("labels", "children"):
+            self.listed.add(dim)
         if name == "labels":
             constraint: Constraint = ANY
             in_use = {a for label in dimension.coords for a in dimension[label].attrs}
@@ -1041,12 +1045,14 @@ def matches(read: Read, model: Model, at: Mapping[str, str], key: tuple[str, tup
                 return False
         return True
     for d, c in read.constraints.items():
-        if not _meets(model, d, cell[d], c, at):
+        if not meets(model, d, cell[d], c, at):
             return False
     return True
 
 
-def _meets(model: Model, d: str, label: str, c: Constraint, at: Mapping[str, str]) -> bool:
+def meets(model: Model, d: str, label: str, c: Constraint, at: Mapping[str, str]) -> bool:
+    """Whether a label of the read dim `d` meets the constraint for the reader at `at` (a label a function fails on
+    may: it counts as met)."""
     if isinstance(c, AnyLabel):
         return True
     value = _apply(c.fn, model, d, label)
@@ -1194,4 +1200,4 @@ def opaque_warning(where: str, reader: str, opaque: list[str]) -> str:
 
 __all__ = ["ANY", "CHECK_SUBSET", "IDENTITY", "AnyLabel", "Attr", "Const", "Coord", "CoordFn", "EqualsConst",
            "EqualsCoord", "Expr", "Identity", "LabelFn", "Lineage", "LineageMismatch", "LineageWarning", "Opaque",
-           "Parent", "Point", "Shift", "Slice", "analyse", "cells", "matches", "read_patterns", "readers"]
+           "Parent", "Point", "Shift", "Slice", "analyse", "cells", "matches", "meets", "read_patterns", "readers"]
