@@ -1206,6 +1206,30 @@ class Model:
                 raise
         self._emit("value.clear", {"item": line_item, "coords": full}, _value_data(previous), None)
 
+    @_writes
+    def move_value(self, line_item: str, coords: Mapping[str, str], to: Mapping[str, str]) -> None:
+        """Move an entered value to other coordinates of the same item, with its source (and a nil as a nil):
+        the old cell is left empty, so there is no stale value behind.
+
+            model.move_value("rent", {"property": "A", "month": "2026-01"}, {"property": "A", "month": "2026-02"})
+
+        `to` is the full set of coordinates. The cell must have an entered value, and the target must have none:
+        `clear_value` it first to replace it. Nothing changes if the move is refused."""
+        key, full = self._key(line_item, coords)
+        target_key, target = self._key(line_item, to)
+        if key == target_key:
+            raise DefinitionError(f"{line_item}{_fmt(full)}: move_value to the same cell; give other coordinates in `to`")
+        entry = self._entries.get(key)
+        if entry is None:
+            raise MissingValue(f"{line_item}{_fmt(full)} has no value to move (a calculated cell has none: "
+                               f"set_value at the new coordinates instead)")
+        if target_key in self._entries:
+            raise DefinitionError(f"{line_item}{_fmt(target)} already has a value; clear_value it first "
+                                  f"to replace it, then move_value")
+        with self._atomic():
+            self.set_value(line_item, target, entry.value, entry.source)
+            self.clear_value(line_item, full)
+
     def seed(self, entered: Iterable[tuple[str, Mapping[str, str], Any]] = (),
              calculated: Iterable[tuple[str, Mapping[str, str], Any]] = (), replace: bool = False) -> None:
         """Load values into this model without recording them, checking them as a change, or recalculating:

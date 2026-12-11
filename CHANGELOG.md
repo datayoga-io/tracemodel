@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`move_value(line_item, coords, to)`** moves an entered value to other coordinates, with its source, and leaves no stale cell behind.
+
 ## 0.6.0 — 2026-12-06
 
 - **Breaking: `lambda x` is gone; formulas name their inputs.** A formula, check or cell formula

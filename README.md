@@ -83,6 +83,8 @@ A payment dated in a month you did not declare is in no month's total, so declar
 coords={"paid_on": tm.ANY, "supplier": tm.ANY})` runs once per date and supplier, and a combination with no entered value is
 reported as missing. More in [Formulas](https://datayoga-io.github.io/tracemodel/reference/formulas/).
 
+A value entered at the wrong coordinates is fixed with `model.move_value("amount", {...}, {...})`: it takes the source along and leaves no stale cell.
+
 **Compared with Excel and pandas.**
 
 | | Excel | pandas / xarray | tracemodel |
