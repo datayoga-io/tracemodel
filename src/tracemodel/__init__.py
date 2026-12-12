@@ -31,7 +31,7 @@ from .log import LogError, StaleRef, TornLog
 from .model import ANY, Check, Item, Model, filter_by_attrs
 from .ops import Op
 from .periods import Period, PeriodRange, period_range
-from .repo import Approved, CommitInfo, Conflict, Conflicted, Rebased, Repo, Version
+from .repo import Approved, CommitInfo, Conflict, Conflicted, Rebased, Repo, Tag, Version
 from .table import Table
 from .values import NIL, Entry, Ref, Report, Trace
 
@@ -82,6 +82,7 @@ __all__ = [
     "Report",
     "StaleRef",
     "Table",
+    "Tag",
     "TornLog",
     "Trace",
     "TraceModelError",
