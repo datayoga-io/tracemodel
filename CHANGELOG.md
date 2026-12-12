@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 — 2026-12-12
 
 - **Tags: `repo.commit(message, tag="schema/3")`** names a commit. `repo.tags(prefix)` lists a branch's tags, newest first, and a tag name works wherever a commit id does (`at`, `show`, `export`, `new_branch`). Tags live in the log, so a branch made from a tagged commit carries them.
 - **`move_value(line_item, coords, to)`** moves an entered value to other coordinates, with its source, and leaves no stale cell behind.

@@ -1598,7 +1598,7 @@ wheels = [
 
 [[package]]
 name = "pytracemodel"
-version = "0.6.0"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
     { name = "orjson", marker = "sys_platform != 'emscripten'" },
