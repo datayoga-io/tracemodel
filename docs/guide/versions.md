@@ -23,11 +23,12 @@ repo.export("m.json", "m.values.jsonl")        # the head as tracemodel's files,
 | `tm.Repo.open(path, author, *, branch="main", strict=True, self_approve=True)` | Opens the repo in a directory, making it if needed. `strict=False` drops a last line a crash cut short instead of refusing to open. `self_approve=False` for an author whose changes someone else must accept, such as an agent (see Review). |
 | `tm.Repo.memory(author)` | A repo kept in memory only, e.g. for tests. |
 | `repo.model` | The checked-out branch's model: its head, plus changes not yet committed. Changes made through it are recorded (see Recording changes) and stay pending until `commit`. |
-| `repo.commit(message)` | Writes the pending changes to the log as one commit. Refused with nothing pending, or while the model has an open transaction. |
+| `repo.commit(message, tag=None)` | Writes the pending changes to the log as one commit. `tag="schema/3"` (or a list) names it. Refused with nothing pending, or while the model has an open transaction. |
+| `repo.tags(prefix="", branch=None)` | The tags on a branch's history, newest first, as `tm.Tag` (`name`, `commit`): `repo.tags("schema/")[0]` is the latest. A branch carries the tags of the commits it was made from; the same name may be on many branches. |
 | `repo.discard()` | Drops the pending changes. |
 | `repo.status()` | The pending changes, as `tm.Op`. |
-| `repo.log()`, `repo.show(commit)` | Commits as `tm.CommitInfo` (`id`, `short`, `parent`, `author`, `at`, `message`, `ops`). |
-| `repo.at(commit)` | The model at a commit (an id, a unique prefix, or a branch name), read-only: its verbs raise `DefinitionError`. |
+| `repo.log()`, `repo.show(commit)` | Commits as `tm.CommitInfo` (`id`, `short`, `parent`, `author`, `at`, `message`, `ops`, `tags`). |
+| `repo.at(commit)` | The model at a commit (an id, a unique prefix, a tag, or a branch name), read-only: its verbs raise `DefinitionError`. |
 | `repo.history(item, **coords)` | Every change to one value, oldest first, as `tm.Version` (`commit`, `op`, `value`); without coords on an item with dims, the changes to its definition. |
 | `repo.new_branch(name, frm=None)` | Makes a branch at the head of `frm` (a branch, default the checked-out one, or a commit). |
 | `repo.checkout(name)`, `repo.branch`, `repo.branches()`, `repo.head_of(name)` | Switches the branch `model` and `commit` work on (refused while changes are pending); the checked-out branch; every branch; where one points. |

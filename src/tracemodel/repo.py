@@ -27,7 +27,7 @@ from .log import ROOT, Commit, Log, LogError, LogFile, Record, make_change, make
 from .model import Model
 from .ops import Op, apply, replay, same, state
 
-__all__ = ["Approved", "CommitInfo", "Conflict", "Conflicted", "Rebased", "Repo", "Version"]
+__all__ = ["Approved", "CommitInfo", "Conflict", "Conflicted", "Rebased", "Repo", "Tag", "Version"]
 
 MAIN = "main"
 _KEEP = 8  # models at past commits kept for reading
@@ -43,13 +43,23 @@ class CommitInfo:
     at: str
     message: str
     ops: tuple[Op, ...]
+    tags: tuple[str, ...] = ()
 
     @property
     def short(self) -> str:
         return self.id[:8]
 
     def __str__(self) -> str:
-        return f"{self.short}  {self.at}  {self.author}  {self.message} ({len(self.ops)} changes)"
+        tagged = f"  [{', '.join(self.tags)}]" if self.tags else ""
+        return f"{self.short}  {self.at}  {self.author}  {self.message} ({len(self.ops)} changes){tagged}"
+
+
+@dataclass(frozen=True)
+class Tag:
+    """A name a commit was given when it was made."""
+
+    name: str
+    commit: str
 
 
 @dataclass(frozen=True)
@@ -487,10 +497,15 @@ class Repo:
         """The changes made to `model` and not yet committed."""
         return list(self._model._journal) if self._model is not None and self._model._journal else []
 
-    def commit(self, message: str) -> CommitInfo:
-        """Write the pending changes to the log as one commit on the checked-out branch."""
+    def commit(self, message: str, tag: str | list[str] | tuple[str, ...] | None = None) -> CommitInfo:
+        """Write the pending changes to the log as one commit on the checked-out branch.
+
+        `tag` names the commit, e.g. tag="schema/3" (one name or several). A tag lives in the
+        commit, so a branch made from it carries it; the same name may be on many branches.
+        `tags()` lists them, and a tag name works wherever a commit id does (`at`, `show`, `export`)."""
         if not isinstance(message, str) or not message.strip():
             raise DefinitionError("a commit needs a message: what changed and why")
+        names = self._tag_names(tag)
         model = self._model
         if model is not None and model._tx is not None:
             raise DefinitionError("the model has an open transaction; commit or roll it back first")
@@ -501,7 +516,10 @@ class Repo:
             from .log import StaleRef
 
             raise StaleRef(self._branch, self._model_head, self.head)
-        commit = self._write(ops, message, info={"approved": True} if self.self_approve else None)
+        info: dict[str, Any] = {"approved": True} if self.self_approve else {}
+        if names:
+            info["tags"] = list(names)
+        commit = self._write(ops, message, info=info or None)
         model._journal.clear()  # type: ignore[union-attr]
         self._model_head = commit.id
         return self._info(commit)
@@ -517,8 +535,15 @@ class Repo:
         return [self._info(self._log.commit(c)) for c in self._log.ancestry(head)]
 
     def show(self, commit: str) -> CommitInfo:
-        """One commit, by its id or a unique prefix of it."""
-        return self._info(self._log.commit(commit))
+        """One commit, by its id, a unique prefix of it, or a tag."""
+        return self._info(self._log.commit(self._commit_of(commit)))
+
+    def tags(self, prefix: str = "", branch: str | None = None) -> list[Tag]:
+        """The tags on a branch's history (the checked-out one by default), newest first,
+        whose name starts with `prefix`: repo.tags("schema/")[0] is the latest schema version."""
+        head = self._log.head(branch or self._branch)
+        return [Tag(t, c) for c in self._log.ancestry(head) for t in self._log.commit(c).info.get("tags", ())
+                if t.startswith(prefix)]
 
     def at(self, commit: str) -> Model:
         """The model at a commit (an id or a unique prefix of one) or at a branch's head:
@@ -620,10 +645,37 @@ class Repo:
             self._log.add(r)
 
     def _commit_of(self, name: str) -> str:
-        """A branch's head, or a commit from its id or a unique prefix."""
+        """A branch's head, a tag's nearest commit on the checked-out branch, or a commit from
+        its id or a unique prefix."""
         if name in self._log._moves or name == self._branch:
             return self._log.head(name)
-        return self._log.resolve(name)
+        for tag in self.tags():
+            if tag.name == name:
+                return tag.commit
+        try:
+            return self._log.resolve(name)
+        except LogError:
+            tags = sorted({t.name for t in self.tags()})
+            raise LogError(f"no commit matches {name!r}, and it is no branch or tag; branches: "
+                           f"{', '.join(self.branches()) or 'none'}; tags here: {', '.join(tags) or 'none'}") from None
+
+    def _tag_names(self, tag: Any) -> tuple[str, ...]:
+        if tag is None:
+            return ()
+        names = (tag,) if isinstance(tag, str) or not hasattr(tag, "__iter__") else tuple(tag)
+        out: list[str] = []
+        for t in names:
+            if not isinstance(t, str) or not t:
+                raise DefinitionError(f"a tag is a non-empty string such as 'schema/3', got {t!r}")
+            if t != t.strip() or any(c.isspace() for c in t):
+                raise DefinitionError(f"a tag has no spaces, got {t!r}: use 'schema/3' or 'before-merge'")
+            if all(c in "0123456789abcdef" for c in t):
+                raise DefinitionError(f"tag {t!r} looks like a commit id: add a letter outside a-f or a '/', e.g. 'v{t}'")
+            if t in self._log._moves:
+                raise DefinitionError(f"tag {t!r} is also a branch name: pick another name for the tag")
+            if t not in out:
+                out.append(t)
+        return tuple(out)
 
     def _after(self, head: str, point: str) -> list[str]:
         """The commits after `point` up to `head`, oldest first."""
@@ -632,7 +684,7 @@ class Repo:
 
     def _info(self, commit: Commit) -> CommitInfo:
         return CommitInfo(commit.id, commit.parent, commit.author, commit.at, commit.message,
-                          tuple(c.op for c in self._log.changes_in(commit.id)))
+                          tuple(c.op for c in self._log.changes_in(commit.id)), tuple(commit.info.get("tags", ())))
 
     def __repr__(self) -> str:
         where = f" at {self.head[:8]}" if self.head else " (no commits)"

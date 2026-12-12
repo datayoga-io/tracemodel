@@ -181,3 +181,80 @@ def test_the_log_is_lines_of_json(tmp_path):
 def test_a_repo_needs_an_author():
     with pytest.raises(tm.DefinitionError, match="needs an author"):
         tm.Repo.memory("")
+
+
+# -- tags: a name on a commit, kept in the log ----------------------------------------------
+def test_a_commit_can_carry_a_tag_and_the_tag_names_it(repo):
+    repo.model.set_value("qty", {"term": "T1"}, 48, SRC)
+    c = repo.commit("48, per the update", tag="schema/2")
+    assert c.tags == ("schema/2",)
+    assert repo.show(c.id).tags == ("schema/2",)
+    assert repo.at("schema/2").get("qty", term="T1") == 48
+    assert [t.name for t in repo.tags()] == ["schema/2"] and repo.tags()[0].commit == c.id
+
+
+def test_tags_are_listed_newest_first_and_filtered_by_prefix(repo):
+    repo.model.set_value("qty", {"term": "T1"}, 41, SRC)
+    repo.commit("a", tag=["schema/1", "baseline"])
+    repo.model.set_value("qty", {"term": "T1"}, 42, SRC)
+    repo.commit("b", tag="schema/2")
+    assert [t.name for t in repo.tags()] == ["schema/2", "schema/1", "baseline"]
+    assert [t.name for t in repo.tags("schema/")] == ["schema/2", "schema/1"]
+    assert repo.tags("nothing") == []
+
+
+def test_a_tag_name_finds_the_nearest_commit_that_has_it(repo):
+    repo.model.set_value("qty", {"term": "T1"}, 41, SRC)
+    old = repo.commit("a", tag="release")
+    repo.model.set_value("qty", {"term": "T1"}, 42, SRC)
+    new = repo.commit("b", tag="release")
+    assert repo.show("release").id == new.id != old.id
+    assert repo.at("release").get("qty", term="T1") == 42
+
+
+def test_a_branch_made_after_a_tag_carries_it_and_one_made_before_does_not(repo):
+    repo.new_branch("early")
+    repo.model.set_value("qty", {"term": "T1"}, 50, SRC)
+    repo.commit("v2", tag="schema/2")
+    repo.new_branch("late")
+    assert [t.name for t in repo.tags(branch="late")] == ["schema/2"]
+    assert repo.tags(branch="early") == []
+    repo.checkout("late")
+    assert repo.show("schema/2").message == "v2"
+
+
+def test_tags_survive_reopening_the_log(tmp_path):
+    r = tm.Repo.open(tmp_path, "oren", clock=clock())
+    first_commit(r)
+    r.model.set_value("qty", {"term": "T1"}, 7, SRC)
+    r.commit("seven", tag="schema/2")
+    again = tm.Repo.open(tmp_path, "oren")
+    assert [t.name for t in again.tags()] == ["schema/2"]
+    assert again.log()[0].tags == ("schema/2",)
+
+
+def test_a_tag_is_exported_by_name(repo, tmp_path):
+    repo.model.set_value("qty", {"term": "T1"}, 48, SRC)
+    repo.commit("48", tag="v48")
+    repo.model.set_value("qty", {"term": "T1"}, 99, SRC)
+    repo.commit("99")
+    repo.export(tmp_path / "m.json", tmp_path / "m.jsonl", at="v48")
+    m = tm.load(tmp_path / "m.json")
+    m.load_jsonl(tmp_path / "m.jsonl")
+    assert m.get("qty", term="T1") == 48
+
+
+def test_bad_tags_say_what_to_use(repo):
+    repo.model.set_value("qty", {"term": "T1"}, 5, SRC)
+    for bad, why in [("", "non-empty"), (" v1", "spaces"), ("deadbeef", "commit id"), ("main", "branch"), (3, "string")]:
+        with pytest.raises(tm.DefinitionError, match=why):
+            repo.commit("x", tag=bad)
+    assert repo.status()  # nothing was written
+    assert [t.name for t in repo.tags()] == []
+
+
+def test_an_unknown_name_lists_the_tags(repo):
+    repo.model.set_value("qty", {"term": "T1"}, 5, SRC)
+    repo.commit("x", tag="v1")
+    with pytest.raises(LogError, match="v1"):
+        repo.at("v2")
