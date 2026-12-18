@@ -187,6 +187,12 @@ def rows(model: Model, cell: Cell, entered: Iterable[tuple[str, tuple[str, ...]]
     combination along closed dims, and along open ones only those entered (or every one, for a formula item).
     `entered` narrows the entered cells to look at (by default all of them)."""
     free = cell.free_dims()
+    if not sparse(model, cell.item):
+        for d in free:
+            if model.dimensions[d].unbounded:
+                raise DefinitionError(
+                    f"{cell.item.name}: {d!r} is unbounded, so there is no list of its dates to go through; read the "
+                    f"dates you want one at a time, e.g. get({cell.item.name!r}, {d}='2026-03-01') for each")
     labels = [model.dimensions[d].coords for d in free]
     if not sparse(model, cell.item):
         return [dict(zip(free, combo)) for combo in itertools.product(*labels)]

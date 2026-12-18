@@ -85,6 +85,8 @@ reported as missing. More in [Formulas](https://datayoga-io.github.io/tracemodel
 
 For months, quarters or years, build the dimension with `tm.period_range("2026-01", "2026-06", freq="M")` rather than a list of dates: a label is then also its period, so a formula can prorate by days without any date arithmetic. `coords["month"].overlap(start, end)` is the share of the month (0 to 1) that falls between two dates, both included, so a monthly fee that starts mid-month is `fee * coords["month"].overlap(start, end)`. To spread a total over the days of the contract instead, use the days inside each month: `total * coords["month"].overlap(start, end) * coords["month"].days / ((end - start).days + 1)`. `.start_time` and `d in coords["month"]` work too. See [Time dimensions](https://datayoga-io.github.io/tracemodel/reference/values/).
 
+For a schedule spread over days with no fixed end, declare the dimension `add_dimension("day", freq="D", unbounded=True)`: every date is a label, so any day can be read (`model.get("payment", day="2031-07-09")`) and there is no list to run off the end of. A table of calculated cells over it has no list of dates to go through, so read the dates you want one at a time.
+
 A value entered at the wrong coordinates is fixed with `model.move_value("amount", {...}, {...})`: it takes the source along and leaves no stale cell.
 
 **Compared with Excel and pandas.**
