@@ -30,6 +30,7 @@ Anaplan; the entry has `overrides_formula=True`.
 | `coords` | this cell's labels, e.g. `{"period": "Q2"}` |
 | `cash.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
 | `cash.children("region")`, `cash.parent("region")`, `cash.labels("line")` | labels from the dimensions (see Totals across a dimension, and Rollups in [Data quality](checks.md)) |
+| `payment.labels("day", start, end)` | the dates from `start` to `end`, both included, of an unbounded dimension (see Open and date dimensions in [Model](model.md)) |
 | `cash.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
 | `cash.period`, `cash.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
 | `cash.is_nil()` | whether the cell read was entered as `tm.NIL` |

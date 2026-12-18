@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 from . import dates
 from .errors import DefinitionError
 from .expr import Cell
-from .formula import CellValue, Formula, allow_attrs, data_pass
+from .formula import CellValue, Formula, allow_attrs, charge, data_pass
 from .periods import Period, PeriodLabel
 
 if TYPE_CHECKING:
@@ -192,7 +192,8 @@ def rows(model: Model, cell: Cell, entered: Iterable[tuple[str, tuple[str, ...]]
             if model.dimensions[d].unbounded:
                 raise DefinitionError(
                     f"{cell.item.name}: {d!r} is unbounded, so there is no list of its dates to go through; read the "
-                    f"dates you want one at a time, e.g. get({cell.item.name!r}, {d}='2026-03-01') for each")
+                    f"dates you want one at a time, e.g. get({cell.item.name!r}, {d}='2026-03-01') for each, or total them in "
+                    f"a formula with labels({d!r}, first, last)")
     labels = [model.dimensions[d].coords for d in free]
     if not sparse(model, cell.item):
         return [dict(zip(free, combo)) for combo in itertools.product(*labels)]
@@ -373,13 +374,35 @@ class ItemArg(CellValue):
         hierarchy, label = self._hierarchy(dim, "parent")
         return hierarchy.parent(label)
 
-    def labels(self, dim: str, **attrs: Any) -> list[Any]:
+    def labels(self, dim: str, *span: Any, **attrs: Any) -> list[Any]:
         """The labels of a dimension, in order (dates on a date dimension). With attrs, only those whose attrs equal
         every value given: sum(spend.sel(line=c) for c in spend.labels("line", type="fixed")). An attr that no label
-        of the dimension has is an error, so a misspelt name cannot quietly select nothing."""
+        of the dimension has is an error, so a misspelt name cannot quietly select nothing.
+
+        An unbounded dimension has no list: give the dates it runs between, both included, as dates, text or date
+        cells: sum(payment.sel(day=d) for d in payment.labels("day", start, end)). Without them an entered item lists
+        the dates it was entered at, and a calculated item is refused."""
         if dim not in self._model.dimensions:
             raise DefinitionError(f"{self._name}.labels({dim!r}): no dimension {dim!r}")
         dimension = self._model.dimensions[dim]
+        if span:
+            if len(span) != 2 or attrs:
+                raise DefinitionError(f"{self._name}.labels({dim!r}, first, last) takes two dates and no attrs, "
+                                      f"e.g. {self._name}.labels({dim!r}, start, end)")
+            if not dimension.unbounded:
+                raise DefinitionError(f"{self._name}.labels({dim!r}, first, last): a range of dates is for an unbounded "
+                                      f"dimension; {dim!r} lists its own labels with {self._name}.labels({dim!r})")
+            first, last = (self._date(dimension, end) for end in span)
+            n = max((last - first).days + 1, 0)
+            charge(n)  # a long range is work, counted before it is built
+            return [first + timedelta(days=i) for i in range(n)]
+        if dimension.unbounded:
+            item = self._cell.item
+            if item.formula is not None:
+                raise DefinitionError(f"{self._name} is calculated over {dim!r}, which is unbounded, so it has no list "
+                                      f"of dates; give the range, e.g. {self._name}.labels({dim!r}, start, end)")
+            at = item.dims.index(dim)
+            return sorted({date.fromisoformat(k[1][at]) for k in self._model._entered(item.name)})
         if attrs:
             in_use = {name for label in dimension.coords for name in dimension[label].attrs}
             for name in attrs:
@@ -390,6 +413,16 @@ class ItemArg(CellValue):
                  if all(name in dimension[label].attrs and dimension[label].attrs[name] == value
                         for name, value in attrs.items())]
         return [label_value(self._model, dim, label) for label in found]
+
+    def _date(self, dimension: Any, value: Any) -> date:
+        """An end of a range as a date: a date, text "YYYY-MM-DD", or a cell holding one (which is read, and traced)."""
+        get = getattr(value, "_get", None)
+        if get is not None:
+            value = get()
+        if value is None or not isinstance(value, (date, str)):
+            raise DefinitionError(f"{self._name}.labels({dimension.name!r}, first, last): {value!r} is not a date; give a "
+                                  "date, text such as '2026-03-14', or a date item")
+        return date.fromisoformat(dimension.label(value))
 
     @property
     def period(self) -> Period:

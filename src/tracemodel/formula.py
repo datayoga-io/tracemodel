@@ -164,6 +164,11 @@ class _Budget:
 
 
 _ACTIVE: list[_Budget] = [_Budget()]  # the innermost formula call's budget is last
+
+
+def charge(n: int) -> None:
+    """Count `n` steps of work against the running formula's budget (a long list built at once)."""
+    _ACTIVE[-1].charge(n)
 _SIZED = (str, list, tuple, dict, set, frozenset, range)
 
 
@@ -807,4 +812,4 @@ def _closure_values(fn: Callable[..., Any], node: ast.Lambda, source: str, what:
 
 
 __all__ = ["BINARY", "BUILTINS", "OP_TEXT", "CellValue", "Formula", "FormulaBase", "Uncompiled", "allow_attrs",
-           "compare"]
+           "charge", "compare"]
