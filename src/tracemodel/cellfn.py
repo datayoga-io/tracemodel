@@ -22,7 +22,7 @@ from . import dates
 from .errors import DefinitionError
 from .expr import Cell
 from .formula import CellValue, Formula, allow_attrs, data_pass
-from .periods import Period
+from .periods import Period, PeriodLabel
 
 if TYPE_CHECKING:
     from .model import Item, Model
@@ -148,8 +148,10 @@ def label_value(model: Model, dim: str, label: str) -> Any:
 
 
 def coords_of(model: Model, at: Mapping[str, str]) -> MappingProxyType:
-    """`coords`: the labels of the cell being calculated, read-only, dates as datetime.date."""
-    return MappingProxyType({d: label_value(model, d, label) for d, label in at.items()})
+    """`coords`: the labels of the cell being calculated, read-only, dates as datetime.date, a time dimension's label
+    as text that also holds its period (coords["month"].days)."""
+    return MappingProxyType({d: PeriodLabel(model.dimensions[d].period(label)) if model.dimensions[d].time is not None
+                             else label_value(model, d, label) for d, label in at.items()})
 
 
 def sparse(model: Model, item: Item) -> bool:
