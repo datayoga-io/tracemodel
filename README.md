@@ -83,6 +83,8 @@ A payment dated in a month you did not declare is in no month's total, so declar
 coords={"paid_on": tm.ANY, "supplier": tm.ANY})` runs once per date and supplier, and a combination with no entered value is
 reported as missing. More in [Formulas](https://datayoga-io.github.io/tracemodel/reference/formulas/).
 
+For months, quarters or years, build the dimension with `tm.period_range("2026-01", "2026-06", freq="M")` rather than a list of dates: a label is then also its period, so a formula can prorate by days without any date arithmetic. `coords["month"].overlap(start, end)` is the share of the month (0 to 1) that falls between two dates, both included, so a monthly fee that starts mid-month is `fee * coords["month"].overlap(start, end)`. To spread a total over the days of the contract instead, use the days inside each month: `total * coords["month"].overlap(start, end) * coords["month"].days / ((end - start).days + 1)`. `.start_time` and `d in coords["month"]` work too. See [Time dimensions](https://datayoga-io.github.io/tracemodel/reference/values/).
+
 A value entered at the wrong coordinates is fixed with `model.move_value("amount", {...}, {...})`: it takes the source along and leaves no stale cell.
 
 **Compared with Excel and pandas.**

@@ -200,7 +200,9 @@ formula of its own goes through every combination, open dims included.
 
 **`coords`** is the labels of the cell being calculated (of the run, in a check), read-only:
 `coords["month"]`, `coords.get("region")`. A date dimension's label is a `datetime.date`, so
-`.year`, `.month`, `.day` and `.replace(day=1)` work on it; other labels are text.
+`.year`, `.month`, `.day` and `.replace(day=1)` work on it. A time dimension's label is text that is also
+its period (`coords["month"].days`, `.start_time`, `.overlap(start, end)`, `d in coords["month"]`); other
+labels are text.
 
 A total over the entered facts, and one bucketed by month:
 

@@ -147,7 +147,15 @@ In a formula or check, an input's `.period` is the cell's period (`fee.periods["
 the cell has several time dims; `.period` on a cell with no time dim, or with several, is refused
 when the formula is added). A date compares with it: `d in fee.period` falls within it,
 `d < fee.period` is before it, `d > fee.period` after it. `overlap` gives the share of the period's
-days in a date range, which prorates and spreads:
+days in a date range, which prorates and spreads. A formula with no input on the time dimension reads the period
+from `coords`: `coords["month"]` is the label text ("2026-03") that also has the period's `start_time`, `days`
+and `overlap(...)`, so no item is needed just to carry the period:
+
+```python
+model.add_item("share", ("month",), formula=lambda start, end, coords: coords["month"].overlap(start, end))
+```
+
+Other prorating and spreading examples:
 
 ```python
 # a retainer from 16 March bills 16/31 of March's fee; a milestone lands in the month of its date

@@ -26,7 +26,7 @@ import calendar
 import re
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 
 from .errors import DefinitionError
 
@@ -142,7 +142,7 @@ class Period:
     def overlap(self, start: Any = None, end: Any = None) -> float:
         """The share of the period's days from `start` to `end`, both included; None is open.
         Prorates a fee that starts mid-month, or spreads an amount evenly over a date range:
-        amount * p.overlap(s, e) / (days from s to e) per period."""
+        amount * p.overlap(s, e) * p.days / (days from s to e) per period (both ends count)."""
         lo = max(self.start_time, _date(start)) if start is not None else self.start_time
         hi = min(self.end_time, _date(end)) if end is not None else self.end_time
         return max(0, (hi - lo).days + 1) / self.days
@@ -203,6 +203,48 @@ class Period:
 
     def __repr__(self) -> str:
         return f"Period({self.label!r}, freq={self.freq!r}: {self.start_time} to {self.end_time})"
+
+
+class PeriodLabel(str):
+    """A time dimension's label as a formula's `coords` gives it: the label text ("2026-03"), which also has the
+    period's dates and methods: coords["month"].overlap(start, end), .start_time, .days. Everything a text label
+    did still works (==, dict keys, startswith); `in` with a date asks whether the period holds it, and `<`, `>` with
+    a date or Period compare the periods."""
+
+    __slots__ = ("period",)
+
+    def __new__(cls, period: Period) -> Self:
+        self = super().__new__(cls, period.label)
+        self.period = period
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self.period, name)
+
+    def __contains__(self, value: Any) -> bool:
+        return value in self.period if isinstance(value, (date, Period)) else str.__contains__(self, value)
+
+    def _order(self, other: Any, op: str) -> Any:
+        if isinstance(other, (date, Period)):
+            return getattr(self.period, op)(other)
+        return getattr(str, op)(self, other)
+
+    def __lt__(self, other: Any) -> Any:
+        return self._order(other, "__lt__")
+
+    def __gt__(self, other: Any) -> Any:
+        return self._order(other, "__gt__")
+
+    def __le__(self, other: Any) -> Any:
+        return self._order(other, "__le__")
+
+    def __ge__(self, other: Any) -> Any:
+        return self._order(other, "__ge__")
+
+    __eq__ = str.__eq__
+    __hash__ = str.__hash__
 
 
 class PeriodRange:

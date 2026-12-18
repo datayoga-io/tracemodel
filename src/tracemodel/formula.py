@@ -37,7 +37,7 @@ from RestrictedPython.Guards import guarded_iter_unpack_sequence, guarded_unpack
 from . import dates
 from .dimensions import Label
 from .errors import DefinitionError
-from .periods import Period
+from .periods import Period, PeriodLabel
 
 MAX_ITEMS = 100_000  # longest string, list or range a formula may build
 MAX_BITS = 10_000  # largest whole number, about 3,000 digits
@@ -286,6 +286,7 @@ _ATTRS: dict[type, frozenset[str]] = {
                        "start_time", "year"}),
     dates.DatetimeAccessor: frozenset(n for n in dir(dates.DatetimeAccessor) if not n.startswith("_")),
 }
+_ATTRS[PeriodLabel] = _ATTRS[str] | _ATTRS[Period] | {"period"}  # a time dimension's label in `coords`: text and period
 _CLASS_ATTRS: dict[int, tuple[Any, frozenset[str]]] = {
     id(math): (math, _MATH),
     id(date): (date, frozenset({"fromisoformat"})),
