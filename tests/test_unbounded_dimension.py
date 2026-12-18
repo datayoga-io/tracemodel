@@ -72,8 +72,8 @@ def test_it_says_its_resolution():
     m = tm.Model()
     with pytest.raises(tm.errors.DefinitionError, match=r"needs its resolution.*freq=\"D\", unbounded=True"):
         m.add_dimension("day", unbounded=True)
-    with pytest.raises(tm.errors.DefinitionError, match=r"only \"D\".*tm\.period_range"):
-        m.add_dimension("month", freq="M", unbounded=True)
+    with pytest.raises(tm.errors.DefinitionError, match=r"takes \"D\".*\"M\".*\"Q\".*\"Y\""):
+        m.add_dimension("week", freq="W", unbounded=True)
     with pytest.raises(tm.errors.DefinitionError, match=r"freq names the resolution of an unbounded dimension"):
         m.add_dimension("day", freq="D")
     with pytest.raises(tm.errors.DefinitionError, match="no list of labels"):

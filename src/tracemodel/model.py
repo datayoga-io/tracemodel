@@ -1341,8 +1341,9 @@ class Model:
             for d in free:
                 if self.dimensions[d].unbounded and item.formula is not None:
                     raise DefinitionError(
-                        f"cells: {name!r} is calculated over {d!r}, which is unbounded, so there is no list of its dates "
-                        f"to go through; read the dates you want one at a time, e.g. get({name!r}, {d}='2026-03-01') for "
+                        f"cells: {name!r} is calculated over {d!r}, which is unbounded, so there is no list of its "
+                        f"{self.dimensions[d].unit} to go through; read the ones you want one at a time, e.g. "
+                        f"get({name!r}, {d}={self.dimensions[d].example!r}) for "
                         f"each, or leave {name!r} out of `items`")
             for combo in itertools.product(*(self.dimensions[d].coords for d in free)):
                 picked = dict(zip(free, map(str, combo)))
@@ -1387,9 +1388,9 @@ class Model:
                 d = getattr(p, "dim", None) or getattr(p, "reader_dim", None)
                 if d is not None and self.dimensions[d].unbounded and self.items[r.item].formula is not None:
                     raise DefinitionError(
-                        f"evaluate {formula.body!r}: {d!r} is unbounded, so there is no list of the dates of "
-                        f"{r.item!r} to go through; read the dates you want one at a time, e.g. "
-                        f"get({r.item!r}, {d}='2026-03-01') for each")
+                        f"evaluate {formula.body!r}: {d!r} is unbounded, so there is no list of the "
+                        f"{self.dimensions[d].unit} of {r.item!r} to go through; read the ones you want one at a time, "
+                        f"e.g. get({r.item!r}, {d}={self.dimensions[d].example!r}) for each")
                 if d is not None and d not in free:
                     free.append(d)
         combos = [dict(zip(free, c)) for c in itertools.product(*(self.dimensions[d].coords for d in free))] or [{}]
@@ -1934,7 +1935,7 @@ def _typed(value: Any, item: Item, formula: object, full: Mapping[str, str]) -> 
         return _whole(value, item, formula, full)
     if (item.dtype in (int, float) and kind == "number") or (item.dtype is date and kind == "date") \
             or (item.dtype is datetime and kind == "datetime") or (item.dtype is str and kind == "str") or (item.dtype is bool and kind == "bool"):
-        return value
+        return str(value) if kind == "str" else value
     if item.dtype is datetime and kind == "date":
         return datetime(value.year, value.month, value.day)
     hint = ""

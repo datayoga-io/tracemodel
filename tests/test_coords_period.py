@@ -121,3 +121,10 @@ def test_a_total_spread_over_the_days_of_the_contract():
     assert got["2026-04"] == pytest.approx(9000 * 20 / 70)
     assert got["2026-01"] == got["2026-05"] == 0
     assert sum(got.values()) == pytest.approx(9000)
+
+
+def test_a_text_item_can_hold_the_label_it_was_given():
+    m = contract()
+    m.add_item("name", dims=("month",), dtype=str, formula=lambda coords: coords["month"])
+    got = m.get("name", month="2026-02")
+    assert got == "2026-02" and type(got) is str

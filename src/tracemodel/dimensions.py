@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from types import MappingProxyType
 from typing import Any, Self
 
 from .errors import DefinitionError, InvalidValue, UnknownCoord
-from .periods import Period, PeriodRange
+from .periods import Period, PeriodRange, _parse_freq
 
 ROOT = "/"
 DTYPES = ("date",)  # what a dimension's labels can be typed as; None is plain text
@@ -156,6 +156,9 @@ def _validate_path(path: str) -> None:
         raise DefinitionError(f"path {path!r} has an empty segment")
 
 
+_UNIT = {"M": "month", "Q": "quarter", "Y": "year"}
+
+
 def _is_date(text: str) -> bool:
     try:
         date.fromisoformat(text)
@@ -210,14 +213,24 @@ class Dimension:
             if not isinstance(freq, str):
                 raise DefinitionError(f"dimension {name!r}: an unbounded dimension needs its resolution: "
                                       f"add_dimension({name!r}, freq=\"D\", unbounded=True)")
-            if freq.upper() != "D":
-                raise DefinitionError(f"dimension {name!r}: freq {freq!r}: only \"D\" (days) can be unbounded so far; "
-                                      "months, quarters and years take a list from tm.period_range(...)")
-            freq = "D"
-            dtype = "date"
+            if freq.upper() == "D":
+                freq, dtype = "D", "date"
+            else:
+                try:
+                    weeks = _parse_freq(freq)[2]
+                except DefinitionError:
+                    weeks = ()
+                if weeks is not None:
+                    raise DefinitionError(f"dimension {name!r}: freq {freq!r}: an unbounded dimension takes \"D\" (days), "
+                                          "\"M\", \"Q\" or \"Y\" (months, quarters, years), and a fiscal \"Q-SEP\" or \"Y-SEP\"")
+                if dtype is not None:
+                    raise DefinitionError(f"dimension {name!r}: freq={freq!r} gives period labels such as "
+                                          f"{Period('2026-03-14', freq).label!r}, not dtype={dtype!r}")
+                freq = Period("2026-03-14", freq).freq  # as the period writes it: "Q-SEP", "Y"
             if not isinstance(coords, (list, tuple)) or coords:
-                raise DefinitionError(f"dimension {name!r}: an unbounded dimension has no list of labels, every date is "
-                                      f"one; add_dimension({name!r}, freq=\"D\", unbounded=True)")
+                raise DefinitionError(f"dimension {name!r}: an unbounded dimension has no list of labels, every "
+                                      f"{'date' if freq == 'D' else 'period'} is one; "
+                                      f"add_dimension({name!r}, freq={freq!r}, unbounded=True)")
             open = True  # the dates a value is entered at are kept, as an open dimension keeps its labels
         if (open or dtype) and isinstance(coords, (Hierarchy, PeriodRange)):
             kind = "a hierarchy" if isinstance(coords, Hierarchy) else "a time spine"
@@ -230,7 +243,7 @@ class Dimension:
         self.name = name
         self.open = open  # set_value adds a label it has not seen
         self.unbounded = unbounded  # any date is a label; `coords` are only those entered
-        self.freq = freq  # an unbounded dimension's resolution: "D", one label per day
+        self.freq = freq  # an unbounded dimension's resolution: "D" (a label a day), "M", "Q-SEP", "Y" ...
         self.dtype = dtype  # "date": labels are dates, written "YYYY-MM-DD"; None: plain text
         if dtype == "date" and not isinstance(coords, str):
             coords = [self.entry(e) for e in coords]
@@ -331,16 +344,59 @@ class Dimension:
         self.require(label)
         return self._labels[self.index[label]]
 
+    @property
+    def is_time(self) -> bool:
+        """Its labels are periods: a time spine, or unbounded months, quarters or years."""
+        return self.time is not None or self.is_period
+
+    @property
+    def is_period(self) -> bool:
+        """Unbounded months, quarters or years (days are dates, not periods)."""
+        return self.unbounded and self.freq != "D"
+
+    @property
+    def unit(self) -> str:
+        """What its labels are called: "dates" for days, "periods" for months, quarters and years."""
+        return "dates" if self.freq == "D" else "periods"
+
+    @property
+    def example(self) -> str:
+        """A valid label of an unbounded dimension, for an error to show."""
+        return "2026-03-01" if self.freq == "D" else Period("2026-03-14", self.freq).label
+
+    def shifted(self, label: str, steps: int) -> str:
+        """An unbounded dimension's label `steps` places earlier (1 is the previous day, month ...)."""
+        if self.freq == "D":
+            return (date.fromisoformat(label) - timedelta(days=steps)).isoformat()
+        return Period(label, self.freq).shift(-steps).label
+
+    def _valid(self, label: Any) -> bool:
+        """A label of an unbounded dimension: a real date for days, else a period written as the period writes it."""
+        if not isinstance(label, str):
+            return False
+        if self.freq == "D":
+            return bool(_ISO_DATE.fullmatch(label)) and _is_date(label)
+        try:
+            return Period(label, self.freq).label == label
+        except (DefinitionError, ValueError, TypeError):
+            return False
+
     def period(self, label: str) -> Period:
         """A time dimension's label as a Period, with its dates: start_time, end_time, days."""
         self.require(label)
+        if self.is_period:
+            return Period(label, self.freq)
         if self.time is None:
             raise DefinitionError(f"dimension {self.name!r} is not a time dimension; make it with tm.period_range(...)")
         return self.time.period(label)
 
     def require(self, label: str) -> None:
         if self.unbounded:
-            date_label(label, f"dimension {self.name!r}")
+            if self.freq == "D":
+                date_label(label, f"dimension {self.name!r}")
+            elif not self._valid(label):
+                raise UnknownCoord(f"{label!r} is not a {_UNIT[self.freq[0]]} of {self.name!r}; "
+                                   f"e.g. {self.example!r}")
             return
         if label not in self.index:
             raise UnknownCoord(
@@ -350,7 +406,7 @@ class Dimension:
 
     def __contains__(self, label: object) -> bool:
         if self.unbounded:
-            return isinstance(label, str) and bool(_ISO_DATE.fullmatch(label)) and _is_date(label)
+            return self._valid(label)
         return label in self.index
 
     def __repr__(self) -> str:

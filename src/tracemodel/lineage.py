@@ -198,7 +198,7 @@ def shifted(model: Model, dim: str, label: str, steps: int) -> str | None:
     """The label `steps` places earlier along `dim` (as Cell.shift counts: 1 is the previous); None past an end."""
     dimension = model.dimensions[dim]
     if dimension.unbounded:
-        return (date.fromisoformat(label) - timedelta(days=steps)).isoformat()
+        return dimension.shifted(label, steps)
     i = dimension.index.get(label)
     if i is None:
         return None
@@ -1033,7 +1033,7 @@ class _Analysis:
     def periods(self, node: ast.AST, name: str, attr: str) -> Any:
         """`.period` or `.periods` on an input: the reader's period on its time dim, or on each. A `.period` with no
         time dim, or with two, is refused, as a run refuses it at every cell."""
-        time = [d for d in self.dims if self.model.dimensions[d].time is not None]
+        time = [d for d in self.dims if self.model.dimensions[d].is_time]
         if attr == "periods":
             return _Typed({d: self.sample_period(d) for d in time}, keys=True)
         if not time:
@@ -1171,7 +1171,7 @@ class _Analysis:
             return _LoopLabels(dim, ANY)
         if name == "labels" and dimension.unbounded and item.formula is not None:
             raise self.fail(node, f"{item.name!r} is calculated over {dim!r}, which is unbounded, so it has no list of "
-                                  f"dates; give the range, e.g. {item.name}.labels({dim!r}, start, end), with two date inputs")
+                                  f"{dimension.unit}; give the range, e.g. {item.name}.labels({dim!r}, start, end), with two date inputs")
         if name in ("labels", "children"):
             self.listed.add(dim)
         if name == "labels":

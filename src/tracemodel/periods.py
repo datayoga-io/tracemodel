@@ -147,6 +147,12 @@ class Period:
         hi = min(self.end_time, _date(end)) if end is not None else self.end_time
         return max(0, (hi - lo).days + 1) / self.days
 
+    def steps_to(self, other: Period) -> int:
+        """How many periods `other` is after this one (negative if before); the same freq."""
+        if (other._kind, other._end_month, other._weeks) != (self._kind, self._end_month, self._weeks):
+            raise DefinitionError(f"{other.label!r} is a period of {other.freq!r}, not of {self.freq!r}")
+        return (other._end - self._end) // _STEP[self._kind]
+
     def shift(self, n: int) -> Period:
         return Period._at(self._end + n * _STEP[self._kind], self._kind, self._end_month, self._weeks, self._label)
 
