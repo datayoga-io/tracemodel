@@ -67,7 +67,7 @@ def _function_source(fn: Callable[..., Any]) -> str | None:
 
 
 def _periods(model: Model, at: Mapping[str, str]) -> dict[str, Period]:
-    return {d: model.dimensions[d].period(label) for d, label in at.items() if model.dimensions[d].time is not None}
+    return {d: model.dimensions[d].period(label) for d, label in at.items() if model.dimensions[d].is_time}
 
 
 def _the_period(model: Model, at: Mapping[str, str], name: str) -> Period:
@@ -150,7 +150,7 @@ def label_value(model: Model, dim: str, label: str) -> Any:
 def coords_of(model: Model, at: Mapping[str, str]) -> MappingProxyType:
     """`coords`: the labels of the cell being calculated, read-only, dates as datetime.date, a time dimension's label
     as text that also holds its period (coords["month"].days)."""
-    return MappingProxyType({d: PeriodLabel(model.dimensions[d].period(label)) if model.dimensions[d].time is not None
+    return MappingProxyType({d: PeriodLabel(model.dimensions[d].period(label)) if model.dimensions[d].is_time
                              else label_value(model, d, label) for d, label in at.items()})
 
 
@@ -191,9 +191,9 @@ def rows(model: Model, cell: Cell, entered: Iterable[tuple[str, tuple[str, ...]]
         for d in free:
             if model.dimensions[d].unbounded:
                 raise DefinitionError(
-                    f"{cell.item.name}: {d!r} is unbounded, so there is no list of its dates to go through; read the "
-                    f"dates you want one at a time, e.g. get({cell.item.name!r}, {d}='2026-03-01') for each, or total them in "
-                    f"a formula with labels({d!r}, first, last)")
+                    f"{cell.item.name}: {d!r} is unbounded, so there is no list of its {model.dimensions[d].unit} to go "
+                    f"through; read the ones you want one at a time, e.g. get({cell.item.name!r}, "
+                    f"{d}={model.dimensions[d].example!r}) for each, or total them in a formula with labels({d!r}, first, last)")
     labels = [model.dimensions[d].coords for d in free]
     if not sparse(model, cell.item):
         return [dict(zip(free, combo)) for combo in itertools.product(*labels)]
@@ -392,17 +392,26 @@ class ItemArg(CellValue):
             if not dimension.unbounded:
                 raise DefinitionError(f"{self._name}.labels({dim!r}, first, last): a range of dates is for an unbounded "
                                       f"dimension; {dim!r} lists its own labels with {self._name}.labels({dim!r})")
+            if dimension.is_period:
+                start, stop = (self._period(dimension, end) for end in span)
+                n = max(start.steps_to(stop) + 1, 0)
+                charge(n)  # a long range is work, counted before it is built
+                return [PeriodLabel(start.shift(i)) for i in range(n)]
             first, last = (self._date(dimension, end) for end in span)
             n = max((last - first).days + 1, 0)
-            charge(n)  # a long range is work, counted before it is built
+            charge(n)
             return [first + timedelta(days=i) for i in range(n)]
         if dimension.unbounded:
             item = self._cell.item
             if item.formula is not None:
                 raise DefinitionError(f"{self._name} is calculated over {dim!r}, which is unbounded, so it has no list "
-                                      f"of dates; give the range, e.g. {self._name}.labels({dim!r}, start, end)")
+                                      f"of {dimension.unit}; give the range, e.g. {self._name}.labels({dim!r}, start, end)")
             at = item.dims.index(dim)
-            return sorted({date.fromisoformat(k[1][at]) for k in self._model._entered(item.name)})
+            entered = {k[1][at] for k in self._model._entered(item.name)}
+            if dimension.is_period:
+                return sorted((PeriodLabel(Period(label, dimension.freq)) for label in entered),
+                              key=lambda p: p.period.start_time)
+            return sorted(date.fromisoformat(label) for label in entered)
         if attrs:
             in_use = {name for label in dimension.coords for name in dimension[label].attrs}
             for name in attrs:
@@ -415,7 +424,7 @@ class ItemArg(CellValue):
         return [label_value(self._model, dim, label) for label in found]
 
     def _date(self, dimension: Any, value: Any) -> date:
-        """An end of a range as a date: a date, text "YYYY-MM-DD", or a cell holding one (which is read, and traced)."""
+        """An end of a range of days as a date: a date, text "YYYY-MM-DD", or a cell holding one (read, and traced)."""
         get = getattr(value, "_get", None)
         if get is not None:
             value = get()
@@ -423,6 +432,33 @@ class ItemArg(CellValue):
             raise DefinitionError(f"{self._name}.labels({dimension.name!r}, first, last): {value!r} is not a date; give a "
                                   "date, text such as '2026-03-14', or a date item")
         return date.fromisoformat(dimension.label(value))
+
+    def _period(self, dimension: Any, value: Any) -> Period:
+        """An end of a range of periods: a date (the period that holds it), text as the dimension writes a label or
+        as a date, a Period of its freq, or a cell holding one of them (read, and traced)."""
+        get = getattr(value, "_get", None)
+        if get is not None:
+            value = get()
+        if isinstance(value, Period):
+            if value.freq != dimension.freq:
+                raise DefinitionError(f"{self._name}.labels({dimension.name!r}, first, last): {value.label!r} is a period "
+                                      f"of {value.freq!r}; {dimension.name!r} has {dimension.freq!r} periods, "
+                                      f"e.g. {dimension.example!r}")
+            return value
+        if isinstance(value, str) and not isinstance(value, PeriodLabel) and len(value) == 10:
+            try:
+                value = date.fromisoformat(value)
+            except ValueError:
+                pass
+        if isinstance(value, datetime):
+            value = value.date()
+        if isinstance(value, date):
+            return Period(value, dimension.freq)
+        if not isinstance(value, str):
+            raise DefinitionError(f"{self._name}.labels({dimension.name!r}, first, last): {value!r} is not a period; give "
+                                  f"a label such as {dimension.example!r}, a date, or a date item")
+        dimension.require(value)
+        return Period(value, dimension.freq)
 
     @property
     def period(self) -> Period:
