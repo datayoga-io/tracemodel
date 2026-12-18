@@ -187,13 +187,13 @@ class Dimension:
     An `open` dimension is a list that may start empty: `set_value` adds a label it has not seen.
     `dtype="date"` makes the labels dates, kept as "YYYY-MM-DD" text.
 
-    An `unbounded` date dimension has no list: every date is a label, so a schedule never runs off the end of one.
+    An `unbounded` dimension (freq="D": days) has no list: every date is a label, so a schedule never runs off the end of one.
     The labels it lists (`coords`) are the dates a value was entered at, as an open dimension's are.
     """
 
     def __init__(self, name: str, coords: Iterable[Entry] | Hierarchy | PeriodRange = (), description: str | None = None,
                  attrs: Mapping[str, Any] | None = None, open: bool = False, dtype: str | None = None,
-                 unbounded: bool = False):
+                 unbounded: bool = False, freq: str | None = None):
         if dtype is date:
             dtype = "date"
         if dtype is not None and dtype not in DTYPES:
@@ -202,13 +202,22 @@ class Dimension:
             raise DefinitionError(f"dimension {name!r}: open must be True or False")
         if not isinstance(unbounded, bool):
             raise DefinitionError(f"dimension {name!r}: unbounded must be True or False")
+        if freq is not None and not unbounded:
+            raise DefinitionError(f"dimension {name!r}: freq names the resolution of an unbounded dimension, "
+                                  f"add_dimension({name!r}, freq={freq!r}, unbounded=True); a closed time spine is "
+                                  "tm.period_range(...)")
         if unbounded:
-            if dtype != "date":
-                raise DefinitionError(f"dimension {name!r}: unbounded needs dtype=\"date\", "
-                                      f"e.g. add_dimension({name!r}, dtype=\"date\", unbounded=True)")
+            if not isinstance(freq, str):
+                raise DefinitionError(f"dimension {name!r}: an unbounded dimension needs its resolution: "
+                                      f"add_dimension({name!r}, freq=\"D\", unbounded=True)")
+            if freq.upper() != "D":
+                raise DefinitionError(f"dimension {name!r}: freq {freq!r}: only \"D\" (days) can be unbounded so far; "
+                                      "months, quarters and years take a list from tm.period_range(...)")
+            freq = "D"
+            dtype = "date"
             if not isinstance(coords, (list, tuple)) or coords:
                 raise DefinitionError(f"dimension {name!r}: an unbounded dimension has no list of labels, every date is "
-                                      f"one; add_dimension({name!r}, dtype=\"date\", unbounded=True)")
+                                      f"one; add_dimension({name!r}, freq=\"D\", unbounded=True)")
             open = True  # the dates a value is entered at are kept, as an open dimension keeps its labels
         if (open or dtype) and isinstance(coords, (Hierarchy, PeriodRange)):
             kind = "a hierarchy" if isinstance(coords, Hierarchy) else "a time spine"
@@ -221,6 +230,7 @@ class Dimension:
         self.name = name
         self.open = open  # set_value adds a label it has not seen
         self.unbounded = unbounded  # any date is a label; `coords` are only those entered
+        self.freq = freq  # an unbounded dimension's resolution: "D", one label per day
         self.dtype = dtype  # "date": labels are dates, written "YYYY-MM-DD"; None: plain text
         if dtype == "date" and not isinstance(coords, str):
             coords = [self.entry(e) for e in coords]
@@ -346,6 +356,6 @@ class Dimension:
     def __repr__(self) -> str:
         kind = "hierarchy" if self.hierarchy else f"time, {self.time.freq}" if self.time else "flat"
         kind += ", date" if self.dtype else ""
-        kind += ", unbounded" if self.unbounded else ""
+        kind += f", unbounded {self.freq}" if self.unbounded else ""
         kind += ", open" if self.open else ""
         return f"<Dimension {self.name} ({kind}): {', '.join(self.coords)}>"

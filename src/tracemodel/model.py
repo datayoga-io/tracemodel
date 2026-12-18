@@ -400,7 +400,7 @@ class Model:
     @_writes
     def add_dimension(self, name: str, coords: Iterable[Any] | Hierarchy | PeriodRange = (), description: str | None = None,
                       attrs: Mapping[str, Any] | None = None, *, open: bool = False, dtype: str | None = None,
-                      unbounded: bool = False) -> Dimension:
+                      unbounded: bool = False, freq: str | None = None) -> Dimension:
         """Add a dimension. Re-adding the same definition (e.g. a re-run cell) is a no-op. `description` is
         what people call it; the name stays what formulas use. `attrs` holds free-form facts about the
         dimension: {"note": "Unit types follow the sales brief"}.
@@ -409,9 +409,9 @@ class Model:
         doesn't have adds the label. `dtype="date"` makes its labels dates: a datetime.date, a datetime
         (its date) or "YYYY-MM-DD", kept as "YYYY-MM-DD".
 
-        `unbounded=True` (with dtype="date", no labels) makes every date a label: a calculated cell can be read at any
+        `unbounded=True, freq="D"` (no labels; days so far) makes every date a label: a calculated cell can be read at any
         date; there is no list of calculated cells to go through, so read the dates you want one at a time. Dates a value is entered at are the labels it lists."""
-        dim = Dimension(name, coords, description, attrs, open, dtype, unbounded)
+        dim = Dimension(name, coords, description, attrs, open, dtype, unbounded, freq)
         if name in self.dimensions:
             old = self.dimensions[name]
             if _definition(old) == _definition(dim):
@@ -478,7 +478,7 @@ class Model:
         else:
             all_entries = [_entry_tuple(old, c) for c in old.coords] + added
             dim = Dimension(name, entries if old.time is not None else Hierarchy(all_entries) if old.hierarchy
-                            else all_entries, old.description, old.attrs, old.open, old.dtype, old.unbounded)
+                            else all_entries, old.description, old.attrs, old.open, old.dtype, old.unbounded, old.freq)
             self.dimensions[name] = dim
             self._changed()
         try:
@@ -560,7 +560,7 @@ class Model:
         else:
             entries = [_entry_tuple(old, c) for c in keep]
             dim = Dimension(name, Hierarchy(entries) if old.hierarchy is not None else entries, old.description, old.attrs,
-                            old.open, old.dtype, old.unbounded)
+                            old.open, old.dtype, old.unbounded, old.freq)
         with self._atomic():
             for key in [k for k, e in self._entries.items()
                         if name in self.items[k[0]].dims and e.coords[name] in gone]:
@@ -1907,7 +1907,7 @@ class Model:
 def _definition(dim: Dimension) -> tuple:
     time = dim.time.to_data() if dim.time is not None else None
     return (dim.coords, dim.hierarchy is not None, dim.descriptions, dim.label_attrs, time, dim.description, dim.attrs,
-            dim.open, dim.dtype, dim.unbounded)
+            dim.open, dim.dtype, dim.unbounded, dim.freq)
 
 
 FORMAT = "tracemodel/2"  # formulas saved as lambdas; "tracemodel/1" (0.1, expression text) still loads
@@ -2092,7 +2092,8 @@ def _dimension_from_data(d: Mapping[str, Any]) -> Any:
 
 def _dimension_kind(d: Mapping[str, Any]) -> dict[str, Any]:
     """A saved dimension's `open` and `dtype`, as add_dimension takes them."""
-    return {"open": d.get("open", False), "dtype": d.get("dtype"), "unbounded": d.get("unbounded", False)}
+    return {"open": d.get("open", False), "dtype": d.get("dtype"), "unbounded": d.get("unbounded", False),
+            "freq": d.get("freq")}
 
 
 def _value_data(e: Entry) -> dict[str, Any]:
@@ -2122,6 +2123,7 @@ def _dimension_data(dim: Dimension) -> dict[str, Any]:
         data["time"] = dim.time.to_data()
     if dim.unbounded:
         data["unbounded"] = True
+        data["freq"] = dim.freq
     elif dim.open:
         data["open"] = True
     if dim.dtype is not None:

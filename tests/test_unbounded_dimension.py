@@ -10,7 +10,7 @@ S = {"doc": "test"}
 
 def schedule():
     m = tm.Model()
-    m.add_dimension("day", dtype="date", unbounded=True)
+    m.add_dimension("day", freq="D", unbounded=True)
     m.add_item("start", dims=(), dtype="date")
     m.add_item("duration_days", dims=(), dtype=float)
     m.add_item("total", dims=(), dtype=float)
@@ -60,7 +60,7 @@ def test_a_list_of_calculated_cells_is_refused_and_says_how_to_read():
 
 def test_entered_cells_take_their_dates_like_an_open_dimension():
     m = tm.Model()
-    m.add_dimension("day", dtype="date", unbounded=True)
+    m.add_dimension("day", freq="D", unbounded=True)
     m.add_item("sales", dims=("day",), dtype=float)
     m.set_value("sales", {"day": "2026-03-02"}, 5.0, S)
     m.set_value("sales", {"day": "2031-07-09"}, 7.0, S)
@@ -68,17 +68,23 @@ def test_entered_cells_take_their_dates_like_an_open_dimension():
     assert len(m.table("sales").rows) == 2                                # lists what was entered
 
 
-def test_it_needs_a_date_dtype():
+def test_it_says_its_resolution():
     m = tm.Model()
-    with pytest.raises(tm.errors.DefinitionError, match=r"unbounded.*dtype=\"date\""):
+    with pytest.raises(tm.errors.DefinitionError, match=r"needs its resolution.*freq=\"D\", unbounded=True"):
         m.add_dimension("day", unbounded=True)
-    with pytest.raises(tm.errors.DefinitionError, match="unbounded"):
-        m.add_dimension("day", ["2026-01-01"], dtype="date", unbounded=True)
+    with pytest.raises(tm.errors.DefinitionError, match=r"only \"D\".*tm\.period_range"):
+        m.add_dimension("month", freq="M", unbounded=True)
+    with pytest.raises(tm.errors.DefinitionError, match=r"freq names the resolution of an unbounded dimension"):
+        m.add_dimension("day", freq="D")
+    with pytest.raises(tm.errors.DefinitionError, match="no list of labels"):
+        m.add_dimension("day", ["2026-01-01"], freq="D", unbounded=True)
+    day = m.add_dimension("day", freq="d", unbounded=True)          # any case, and dtype="date" is implied
+    assert (day.freq, day.dtype, day.unbounded) == ("D", "date", True)
 
 
 def test_lag_is_the_previous_day():
     m = tm.Model()
-    m.add_dimension("day", dtype="date", unbounded=True)
+    m.add_dimension("day", freq="D", unbounded=True)
     m.add_item("sales", dims=("day",), dtype=float)
     m.add_item("yesterday", dims=("day",), dtype=float, formula=lambda sales: sales.lag("day"))
     m.set_value("sales", {"day": "2026-03-01"}, 5.0, S)
@@ -95,7 +101,7 @@ def test_it_survives_saving_and_loading(tmp_path):
     m.save(tmp_path / "m.json")
     m.to_jsonl(tmp_path / "m.jsonl")
     again = tm.load(tmp_path / "m.json")
-    assert again.dimensions["day"].unbounded
+    assert again.dimensions["day"].unbounded and again.dimensions["day"].freq == "D"
     again.load_jsonl(tmp_path / "m.jsonl")
     assert again.get("payment", day="2027-03-02") == pytest.approx(100)
 
