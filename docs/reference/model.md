@@ -137,8 +137,23 @@ model.get("payment", day="2031-07-09")      # any date reads; "2026-13-45" is re
 - The dates a value is *entered* at are the labels it lists, as for an open dimension (`dim.coords`), so a table of an
   entered item shows what was entered.
 - **A list of calculated cells has no dates to go through**, so `table`, `cells` and `evaluate` refuse it and say so.
-  Read the dates you want one at a time (`[model.get("payment", day=d) for d in dates]`); a range of dates for these
-  lists is planned. `add_coords` on an unbounded dimension only adds to the dates it lists, it doesn't make a date listable.
+  Read the dates you want one at a time (`[model.get("payment", day=d) for d in dates]`), or total them in a formula
+  over a range of dates (below). `add_coords` on an unbounded dimension only adds to the dates it lists, it doesn't make
+  a date listable.
+- **A formula goes through a range of dates** with `labels(dim, first, last)`, both included; the ends are dates, text
+  such as `"2026-03-14"`, or date items:
+
+  ```python
+  model.add_item("paid", (), formula=lambda payment, start, end:
+                 sum(payment.sel(day=d) for d in payment.labels("day", start, end)))
+  ```
+
+  The range is the formula's own inputs, so a change to `start` or `end` recalculates it. A range is counted as work
+  like any loop, so one from year 1900 to 9999 stops with the formula-budget message. `labels("day")` with no range
+  lists the dates an *entered* item was entered at, and refuses a *calculated* item, naming the range to give. A range is
+  only for an unbounded dimension.
+- A range that is too short gives a short total without an error, so check the total: `model.add_check("PAID_IN_FULL",
+  lambda paid, total: abs(paid - total) < 0.01)`.
 - `lag("day", n)` is `n` days earlier, entered or not.
 
 ## Hierarchy

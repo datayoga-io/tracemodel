@@ -1152,12 +1152,26 @@ class _Analysis:
                 shifts[d] = None if shifts.get(d, 0) is None else shifts.get(d, 0) + n
             return _Ref(item, ref.fixed, shifts, ref.guard)
         # the reader's labels: children, labels, parent, attrs
-        if any(_abstract(a) for a in args):
+        span = name == "labels" and len(args) > 1  # labels(dim, first, last): the dates of an unbounded dimension
+        if any(_abstract(a) for a in (args[:1] if span else args)):
             raise self.fail(node, f"the dim of .{name}() depends on a value")
         dim = args[0] if args else None
         if not isinstance(dim, str) or dim not in self.model.dimensions:
             raise self.fail(node, f".{name}({dim!r}): no dimension {dim!r}")
         dimension = self.model.dimensions[dim]
+        if name == "labels" and span:
+            if len(args) != 3 or kwargs:
+                raise self.fail(node, f".labels({dim!r}, first, last) takes two dates and no attrs, "
+                                      f"e.g. .labels({dim!r}, start, end)")
+            if not dimension.unbounded:
+                raise self.fail(node, f".labels({dim!r}, first, last): a range of dates is for an unbounded dimension; "
+                                      f"{dim!r} lists its own labels with .labels({dim!r})")
+            for end in args[1:]:
+                self.use(end)  # the dates it runs between are read, so a change to them reaches it
+            return _LoopLabels(dim, ANY)
+        if name == "labels" and dimension.unbounded and item.formula is not None:
+            raise self.fail(node, f"{item.name!r} is calculated over {dim!r}, which is unbounded, so it has no list of "
+                                  f"dates; give the range, e.g. {item.name}.labels({dim!r}, start, end), with two date inputs")
         if name in ("labels", "children"):
             self.listed.add(dim)
         if name == "labels":
