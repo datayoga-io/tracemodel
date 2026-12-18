@@ -10,6 +10,7 @@ from __future__ import annotations
 import html
 import itertools
 from collections.abc import Iterator, Mapping
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 from .errors import DefinitionError, UnknownCoord
@@ -179,6 +180,9 @@ class Cell(_Shows):
         full = {d: self.coords[d] if d in self.coords else at[d] for d in self.item.dims}
         for dim, n in self.shifts.items():
             dimension = self.model.dimensions[dim]
+            if dimension.unbounded:  # a day is as far from the next as from the last: n days earlier
+                full[dim] = (date.fromisoformat(full[dim]) - timedelta(days=n)).isoformat()
+                continue
             labels = dimension.coords
             i = dimension.index[full[dim]] - n
             if not 0 <= i < len(labels):

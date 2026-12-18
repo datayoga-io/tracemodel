@@ -399,15 +399,19 @@ class Model:
     # == 1. dimensions ======================================================
     @_writes
     def add_dimension(self, name: str, coords: Iterable[Any] | Hierarchy | PeriodRange = (), description: str | None = None,
-                      attrs: Mapping[str, Any] | None = None, *, open: bool = False, dtype: str | None = None) -> Dimension:
+                      attrs: Mapping[str, Any] | None = None, *, open: bool = False, dtype: str | None = None,
+                      unbounded: bool = False) -> Dimension:
         """Add a dimension. Re-adding the same definition (e.g. a re-run cell) is a no-op. `description` is
         what people call it; the name stays what formulas use. `attrs` holds free-form facts about the
         dimension: {"note": "Unit types follow the sales brief"}.
 
         `open=True` lets it start empty and take labels from set_value: a value entered at a label it
         doesn't have adds the label. `dtype="date"` makes its labels dates: a datetime.date, a datetime
-        (its date) or "YYYY-MM-DD", kept as "YYYY-MM-DD"."""
-        dim = Dimension(name, coords, description, attrs, open, dtype)
+        (its date) or "YYYY-MM-DD", kept as "YYYY-MM-DD".
+
+        `unbounded=True` (with dtype="date", no labels) makes every date a label: a calculated cell can be read at any
+        date; there is no list of calculated cells to go through, so read the dates you want one at a time. Dates a value is entered at are the labels it lists."""
+        dim = Dimension(name, coords, description, attrs, open, dtype, unbounded)
         if name in self.dimensions:
             old = self.dimensions[name]
             if _definition(old) == _definition(dim):
@@ -459,11 +463,11 @@ class Model:
             if len(entries) == len(old.coords):
                 return old
         new = [_parse_entry(old.entry(e)) for e in entries]
-        repeated = [e for e in new if e[0] in old]
+        repeated = [e for e in new if e[0] in old.index]
         changed = [e[0] for e in repeated if e != _entry_tuple(old, e[0])]
         if changed:
             raise DefinitionError(f"dimension {name!r} already has {', '.join(map(repr, changed))} with a different description or attrs")
-        added = [e for e in new if e[0] not in old]
+        added = [e for e in new if e[0] not in old.index]
         if not added:
             return old
         checks, size = dict(self.checks), len(old.index)
@@ -474,7 +478,7 @@ class Model:
         else:
             all_entries = [_entry_tuple(old, c) for c in old.coords] + added
             dim = Dimension(name, entries if old.time is not None else Hierarchy(all_entries) if old.hierarchy
-                            else all_entries, old.description, old.attrs, old.open, old.dtype)
+                            else all_entries, old.description, old.attrs, old.open, old.dtype, old.unbounded)
             self.dimensions[name] = dim
             self._changed()
         try:
@@ -556,7 +560,7 @@ class Model:
         else:
             entries = [_entry_tuple(old, c) for c in keep]
             dim = Dimension(name, Hierarchy(entries) if old.hierarchy is not None else entries, old.description, old.attrs,
-                            old.open, old.dtype)
+                            old.open, old.dtype, old.unbounded)
         with self._atomic():
             for key in [k for k, e in self._entries.items()
                         if name in self.items[k[0]].dims and e.coords[name] in gone]:
@@ -1139,7 +1143,7 @@ class Model:
             dim = self.dimensions[d]
             if dim.open and d in coords:
                 label = dim.label(coords[d])
-                if label not in dim:
+                if label not in dim.index:
                     self.add_coords(d, [label])
 
     def _set_value(self, line_item: str, coords: Mapping[str, Any], value: Any, source: Mapping[str, Any] | None) -> None:
@@ -1334,6 +1338,12 @@ class Model:
         for name in names:
             item = self.items[name]
             free = [d for d in item.dims if d not in coords]
+            for d in free:
+                if self.dimensions[d].unbounded and item.formula is not None:
+                    raise DefinitionError(
+                        f"cells: {name!r} is calculated over {d!r}, which is unbounded, so there is no list of its dates "
+                        f"to go through; read the dates you want one at a time, e.g. get({name!r}, {d}='2026-03-01') for "
+                        f"each, or leave {name!r} out of `items`")
             for combo in itertools.product(*(self.dimensions[d].coords for d in free)):
                 picked = dict(zip(free, map(str, combo)))
                 at = {d: picked[d] if d in picked else str(coords[d]) for d in item.dims}
@@ -1375,6 +1385,11 @@ class Model:
             for p in (r.positions if isinstance(r, lineage.Point) else
                       r.constraints if isinstance(r, lineage.Slice) else {}).values():
                 d = getattr(p, "dim", None) or getattr(p, "reader_dim", None)
+                if d is not None and self.dimensions[d].unbounded and self.items[r.item].formula is not None:
+                    raise DefinitionError(
+                        f"evaluate {formula.body!r}: {d!r} is unbounded, so there is no list of the dates of "
+                        f"{r.item!r} to go through; read the dates you want one at a time, e.g. "
+                        f"get({r.item!r}, {d}='2026-03-01') for each")
                 if d is not None and d not in free:
                     free.append(d)
         combos = [dict(zip(free, c)) for c in itertools.product(*(self.dimensions[d].coords for d in free))] or [{}]
@@ -1892,7 +1907,7 @@ class Model:
 def _definition(dim: Dimension) -> tuple:
     time = dim.time.to_data() if dim.time is not None else None
     return (dim.coords, dim.hierarchy is not None, dim.descriptions, dim.label_attrs, time, dim.description, dim.attrs,
-            dim.open, dim.dtype)
+            dim.open, dim.dtype, dim.unbounded)
 
 
 FORMAT = "tracemodel/2"  # formulas saved as lambdas; "tracemodel/1" (0.1, expression text) still loads
@@ -2077,7 +2092,7 @@ def _dimension_from_data(d: Mapping[str, Any]) -> Any:
 
 def _dimension_kind(d: Mapping[str, Any]) -> dict[str, Any]:
     """A saved dimension's `open` and `dtype`, as add_dimension takes them."""
-    return {"open": d.get("open", False), "dtype": d.get("dtype")}
+    return {"open": d.get("open", False), "dtype": d.get("dtype"), "unbounded": d.get("unbounded", False)}
 
 
 def _value_data(e: Entry) -> dict[str, Any]:
@@ -2105,11 +2120,13 @@ def _dimension_data(dim: Dimension) -> dict[str, Any]:
         data["hierarchy"] = True
     if dim.time is not None:
         data["time"] = dim.time.to_data()
-    if dim.open:
+    if dim.unbounded:
+        data["unbounded"] = True
+    elif dim.open:
         data["open"] = True
     if dim.dtype is not None:
         data["dtype"] = dim.dtype
-    data["coords"] = [_entry_data(dim, c) for c in dim.coords]
+    data["coords"] = [] if dim.unbounded else [_entry_data(dim, c) for c in dim.coords]  # its dates come with its values
     return data
 
 

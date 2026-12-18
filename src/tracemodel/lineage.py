@@ -197,6 +197,8 @@ class Attr(LabelFn):
 def shifted(model: Model, dim: str, label: str, steps: int) -> str | None:
     """The label `steps` places earlier along `dim` (as Cell.shift counts: 1 is the previous); None past an end."""
     dimension = model.dimensions[dim]
+    if dimension.unbounded:
+        return (date.fromisoformat(label) - timedelta(days=steps)).isoformat()
     i = dimension.index.get(label)
     if i is None:
         return None

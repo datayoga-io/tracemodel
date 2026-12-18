@@ -10,7 +10,7 @@ model = tm.Model()
 
 | Call | Does |
 | --- | --- |
-| `add_dimension(name, coords=(), description=None, attrs=None, *, open=False, dtype=None)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). `open=True` lets a list start empty and take labels from `set_value`; `dtype="date"` makes its labels dates (see Open and date dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
+| `add_dimension(name, coords=(), description=None, attrs=None, *, open=False, dtype=None, unbounded=False)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). `open=True` lets a list start empty and take labels from `set_value`; `dtype="date"` makes its labels dates, and `unbounded=True` makes every date a label (see Open and date dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
 | `update_dimension(name, *, description=..., attrs=...)` | Change a dimension's description or attrs (`None` clears); its labels don't change. Recorded as a `dimension.update` op, so it is versioned. |
 | `add_coords(name, entries)` | Appends labels to a dimension, e.g. forecast periods (entries as in Coord entries; a hierarchy path needs its parent). Items get the new cells, not entered. Checks given `tm.ANY` or `tm.filter_by_attrs(...)` for that dimension are re-expanded to cover the new labels; checks with listed labels keep them. Labels already there with the same entry are a no-op. Labels can't be reordered; `remove_coords` removes them. A time dimension takes the periods that continue it: `add_coords("month", tm.period_range("2027-01", periods=12))`. |
 | `remove_coords(name, labels)` | Removes labels, with the values entered at them. A time dimension loses periods from its end; a hierarchy path goes with its children. Checks over `tm.ANY` or `tm.filter_by_attrs(...)` shrink with the dimension. Refused, with nothing removed, while a formula reads a removed label by name or a check lists one in `coords`. |
@@ -115,6 +115,29 @@ model.dimensions["supplier"].coords   # ("supplier1",)
   `add_coords`. A date dimension may be open or closed.
 - Only a list of labels can be open or dated: a hierarchy and a time spine can't.
 - `open` and `dtype` are saved with the model, and `dim.open` and `dim.dtype` read them.
+
+### Unbounded date dimensions
+
+A schedule that a formula spreads over days (a payment over the days of a contract) has no natural last day.
+`unbounded=True` makes every date a label, so there is no list to run off the end of:
+
+```python
+model.add_dimension("day", dtype="date", unbounded=True)
+model.add_item("payment", ("day",),
+               formula=lambda total, duration_days, start, end, coords:
+                   total / duration_days if start <= coords["day"] <= end else 0.0)
+model.get("payment", day="2031-07-09")      # any date reads; "2026-13-45" is refused, with an example
+```
+
+- It needs `dtype="date"` and no labels. `dim.unbounded` reads the flag, and it is saved with the model.
+- A calculated item can be read at any date. Its cells are calculated when read, and recalculated when a fact they
+  read changes.
+- The dates a value is *entered* at are the labels it lists, as for an open dimension (`dim.coords`), so a table of an
+  entered item shows what was entered.
+- **A list of calculated cells has no dates to go through**, so `table`, `cells` and `evaluate` refuse it and say so.
+  Read the dates you want one at a time (`[model.get("payment", day=d) for d in dates]`); a range of dates for these
+  lists is planned. `add_coords` on an unbounded dimension only adds to the dates it lists, it doesn't make a date listable.
+- `lag("day", n)` is `n` days earlier, entered or not.
 
 ## Hierarchy
 

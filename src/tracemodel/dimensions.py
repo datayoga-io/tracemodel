@@ -156,6 +156,14 @@ def _validate_path(path: str) -> None:
         raise DefinitionError(f"path {path!r} has an empty segment")
 
 
+def _is_date(text: str) -> bool:
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return False
+    return True
+
+
 def date_label(value: Any, where: str) -> str:
     """A date dimension's label for `value`: "YYYY-MM-DD", from a date, a datetime (its date) or that text."""
     if isinstance(value, datetime):
@@ -178,16 +186,30 @@ class Dimension:
 
     An `open` dimension is a list that may start empty: `set_value` adds a label it has not seen.
     `dtype="date"` makes the labels dates, kept as "YYYY-MM-DD" text.
+
+    An `unbounded` date dimension has no list: every date is a label, so a schedule never runs off the end of one.
+    The labels it lists (`coords`) are the dates a value was entered at, as an open dimension's are.
     """
 
     def __init__(self, name: str, coords: Iterable[Entry] | Hierarchy | PeriodRange = (), description: str | None = None,
-                 attrs: Mapping[str, Any] | None = None, open: bool = False, dtype: str | None = None):
+                 attrs: Mapping[str, Any] | None = None, open: bool = False, dtype: str | None = None,
+                 unbounded: bool = False):
         if dtype is date:
             dtype = "date"
         if dtype is not None and dtype not in DTYPES:
             raise DefinitionError(f"dimension {name!r}: dtype must be one of {', '.join(map(repr, DTYPES))} or None, got {dtype!r}")
         if not isinstance(open, bool):
             raise DefinitionError(f"dimension {name!r}: open must be True or False")
+        if not isinstance(unbounded, bool):
+            raise DefinitionError(f"dimension {name!r}: unbounded must be True or False")
+        if unbounded:
+            if dtype != "date":
+                raise DefinitionError(f"dimension {name!r}: unbounded needs dtype=\"date\", "
+                                      f"e.g. add_dimension({name!r}, dtype=\"date\", unbounded=True)")
+            if not isinstance(coords, (list, tuple)) or coords:
+                raise DefinitionError(f"dimension {name!r}: an unbounded dimension has no list of labels, every date is "
+                                      f"one; add_dimension({name!r}, dtype=\"date\", unbounded=True)")
+            open = True  # the dates a value is entered at are kept, as an open dimension keeps its labels
         if (open or dtype) and isinstance(coords, (Hierarchy, PeriodRange)):
             kind = "a hierarchy" if isinstance(coords, Hierarchy) else "a time spine"
             raise DefinitionError(f"dimension {name!r}: {kind} can't be open or typed as date; "
@@ -198,6 +220,7 @@ class Dimension:
             raise DefinitionError(f"dimension {name!r}: attrs must be a dict")
         self.name = name
         self.open = open  # set_value adds a label it has not seen
+        self.unbounded = unbounded  # any date is a label; `coords` are only those entered
         self.dtype = dtype  # "date": labels are dates, written "YYYY-MM-DD"; None: plain text
         if dtype == "date" and not isinstance(coords, str):
             coords = [self.entry(e) for e in coords]
@@ -306,6 +329,9 @@ class Dimension:
         return self.time.period(label)
 
     def require(self, label: str) -> None:
+        if self.unbounded:
+            date_label(label, f"dimension {self.name!r}")
+            return
         if label not in self.index:
             raise UnknownCoord(
                 f"{label!r} is not a coord of {self.name!r}; "
@@ -313,10 +339,13 @@ class Dimension:
             )
 
     def __contains__(self, label: object) -> bool:
+        if self.unbounded:
+            return isinstance(label, str) and bool(_ISO_DATE.fullmatch(label)) and _is_date(label)
         return label in self.index
 
     def __repr__(self) -> str:
         kind = "hierarchy" if self.hierarchy else f"time, {self.time.freq}" if self.time else "flat"
         kind += ", date" if self.dtype else ""
+        kind += ", unbounded" if self.unbounded else ""
         kind += ", open" if self.open else ""
         return f"<Dimension {self.name} ({kind}): {', '.join(self.coords)}>"
