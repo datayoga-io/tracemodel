@@ -226,6 +226,63 @@ Aliases are saved with the item; precedents and dependents name the item, not th
   adds the rewritten formula when it can tell (`; write lambda revenue, cost: revenue - cost`).
   An item named `x` is still read by name beside other inputs, or through an alias.
 
+## How a formula finds the cell it reads
+
+A formula never says *which* cell of an input it wants. It names the item, and the model picks the
+cell by the **dimensions the two share**: same dimension name, same label. The same rule as a
+join on a shared key in SQL, or a spreadsheet formula in row 2 reading the other columns of row 2.
+
+Two contracts, each with a start date and a length in days; the last day is calculated:
+
+```python
+from datetime import timedelta
+
+model.add_dimension("contract", ["A", "B"])
+model.add_item("start", dims=("contract",), dtype="date")
+model.add_item("duration_days", dims=("contract",), dtype=float)
+model.add_item("end", dims=("contract",), dtype="date",
+               formula=lambda start, duration_days: start + (duration_days - 1) * timedelta(days=1))
+# entered: start A 2026-03-01, duration_days A 10;  start B 2026-03-05, duration_days B 5
+```
+
+`duration_days` holds one value per contract, like a table with a `contract` column and a value
+column. `end` has the same `contract` key. Asking for `end` of contract A:
+
+1. The model knows the cell: `{"contract": "A"}`.
+2. For each parameter of the lambda it takes that item's cell at the same label of every shared
+   dimension: `start` at `contract=A`, `duration_days` at `contract=A`.
+3. It runs the lambda on those plain values: `2026-03-01 + 9 days` = `2026-03-10`.
+
+Contract B runs the same lambda on B's cells and gets `2026-03-09`. The formula holds no contract
+name; it means "the `duration_days` that goes with my own contract".
+
+**An input with fewer dimensions than the cell is seen the same from every cell.** Add a daily
+dimension and an item over both, and `start`, `duration_days` and `total` (none of which has a
+`day`) are read at the cell's contract, and the day is ignored for them:
+
+```python
+model.add_dimension("day", days, dtype="date")          # a list of ISO dates
+model.add_item("total", dims=("contract",), dtype=float)
+model.add_item("payment", dims=("contract", "day"), dtype=float,
+               formula=lambda total, duration_days, start, end, coords:
+                   total / duration_days if start <= coords["day"] <= end else 0.0)
+```
+
+**An input with a dimension the cell lacks is refused when the formula is added.** The model has no
+way to choose a label, so you must:
+
+```text
+item 'paid': formula: payment is open in day, which the item doesn't have;
+add the dim to the item or fix it in the formula, e.g. payment.sel(day=...)
+```
+
+Fix it with `.sel(day=...)`, or total across the dimension with
+`sum(payment.sel(day=d) for d in payment.labels("day"))`.
+
+Related rules: a parameter that is not an item, alias or `coords` raises at definition and lists
+the items (so a typo is caught); an input cell with no value makes the calculated cell raise
+`MissingValue` naming it, so a missing `duration_days` is never read as 0.
+
 ## What a formula may use
 
 A formula is checked against an allow-list when it is added or loaded, then compiled with
