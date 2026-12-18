@@ -26,7 +26,7 @@ import calendar
 import re
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
-from typing import Any
+from typing import Any, Self
 
 from .errors import DefinitionError
 
@@ -213,7 +213,7 @@ class PeriodLabel(str):
 
     __slots__ = ("period",)
 
-    def __new__(cls, period: Period) -> PeriodLabel:
+    def __new__(cls, period: Period) -> Self:
         self = super().__new__(cls, period.label)
         self.period = period
         return self
