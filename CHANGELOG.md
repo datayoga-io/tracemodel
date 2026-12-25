@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking: `lag()` and `lead()` on an open dimension now raise.** An open dimension's labels are in the order they were entered, so a lag read the wrong previous label without any error. This also refuses a model whose entry order happened to be right. The error says so and points to naming the label instead, e.g. `item[label]`, or to a dimension with a fixed order.
+
 ## 0.7.0 — 2026-12-12
 
 - **Tags: `repo.commit(message, tag="schema/3")`** names a commit. `repo.tags(prefix)` lists a branch's tags, newest first, and a tag name works wherever a commit id does (`at`, `show`, `export`, `new_branch`). Tags live in the log, so a branch made from a tagged commit carries them.

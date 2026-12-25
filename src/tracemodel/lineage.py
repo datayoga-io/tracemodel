@@ -46,7 +46,7 @@ from typing import TYPE_CHECKING, Any
 from . import dates
 from .cellfn import COORDS, StringAccessor, inputs, label_value, rows
 from .errors import DefinitionError, UnknownCoord
-from .expr import Cell, OutOfRange
+from .expr import Cell, OutOfRange, _open_shift_message
 from .formula import (
     _ACTIVE,
     BINARY,
@@ -1140,6 +1140,8 @@ class _Analysis:
                     raise UnknownCoord(f"{item.name!r} has no dim {d!r}")
                 if self.model.dimensions[d].hierarchy:
                     raise self.fail(node, f"can't shift along {d!r}: a hierarchy has no previous or next label")
+                if self.model.dimensions[d].open and not self.model.dimensions[d].unbounded:
+                    raise self.fail(node, _open_shift_message(d))
                 if isinstance(n, _Ref):  # a run refuses a cell as a number of steps too
                     raise self.fail(node, f"the number of steps of .{name}() depends on a value: {n.item.name} is a cell, not a "
                                           f"whole number; int({n.item.name}) reads it as one")
