@@ -67,6 +67,13 @@ def _op(symbol: str, reflected: bool = False):
     return method
 
 
+def _open_shift_message(dim: str) -> str:
+    """An open dimension's labels are in the order they were entered, not in sort order: a lag on one is not a
+    previous label in any order the reader can rely on."""
+    return (f"can't shift along {dim!r}: an open dimension's labels are in entry order, not sort order; "
+            f"select the label by name, e.g. item[label], or use a dimension with a fixed order")
+
+
 class OutOfRange(DefinitionError):
     """A lag or lead points before the first label or after the last."""
 
@@ -150,6 +157,8 @@ class Cell(_Shows):
                 raise UnknownCoord(f"{self.item.name!r} has no dim {dim!r}")
             if self.model.dimensions[dim].hierarchy:
                 raise DefinitionError(f"can't shift along {dim!r}: a hierarchy has no previous or next label")
+            if self.model.dimensions[dim].open and not self.model.dimensions[dim].unbounded:
+                raise DefinitionError(_open_shift_message(dim))
             if isinstance(n, bool) or not isinstance(n, int):
                 raise DefinitionError(f"shift({dim}=...) takes a whole number of steps, got {n!r}")
             shifts[dim] = shifts.get(dim, 0) + n

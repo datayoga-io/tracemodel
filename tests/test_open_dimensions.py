@@ -7,6 +7,8 @@ from datetime import date, datetime
 import pytest
 
 import tracemodel as tm
+from tracemodel import lineage
+from tracemodel.formula import Formula
 from tracemodel.store import open_store
 
 
@@ -289,3 +291,27 @@ def test_a_coords_add_recorded_with_the_whole_dimension_still_applies_and_undoes
     assert m.dimensions["supplier"]["supplier2"].description == "Second supplier"
     tm.ops.apply(m, tm.ops.invert(op))
     assert m.dimensions["supplier"].coords == ()
+
+
+def test_a_lag_on_an_open_dimension_is_refused_not_read_in_entry_order():
+    # Labels on an open dimension are in entry order, so lag("year") would read 2023 as the year before 2025.
+    m = tm.Model()
+    m.add_dimension("year", [], open=True)
+    m.add_item("sales", ("year",), float)
+    m.add_item("growth", ("year",), float, formula="lambda sales: sales / sales.lag('year') - 1")
+    m.set_value("sales", {"year": "2024"}, 120.0)
+    m.set_value("sales", {"year": "2023"}, 100.0)
+    m.set_value("sales", {"year": "2025"}, 150.0)
+    with pytest.raises(tm.DefinitionError, match="entry order"):
+        m.get("growth", year="2025")
+
+
+def test_a_lag_on_an_open_dimension_is_refused_by_the_static_lineage_too():
+    # The lineage reads a formula from its source before any cell exists: it refuses the same lag, at definition.
+    m = tm.Model()
+    m.add_dimension("year", [], open=True)
+    m.add_item("sales", ("year",), float)
+    with pytest.raises(tm.DefinitionError, match="entry order"):
+        lineage.analyse(Formula("lambda sales: sales.lag('year')"), m, None, ("year",))
+    with pytest.raises(tm.DefinitionError, match="entry order"):
+        lineage.analyse(Formula("lambda sales: sales.lead('year')"), m, None, ("year",))
