@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Indexing an empty `.labels()` is a missing value.** `balance.labels("year")[-1]` in a formula no longer raises `IndexError` when the dimension has no labels yet; the formula's cell is missing, so a reader's `.get(key, default)` uses its default. Non-empty out-of-range indexes still raise `IndexError`.
+
 ## 0.7.0 — 2026-12-12
 
 - **Tags: `repo.commit(message, tag="schema/3")`** names a commit. `repo.tags(prefix)` lists a branch's tags, newest first, and a tag name works wherever a commit id does (`at`, `show`, `export`, `new_branch`). Tags live in the log, so a branch made from a tagged commit carries them.

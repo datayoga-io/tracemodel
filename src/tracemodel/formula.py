@@ -50,6 +50,20 @@ WALK_STEPS = 200_000  # steps to find a formula's reads when it is added
 
 # == comparisons and arithmetic, as they run ==================================
 
+class Missing(Exception):
+    """A cell a formula reads has no value: the formula's cell is missing too."""
+
+
+class Labels(list):
+    """The labels of a dimension, as a formula sees them. Indexing an empty list with an integer is a
+    missing value, not an IndexError: the formula's cell is missing too."""
+
+    def __getitem__(self, key: Any) -> Any:
+        if len(self) == 0 and isinstance(key, int) and not isinstance(key, bool):
+            raise Missing
+        return super().__getitem__(key)
+
+
 class CellValue:
     """The base of an input (cellfn.ItemArg): a cell whose value is read on demand, with _get()."""
 
@@ -275,6 +289,7 @@ BUILTINS: dict[str, Any] = {
 _ATTRS: dict[type, frozenset[str]] = {
     str: frozenset({"endswith", "isdigit", "lower", "split", "startswith", "strip", "upper"}),
     list: frozenset({"count", "index"}),
+    Labels: frozenset({"count", "index"}),
     tuple: frozenset({"count", "index"}),
     dict: frozenset({"get", "items", "keys", "values"}),
     types.MappingProxyType: frozenset({"get", "items", "keys", "values"}),  # coords, read-only
@@ -303,7 +318,7 @@ def _getattr(obj: Any, name: str) -> Any:
     allowed = special[1] if special is not None and special[0] is obj else _ATTRS.get(str if isinstance(obj, Label) else type(obj))
     if name.startswith("_") or allowed is None or name not in allowed:
         raise DefinitionError(f"a formula can't use .{name} on {_what(obj)}")
-    if type(obj) in (str, Label, list, tuple):  # its methods walk it: lower(), split(), index(), ...
+    if type(obj) in (str, Label, list, tuple, Labels):  # its methods walk it: lower(), split(), index(), ...
         _ACTIVE[-1].charge(len(obj))
     return getattr(obj, name)
 
@@ -314,7 +329,7 @@ def _what(obj: Any) -> str:
     return f"a {type(obj).__name__}" if not isinstance(obj, type) else obj.__name__
 
 
-_ITEM_TYPES = (dict, list, tuple, str, types.MappingProxyType)
+_ITEM_TYPES = (dict, list, tuple, str, types.MappingProxyType, Labels)
 
 
 def _getitem(obj: Any, key: Any) -> Any:
@@ -323,9 +338,9 @@ def _getitem(obj: Any, key: Any) -> Any:
     raise DefinitionError(f"a formula can't index {_what(obj)}")
 
 
-_ITER_TYPES = frozenset({list, tuple, dict, types.MappingProxyType, str, range, set, frozenset, types.GeneratorType, enumerate, zip,
-                         reversed, type({}.keys()), type({}.values()), type({}.items()), type(reversed([])),
-                         type(iter(range(0)))})
+_ITER_TYPES = frozenset({list, tuple, Labels, dict, types.MappingProxyType, str, range, set, frozenset, types.GeneratorType,
+                         enumerate, zip, reversed, type({}.keys()), type({}.values()), type({}.items()),
+                         type(reversed([])), type(iter(range(0)))})
 
 
 def _iterate(obj: Any):

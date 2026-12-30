@@ -21,15 +21,11 @@ from typing import TYPE_CHECKING, Any
 from . import dates
 from .errors import DefinitionError
 from .expr import Cell
-from .formula import CellValue, Formula, allow_attrs, data_pass
+from .formula import CellValue, Formula, Labels, Missing, allow_attrs, data_pass
 from .periods import Period
 
 if TYPE_CHECKING:
     from .model import Item, Model
-
-
-class Missing(Exception):
-    """A cell a formula reads has no value: the formula's cell is missing too."""
 
 
 def _function_source(fn: Callable[..., Any]) -> str | None:
@@ -365,10 +361,11 @@ class ItemArg(CellValue):
         hierarchy, label = self._hierarchy(dim, "parent")
         return hierarchy.parent(label)
 
-    def labels(self, dim: str, **attrs: Any) -> list[Any]:
+    def labels(self, dim: str, **attrs: Any) -> Labels:
         """The labels of a dimension, in order (dates on a date dimension). With attrs, only those whose attrs equal
         every value given: sum(spend.sel(line=c) for c in spend.labels("line", type="fixed")). An attr that no label
-        of the dimension has is an error, so a misspelt name cannot quietly select nothing."""
+        of the dimension has is an error, so a misspelt name cannot quietly select nothing. Indexing an empty list
+        with an integer gives a missing cell, not an IndexError."""
         if dim not in self._model.dimensions:
             raise DefinitionError(f"{self._name}.labels({dim!r}): no dimension {dim!r}")
         dimension = self._model.dimensions[dim]
@@ -381,7 +378,7 @@ class ItemArg(CellValue):
         found = [label for label in dimension.coords
                  if all(name in dimension[label].attrs and dimension[label].attrs[name] == value
                         for name, value in attrs.items())]
-        return [label_value(self._model, dim, label) for label in found]
+        return Labels(label_value(self._model, dim, label) for label in found)
 
     @property
     def period(self) -> Period:
