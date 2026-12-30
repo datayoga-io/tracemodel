@@ -10,7 +10,7 @@ model = tm.Model()
 
 | Call | Does |
 | --- | --- |
-| `add_dimension(name, coords=(), description=None, attrs=None, *, open=False, dtype=None)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). `open=True` lets a list start empty and take labels from `set_value`; `dtype="date"` makes its labels dates (see Open and date dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
+| `add_dimension(name, coords=(), description=None, attrs=None, *, open=False, dtype=None, unbounded=False, freq=None)` | `coords` is a list of coord entries (see Coord entries), a `tm.Hierarchy`, or a time spine, `tm.period_range(...)` (see Time dimensions). `open=True` lets a list start empty and take labels from `set_value`; `dtype="date"` makes its labels dates, and `unbounded=True, freq="D"` makes every date a label (see Open and date dimensions). Re-adding an identical dimension is a no-op; a different one under the same name raises `DefinitionError`. `description` is what people call the dimension ("Unit type"); the name stays what formulas use. `attrs` is a free-form dict about the dimension itself (a `"note"` for prose, anything else a reader or agent can use), as an item and a label have. |
 | `update_dimension(name, *, description=..., attrs=...)` | Change a dimension's description or attrs (`None` clears); its labels don't change. Recorded as a `dimension.update` op, so it is versioned. |
 | `add_coords(name, entries)` | Appends labels to a dimension, e.g. forecast periods (entries as in Coord entries; a hierarchy path needs its parent). Items get the new cells, not entered. Checks given `tm.ANY` or `tm.filter_by_attrs(...)` for that dimension are re-expanded to cover the new labels; checks with listed labels keep them. Labels already there with the same entry are a no-op. Labels can't be reordered; `remove_coords` removes them. A time dimension takes the periods that continue it: `add_coords("month", tm.period_range("2027-01", periods=12))`. |
 | `remove_coords(name, labels)` | Removes labels, with the values entered at them. A time dimension loses periods from its end; a hierarchy path goes with its children. Checks over `tm.ANY` or `tm.filter_by_attrs(...)` shrink with the dimension. Refused, with nothing removed, while a formula reads a removed label by name or a check lists one in `coords`. |
@@ -115,6 +115,60 @@ model.dimensions["supplier"].coords   # ("supplier1",)
   `add_coords`. A date dimension may be open or closed.
 - Only a list of labels can be open or dated: a hierarchy and a time spine can't.
 - `open` and `dtype` are saved with the model, and `dim.open` and `dim.dtype` read them.
+
+### Unbounded dimensions: days, months, quarters, years
+
+A schedule that a formula spreads over days or months (a payment over the life of a contract) has no natural last
+period. `unbounded=True` makes every one a label, so there is no list to run off the end of:
+
+```python
+model.add_dimension("day", freq="D", unbounded=True)
+model.add_item("payment", ("day",),
+               formula=lambda total, duration_days, start, end, coords:
+                   total / duration_days if start <= coords["day"] <= end else 0.0)
+model.get("payment", day="2031-07-09")      # any date reads; "2026-13-45" is refused, with an example
+```
+
+- `freq` says its resolution, as `tm.period_range` does: `"D"` (a label per day, written `"2026-03-01"`), `"M"`
+  (`"2026-03"`), `"Q"` (`"2026Q1"`), `"Y"` (`"2026"`), and a fiscal `"Q-SEP"` or `"Y-SEP"`. Days are date labels
+  (`dtype="date"` is implied); the others are text that is also a period, so a formula reads `coords["month"].days`,
+  `.overlap(start, end)` and `fee.period` as on any time dimension. It takes no list of labels. 52/53-week years and
+  `label="FY{year}"` templates aren't unbounded yet. `dim.unbounded` and `dim.freq` read it, and it is saved with the
+  model. A label that isn't written as its period writes it (`"2026-7"`, `"2026-03-14"` for a month) is refused with an
+  example.
+- A calculated item can be read at any date. Its cells are calculated when read, and recalculated when a fact they
+  read changes.
+- The dates a value is *entered* at are the labels it lists, as for an open dimension (`dim.coords`), so a table of an
+  entered item shows what was entered.
+- **A list of calculated cells has no dates to go through**, so `table`, `cells` and `evaluate` refuse it and say so.
+  Read the dates you want one at a time (`[model.get("payment", day=d) for d in dates]`), or total them in a formula
+  over a range of dates (below). `add_coords` on an unbounded dimension only adds to the dates it lists, it doesn't make
+  a date listable.
+- **A formula goes through a range** with `labels(dim, first, last)`, both included. For days the ends are dates, text
+  such as `"2026-03-14"`, or date items; for months, quarters and years each end is a date (the period that holds it),
+  a label such as `"2026-03"`, or a date item, and the labels it gives are also periods:
+
+  ```python
+  model.add_item("paid", (), formula=lambda payment, start, end:
+                 sum(payment.sel(day=d) for d in payment.labels("day", start, end)))
+  ```
+
+  The range is the formula's own inputs, so a change to `start` or `end` recalculates it. A range is counted as work
+  like any loop, so one from year 1900 to 9999 stops with the formula-budget message. `labels("day")` with no range
+  lists the dates an *entered* item was entered at, and refuses a *calculated* item, naming the range to give. A range is
+  only for an unbounded dimension.
+- A range that is too short gives a short total without an error, so check the total: `model.add_check("PAID_IN_FULL",
+  lambda paid, total: abs(paid - total) < 0.01)`.
+- `lag("day", n)` is `n` days earlier, and `lag("month", n)` `n` months earlier (across a year end), entered or not.
+- `labels("month")` with no range lists the periods an entered item was entered at, in time order.
+
+```python
+model.add_dimension("month", freq="M", unbounded=True)
+model.add_item("share", ("month",), formula=lambda total, start, end, coords:
+               total * coords["month"].overlap(start, end) * coords["month"].days / ((end - start).days + 1))
+model.add_item("paid", (), formula=lambda share, start, end:
+               sum(share.sel(month=p) for p in share.labels("month", start, end)))   # start and end are dates
+```
 
 ## Hierarchy
 

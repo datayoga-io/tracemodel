@@ -37,7 +37,7 @@ from RestrictedPython.Guards import guarded_iter_unpack_sequence, guarded_unpack
 from . import dates
 from .dimensions import Label
 from .errors import DefinitionError
-from .periods import Period
+from .periods import Period, PeriodLabel
 
 MAX_ITEMS = 100_000  # longest string, list or range a formula may build
 MAX_BITS = 10_000  # largest whole number, about 3,000 digits
@@ -178,6 +178,11 @@ class _Budget:
 
 
 _ACTIVE: list[_Budget] = [_Budget()]  # the innermost formula call's budget is last
+
+
+def charge(n: int) -> None:
+    """Count `n` steps of work against the running formula's budget (a long list built at once)."""
+    _ACTIVE[-1].charge(n)
 _SIZED = (str, list, tuple, dict, set, frozenset, range)
 
 
@@ -301,6 +306,7 @@ _ATTRS: dict[type, frozenset[str]] = {
                        "start_time", "year"}),
     dates.DatetimeAccessor: frozenset(n for n in dir(dates.DatetimeAccessor) if not n.startswith("_")),
 }
+_ATTRS[PeriodLabel] = _ATTRS[str] | _ATTRS[Period] | {"period"}  # a time dimension's label in `coords`: text and period
 _CLASS_ATTRS: dict[int, tuple[Any, frozenset[str]]] = {
     id(math): (math, _MATH),
     id(date): (date, frozenset({"fromisoformat"})),
@@ -821,4 +827,4 @@ def _closure_values(fn: Callable[..., Any], node: ast.Lambda, source: str, what:
 
 
 __all__ = ["BINARY", "BUILTINS", "OP_TEXT", "CellValue", "Formula", "FormulaBase", "Uncompiled", "allow_attrs",
-           "compare"]
+           "charge", "compare"]

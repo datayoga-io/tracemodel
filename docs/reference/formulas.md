@@ -30,6 +30,7 @@ Anaplan; the entry has `overrides_formula=True`.
 | `coords` | this cell's labels, e.g. `{"period": "Q2"}` |
 | `cash.attrs("period")` | the attrs of this cell's period label, e.g. `{"kind": "forecast"}` |
 | `cash.children("region")`, `cash.parent("region")`, `cash.labels("line")` | labels from the dimensions (see Totals across a dimension, and Rollups in [Data quality](checks.md)) |
+| `payment.labels("day", start, end)` | the dates from `start` to `end`, both included, of an unbounded dimension (see Open and date dimensions in [Model](model.md)) |
 | `cash.labels("line", type="fixed")` | only the labels whose attrs equal every value given, in the dimension's order; an attr no label has is an error |
 | `cash.period`, `cash.periods["month"]` | the cell's period, with its dates (see Time dimensions) |
 | `cash.is_nil()` | whether the cell read was entered as `tm.NIL` |
@@ -202,7 +203,9 @@ formula of its own goes through every combination, open dims included.
 
 **`coords`** is the labels of the cell being calculated (of the run, in a check), read-only:
 `coords["month"]`, `coords.get("region")`. A date dimension's label is a `datetime.date`, so
-`.year`, `.month`, `.day` and `.replace(day=1)` work on it; other labels are text.
+`.year`, `.month`, `.day` and `.replace(day=1)` work on it. A time dimension's label is text that is also
+its period (`coords["month"].days`, `.start_time`, `.overlap(start, end)`, `d in coords["month"]`); other
+labels are text.
 
 A total over the entered facts, and one bucketed by month:
 

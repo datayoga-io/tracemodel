@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Breaking: `lag()` and `lead()` on an open dimension now raise.** An open dimension's labels are in the order they were entered, so a lag read the wrong previous label without any error. This also refuses a model whose entry order happened to be right. The error says so and points to naming the label instead, e.g. `item[label]`, or to a dimension with a fixed order.
 - **Indexing an empty `.labels()` is a missing value.** `balance.labels("year")[-1]` in a formula no longer raises `IndexError` when the dimension has no labels yet; the formula's cell is missing, so a reader's `.get(key, default)` uses its default. Non-empty out-of-range indexes still raise `IndexError`.
 
 ## 0.7.0 — 2026-12-12

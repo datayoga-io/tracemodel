@@ -569,7 +569,7 @@ def _number_format(model: Model, item: Item) -> str:
 
 def _dates(dim, label) -> tuple[date | None, date | None]:
     """A time dimension's label: its first and last day."""
-    if dim.time is None:
+    if not dim.is_time:
         return None, None
     p = dim.period(label)
     return p.start_time, p.end_time

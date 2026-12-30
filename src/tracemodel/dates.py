@@ -40,6 +40,8 @@ def kind(value: Any) -> str:
         return "date"
     if isinstance(value, timedelta):
         return "timedelta"
+    if isinstance(value, str):  # a label that is also a period (coords["month"]) is text
+        return "str"
     return type(value).__name__
 
 
