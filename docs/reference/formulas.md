@@ -183,7 +183,9 @@ model.add_item("growth", dims=("month",), formula=lambda revenue: revenue - reve
 `revenue` cell at this cell's labels. It has the helpers `.shift(month=-1)`, `.lag(dim, n)`,
 `.lead(dim, n)`, `.sel(region="EU")`, `.labels(dim, **attrs)`, `.children(dim)`, `.parent(dim)`,
 `.attrs(dim)`, `.period`, `.periods`, `.is_nil()`, `.dt` and `.str`. Labels from `.labels()` on a
-date dimension are dates.
+date dimension are dates. Indexing an empty `.labels()` list, such as `balance.labels("year")[-1]`
+before any year is entered, makes the formula's cell missing instead of raising `IndexError`; a
+non-empty out-of-range index still raises `IndexError`.
 
 **It reads other cells as a `dict` does:**
 
