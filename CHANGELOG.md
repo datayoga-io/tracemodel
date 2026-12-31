@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Unbounded 52/53-week years and quarters:** `add_dimension("fy", freq="Y-SEP-SAT-LAST", unbounded=True)` takes every 52/53-week calendar that `tm.period_range` takes, and its quarters (`"Q-SEP-SAT-LAST"`, or `"Q-SEP-SAT-LAST-4"` with the 53rd week in the fourth). A schedule over such fiscal years no longer needs a fixed last period.
 - **Breaking: `lag()` and `lead()` on an open dimension now raise.** An open dimension's labels are in the order they were entered, so a lag read the wrong previous label without any error. This also refuses a model whose entry order happened to be right. The error says so and points to naming the label instead, e.g. `item[label]`, or to a dimension with a fixed order.
 
 ## 0.7.0 — 2026-12-12

@@ -135,6 +135,9 @@ model.add_dimension("period", tm.period_range("2024", "2025", freq="Y-SEP", labe
   year the first quarter has 14, or the one named at the end, as `FY5253Quarter`'s
   `qtr_with_extra_week`: `"Q-JAN-SAT-NEAREST-4"`. A year is named by the year of its month, as
   with `"Y-JAN"`: the retail year ending 3 February 2024 is `2024` (the NRF calls it 2023).
+- **An unbounded dimension takes all of these calendars**, and days (`"D"`):
+  `add_dimension("fy", freq="Y-SEP-SAT-LAST", unbounded=True)` has a label for every fiscal year. The extra
+  week is in the quarter the `freq` names, as above. See Unbounded dimensions in [Model](model.md).
 - **Labels** are strings in pandas' form (`"2026-03"`, `"2026Q1"`, `"2026"`), or `label=` with
   the fields `{year}`, `{quarter}` and `{month}`. Being strings, they work as any label: `lag`,
   `sel`, checks, saving, Excel. `.dt.to_period("M")` on a date gives the same strings.
