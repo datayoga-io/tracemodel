@@ -130,9 +130,10 @@ model.get("payment", day="2031-07-09")      # any date reads; "2026-13-45" is re
 ```
 
 - `freq` says its resolution, as `tm.period_range` does: `"D"` (a label per day, written `"2026-03-01"`), `"M"`
-  (`"2026-03"`), `"Q"` (`"2026Q1"`), `"Y"` (`"2026"`), and a fiscal `"Q-SEP"` or `"Y-SEP"`. Days are date labels
+  (`"2026-03"`), `"Q"` (`"2026Q1"`), `"Y"` (`"2026"`), a fiscal `"Q-SEP"` or `"Y-SEP"`, and a 52/53-week
+  `"Q-SEP-SAT-LAST"` or `"Y-SEP-SAT-LAST"` (see Time dimensions in [Values](values.md)). Days are date labels
   (`dtype="date"` is implied); the others are text that is also a period, so a formula reads `coords["month"].days`,
-  `.overlap(start, end)` and `fee.period` as on any time dimension. It takes no list of labels. 52/53-week years and
+  `.overlap(start, end)` and `fee.period` as on any time dimension. It takes no list of labels.
   `label="FY{year}"` templates aren't unbounded yet. `dim.unbounded` and `dim.freq` read it, and it is saved with the
   model. A label that isn't written as its period writes it (`"2026-7"`, `"2026-03-14"` for a month) is refused with an
   example.

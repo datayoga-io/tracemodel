@@ -137,12 +137,54 @@ def test_a_calculated_item_over_it_needs_a_range():
 
 def test_it_says_which_freqs_it_takes():
     m = tm.Model()
-    for freq in ("W", "H", "Y-SEP-SAT-LAST", "nonsense"):
+    for freq in ("W", "H", "Y-SEP-SAT", "Y-SEP-SAT-LAST-4", "Q-SEP-SAT-LAST-5", "nonsense"):
         with pytest.raises(tm.errors.DefinitionError, match=r"freq.*\"D\".*\"M\".*\"Q\".*\"Y\""):
             m.add_dimension("p", freq=freq, unbounded=True)
     assert m.add_dimension("a", freq="m", unbounded=True).freq == "M"
     assert m.add_dimension("b", freq="A", unbounded=True).freq == "Y"
     assert m.add_dimension("c", freq="Q-SEP", unbounded=True).freq == "Q-SEP"
+    assert m.add_dimension("d", freq="y-jan-sat-nearest", unbounded=True).freq == "Y-JAN-SAT-NEAREST"
+    assert m.add_dimension("e", freq="Q-SEP-SAT-LAST-1", unbounded=True).freq == "Q-SEP-SAT-LAST"
+
+
+@pytest.mark.parametrize("freq, longer, last_day, days, following, first_day, days_after", [
+    ("Y-SEP-SAT-LAST", "2023", date(2023, 9, 30), 371, "2024", date(2023, 10, 1), 364),
+    ("Q-SEP-SAT-LAST", "2023Q1", date(2022, 12, 31), 98, "2023Q2", date(2023, 1, 1), 91),
+    ("Q-SEP-SAT-LAST-4", "2023Q4", date(2023, 9, 30), 98, "2024Q1", date(2023, 10, 1), 91),
+])
+def test_a_53rd_week_ends_on_its_day(freq, longer, last_day, days, following, first_day, days_after):
+    m = tm.Model()
+    m.add_dimension("period", freq=freq, unbounded=True)
+    m.add_item("on", dims=(), dtype="date")
+    m.add_item("days", dims=("period",), dtype=float, formula=lambda coords: coords["period"].days)
+    m.add_item("days_before", dims=("period",), dtype=float, formula=lambda days: days.lag("period"))
+    m.add_item("days_after", dims=("period",), dtype=float, formula=lambda days: days.lead("period"))
+    m.add_item("held_by", dims=(), dtype=str, formula=lambda days, on: days.labels("period", on, on)[0])
+    assert (m.get("days", period=longer), m.get("days", period=following)) == (days, days_after)
+    assert m.get("days_before", period=following) == days and m.get("days_after", period=longer) == days_after
+    m.set_value("on", {}, last_day, S)
+    assert m.get("held_by") == longer
+    m.set_value("on", {}, first_day, S)
+    assert m.get("held_by") == following
+
+
+def test_the_extra_week_is_in_the_quarter_the_freq_names(tmp_path):
+    """FY2023 has 53 weeks. With "-4" its fourth quarter has 14 of them, and its first has 13."""
+    m = tm.Model()
+    m.add_dimension("first", freq="Q-SEP-SAT-LAST", unbounded=True)
+    m.add_dimension("fourth", freq="Q-SEP-SAT-LAST-4", unbounded=True)
+    m.save(tmp_path / "m.json")
+    for model in (m, tm.load(tmp_path / "m.json")):      # the quarter is saved with the freq
+        first, fourth = model.dimensions["first"], model.dimensions["fourth"]
+        assert [first.period(f"2023Q{q}").days for q in (1, 2, 3, 4)] == [98, 91, 91, 91]
+        assert [fourth.period(f"2023Q{q}").days for q in (1, 2, 3, 4)] == [91, 91, 91, 98]
+        assert date(2022, 12, 31) in first.period("2023Q1") and date(2022, 12, 31) in fourth.period("2023Q2")
+
+
+@pytest.mark.parametrize("freq", ["Y-SEP-SAT-LAST", "Q-SEP-SAT-LAST", "Q-SEP-SAT-LAST-4", "Q-JAN-SAT-NEAREST-4"])
+def test_a_schedule_over_52_53_week_periods_totals(freq):
+    m = spread(freq, start="2022-10-10", end="2024-02-20")          # through the 53-week FY2023
+    assert m.get("paid") == pytest.approx(9000)
 
 
 def test_it_survives_saving_and_loading(tmp_path):
@@ -153,3 +195,34 @@ def test_it_survives_saving_and_loading(tmp_path):
     assert again.dimensions["period"].freq == "Q-SEP" and again.dimensions["period"].unbounded
     again.load_jsonl(tmp_path / "m.jsonl")
     assert again.get("paid") == pytest.approx(9000)
+
+
+def test_a_definition_file_from_before_52_53_week_freqs_loads_unchanged(tmp_path):
+    before = """{
+  "format": "tracemodel/2",
+  "dimensions": [
+    {"name": "day", "unbounded": true, "freq": "D", "dtype": "date", "coords": []},
+    {"name": "month", "unbounded": true, "freq": "M", "coords": []},
+    {"name": "quarter", "unbounded": true, "freq": "Q-SEP", "coords": []},
+    {"name": "year", "unbounded": true, "freq": "Y", "coords": []},
+    {
+      "name": "fy",
+      "time": {"freq": "Y-SEP-SAT-LAST", "first": "2023", "label": "FY{year}"},
+      "coords": ["FY2023", "FY2024"]
+    },
+    {
+      "name": "fq",
+      "time": {"freq": "Q-SEP-SAT-LAST-4", "first": "2023Q4"},
+      "coords": ["2023Q4", "2024Q1"]
+    }
+  ],
+  "items": [{"name": "sales", "dims": ["quarter"], "dtype": "float"}],
+  "checks": []
+}
+"""
+    (tmp_path / "before.json").write_text(before, encoding="utf-8")
+    m = tm.load(tmp_path / "before.json")
+    assert [m.dimensions[d].freq for d in ("day", "month", "quarter", "year")] == ["D", "M", "Q-SEP", "Y"]
+    assert m.dimensions["fy"].period("FY2023").days == 371 and m.dimensions["fq"].period("2023Q4").days == 98
+    m.save(tmp_path / "after.json")
+    assert (tmp_path / "after.json").read_text(encoding="utf-8") == before

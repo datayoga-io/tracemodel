@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import Any, Self
 
 from .errors import DefinitionError, InvalidValue, UnknownCoord
-from .periods import Period, PeriodRange, _parse_freq
+from .periods import Period, PeriodRange
 
 ROOT = "/"
 DTYPES = ("date",)  # what a dimension's labels can be typed as; None is plain text
@@ -217,16 +217,15 @@ class Dimension:
                 freq, dtype = "D", "date"
             else:
                 try:
-                    weeks = _parse_freq(freq)[2]
+                    period = Period("2026-03-14", freq)
                 except DefinitionError:
-                    weeks = ()
-                if weeks is not None:
                     raise DefinitionError(f"dimension {name!r}: freq {freq!r}: an unbounded dimension takes \"D\" (days), "
-                                          "\"M\", \"Q\" or \"Y\" (months, quarters, years), and a fiscal \"Q-SEP\" or \"Y-SEP\"")
+                                          "\"M\", \"Q\" or \"Y\" (months, quarters, years), a fiscal \"Q-SEP\" or \"Y-SEP\", "
+                                          "and a 52/53-week \"Q-SEP-SAT-LAST\" or \"Y-SEP-SAT-LAST\"") from None
                 if dtype is not None:
                     raise DefinitionError(f"dimension {name!r}: freq={freq!r} gives period labels such as "
-                                          f"{Period('2026-03-14', freq).label!r}, not dtype={dtype!r}")
-                freq = Period("2026-03-14", freq).freq  # as the period writes it: "Q-SEP", "Y"
+                                          f"{period.label!r}, not dtype={dtype!r}")
+                freq = period.freq  # as the period writes it: "Q-SEP", "Y", "Y-SEP-SAT-LAST"
             if not isinstance(coords, (list, tuple)) or coords:
                 raise DefinitionError(f"dimension {name!r}: an unbounded dimension has no list of labels, every "
                                       f"{'date' if freq == 'D' else 'period'} is one; "
